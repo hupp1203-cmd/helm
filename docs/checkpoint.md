@@ -1,23 +1,23 @@
 # Checkpoint
 
-Auto-tracking file edits with rewind and summarize capabilities.
+Auto-tracking file edits with workspace-safe rewind, git checkpoints, and range summarization.
 
 ## How It Works
 
-1. **Auto-snapshot** — before each `write`/`edit` tool call, the file content is captured
-2. **Checkpoint creation** — after successful edit, a checkpoint is saved with the pre-edit snapshot
-3. **Rewind** — restore files and/or conversation to any checkpoint
-4. **Summarize** — compress conversation history to free context space
+1. **Pre-edit snapshot** — before each `write`/`edit` tool call (`onToolStart`), `checkpointMgr.snapshotFile()` captures the original file (including `existed: false` for new files, `base64` encoding for binary files, and POSIX `mode`).
+2. **Checkpoint creation** — after successful edit (`onToolComplete`), a `file_edit` checkpoint stores the pre-edit snapshot.
+3. **Rewind** — restore files and/or conversation history to any checkpoint; restores enforce `workspaceRoot` containment and remove files that did not exist before the edit.
+4. **Summarize** — compress conversation history from or up to a checkpoint using `Compaction`.
 
 ## Checkpoint Types
 
 | Type | Trigger | Content |
 |------|---------|---------|
-| `session_start` | REPL starts | Empty (marker) |
-| `prompt` | User sends message | Conversation position |
-| `file_edit` | write/edit tool | Pre-edit file snapshots |
+| `session_start` | REPL starts | Session marker at index 0 |
+| `prompt` | User sends message | Conversation index and prompt text |
+| `file_edit` | `write`/`edit` tool | Pre-edit file snapshots |
 
-## CheckpointManager
+## `CheckpointManager`
 
 ```typescript
 import { CheckpointManager } from '@helm/checkpoint';
@@ -26,67 +26,54 @@ const mgr = new CheckpointManager({
   sessionId: 'my-session',
   checkpointDir: '~/.helm/checkpoints',
   retentionDays: 30,
+  workspaceRoot: process.cwd(),
   enabled: true,
 });
 
-// Create checkpoint
-const cp = mgr.createFromFileEdit(['/path/to/file.ts'], 5, 'edit file.ts');
+const preSnap = mgr.snapshotFile('/path/to/file.ts');
+const cp = mgr.createFromFileEdit(
+  ['/path/to/file.ts'],
+  5,
+  'edit file.ts',
+  preSnap ? [preSnap] : undefined,
+);
 
-// List checkpoints
-const list = mgr.list();
-
-// Restore code
-const result = mgr.restore('cp-001', 'code');
-
-// Restore code + conversation
-const result = mgr.restore('cp-001', 'code+conversation');
-
-// Clean expired
+const sessionCps = mgr.list();
+const allCps = mgr.listAll();
+const result = mgr.restore(cp!.id, 'code+conversation');
+const gitRes = await mgr.gitCheckpoint('stash', 'before-refactor');
 const removed = mgr.clean();
 ```
 
+`CheckpointStore.snapshotFile(filePath, maxFileSize?, allowMissing = false)` returns `null` on `ENOENT` by default; `CheckpointManager.snapshotFile()` passes `allowMissing = true`.
+
 ## Restore Actions
 
-| Action | Code | Conversation | Use Case |
-|--------|------|--------------|----------|
-| `code+conversation` | ✅ | ✅ | Full rollback |
-| `conversation` | ❌ | ✅ | Retry with different code |
-| `code` | ✅ | ❌ | Keep dialog, undo code |
-| `summarize_from` | ❌ | Compress after | Free context |
-| `summarize_up_to` | ❌ | Compress before | Keep recent details |
+| Action | Number | Behavior |
+|--------|--------|----------|
+| `code+conversation` | `1` | Restore files and slice conversation history |
+| `conversation` | `2` | Slice conversation history only |
+| `code` | `3` | Restore files only |
+| `summarize_from` | `4` | Compact messages from checkpoint onward |
+| `summarize_up_to` | `5` | Compact messages up to checkpoint |
+| `cancel` | `6` | Cancel rewind |
 
 ## CLI Commands
 
 ```
-/rewind                     # Show rewind menu
-/checkpoint list            # List all checkpoints
-/checkpoint restore cp-001  # Restore checkpoint
-/checkpoint clean           # Clean expired checkpoints
+/rewind                                      # Show checkpoint table and actions
+/rewind <checkpoint-id> <1-6|action>         # Execute rewind or summarization
+/checkpoint list                             # List checkpoints for current session
+/checkpoint restore <id> [action]            # Restore a checkpoint
+/checkpoint git [stash|commit] [message]     # Run safe execFile git checkpoint
+/checkpoint clean                            # Remove expired checkpoints
 ```
 
 ## CLI Flags
 
 ```bash
-# Disable checkpoints
 pnpm repl --no-checkpoint
-
-# Set retention days
 pnpm repl --checkpoint-retention=7
-
-# Custom checkpoint directory
 pnpm repl --checkpoint-dir=~/.helm/checkpoints
-
-# Enable git checkpoints
 pnpm repl --git-checkpoint
-```
-
-## Storage
-
-```
-~/.helm/checkpoints/
-├── index.json                    # Checkpoint metadata index
-├── <session-id>/
-│   ├── cp-001.json              # Checkpoint with file snapshots
-│   ├── cp-002.json
-│   └── ...
 ```

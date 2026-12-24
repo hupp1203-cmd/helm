@@ -11,119 +11,71 @@ Helm is a TypeScript-first Agent Harness — the infrastructure layer between yo
 │  │ Input    │  │ Output   │  │ Status   │  │ Slash    │   │
 │  │ Frame    │  │ Cards    │  │ Bar      │  │ Commands │   │
 │  └──────────┘  └──────────┘  └──────────┘  └──────────┘   │
+│  Subcommands: repl, run, plugin, replay, eval               │
 └─────────────────────────────────────────────────────────────┘
                               │
                               ▼
 ┌─────────────────────────────────────────────────────────────┐
 │                       AgentLoop                             │
-│  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐   │
-│  │ Provider │→│ Messages │→│ Tool     │→│ Journal  │   │
-│  │ Call     │  │ History  │  │ Execute  │  │ Append   │   │
-│  └──────────┘  └──────────┘  └──────────┘  └──────────┘   │
-│       ↑                         │                           │
-│       │    ┌──────────┐         │                           │
-│       └────│ Retry    │←────────┘                           │
-│            │ + Hooks  │                                     │
-│            └──────────┘                                     │
+│  Provider → Messages → Tool Calls → Journal Append          │
+│     ↑         │           │                                 │
+│     └─ Retry ─┘  Compaction / ContextBuilder / Hooks        │
 └─────────────────────────────────────────────────────────────┘
                               │
-              ┌───────────────┼───────────────┐
-              ▼               ▼               ▼
-┌──────────────┐  ┌──────────────┐  ┌──────────────┐
-│ ToolRuntime  │  │ Permission   │  │   Hooks      │
-│              │  │ Runtime      │  │   Runtime    │
-│ ┌──────────┐ │  │              │  │              │
-│ │ File     │ │  │ ┌──────────┐ │  │ ┌──────────┐ │
-│ │ Tools    │ │  │ │ Allow/   │ │  │ │ Pre:tool │ │
-│ ├──────────┤ │  │ │ Deny     │ │  │ │ Post:tool│ │
-│ │ Custom   │ │  │ │ Policies │ │  │ │ Session  │ │
-│ │ Tools    │ │  │ └──────────┘ │  │ └──────────┘ │
-│ ├──────────┤ │  └──────────────┘  └──────────────┘
-│ │ MCP      │ │
-│ │ Tools    │ │
-│ ├──────────┤ │
-│ │ Plugin   │ │
-│ │ Tools    │ │
-│ └──────────┘ │
-└──────────────┘
+        ┌─────────────────────┼─────────────────────┐
+        ▼                     ▼                     ▼
+┌──────────────────┐  ┌──────────────────┐  ┌──────────────────┐
+│ ToolRuntime      │  │ PermissionRuntime│  │ HookRuntime      │
+│ • 6 file tools   │  │ • deny-first     │  │ • 8 events       │
+│   incl. grep     │  │ • risk policy    │  │ • TrustRegistry  │
+│ • bash + safety  │  │ • TTY approval   │  │ • JSON stdin/out │
+│ • subagent       │  │   [y/N/a]        │  └──────────────────┘
+│ • MCP & plugins  │  └──────────────────┘
+└──────────────────┘
 ```
 
 ## Data Flow
 
-1. **User Input** → CLI captures input, creates user message
-2. **AgentLoop.run()** → starts turn loop
-3. **Provider.send()** → sends messages to LLM, gets response
-4. **Tool Calls** → if response has tool calls, execute them
-5. **Permission Check** → verify tool is allowed
-6. **Hook Execution** → run pre:tool hooks
-7. **Tool Execution** → call tool.execute()
-8. **Hook Execution** → run post:tool hooks
-9. **Journal** → append events (tool:call, tool:result, etc.)
-10. **Loop** → repeat until no more tool calls or max turns
+1. **User Input** → REPL processes slash commands or runs `user:prompt` hooks, creates a prompt checkpoint, and invokes `AgentLoop.run()`.
+2. **Context & Compaction** → `ContextBuilder` estimates tokens against `TokenBudget`; `Compaction` compacts history when thresholds are reached.
+3. **Provider Call** → `Provider.send()` calls the LLM (with retries & `StreamingBus` deltas); `onProviderResponse` updates telemetry, `UsageTracker`, and budget enforcement.
+4. **Permission Check & Approval** → `ToolRuntime.checkPermission()` enforces deny-first rules and `PermissionPolicy`, invoking the interactive TTY `ApprovalHandler` (`[y/N/a]`) when no explicit policy applies.
+5. **Hooks & Telemetry** → `pre:tool` and `post:tool` hooks run around tool execution; `onToolStart` / `onToolComplete` track W3C trace spans, pre-edit checkpoint snapshots, and matching memory rules.
+6. **Tool Execution** → sandboxed file tools, `bash`, subagents, MCP tools, or plugin tools run with `AbortSignal`.
+7. **Journal & Replay** → all 32 `RunEvent` types are appended to the JSONL journal for inspection via `@helm/replay` (`helm replay`).
+8. **Auto-Memory** → post-turn triggers write learned facts to `.helm/memory/auto.md` when enabled.
 
-## Package Dependencies
+## 15-Package Dependency Graph
 
 ```
-core ← runtime ← cli
-  ↑        ↑       ↑
-  │        │       ├── mcp
-  │        │       ├── plugin
-  │        │       ├── skill
-  │        │       ├── prompt
-  │        │       ├── hooks
-  │        │       ├── telemetry
-  │        │       ├── usage
-  │        │       ├── memory
-  │        │       └── checkpoint
-  │        │
-  │        └── provider-deepseek
-  │
-  └── eval, replay
+core
+ ├── runtime (depends on core)
+ │    ├── provider-deepseek (depends on core, runtime)
+ │    └── eval (depends on core, runtime)
+ ├── replay (depends on core)
+ ├── mcp (depends on core)
+ ├── plugin (depends on core)
+ ├── hooks (depends on core)
+ ├── telemetry (depends on core)
+ ├── usage (depends on core)
+ ├── memory (depends on core)
+ ├── checkpoint (depends on core)
+ ├── prompt (depends on core)
+ ├── skill (depends on core, memory)
+ └── cli (depends on core, runtime, provider-deepseek, eval, replay,
+          mcp, plugin, skill, prompt, hooks, telemetry, usage,
+          memory, checkpoint)
 ```
 
-## Key Abstractions
+## RunEvent Categories (32 Event Types)
 
-### Provider
-
-```typescript
-interface Provider {
-  send(messages: Message[], signal?: AbortSignal): Promise<Message>;
-  setTools?(tools: ToolDef[]): void;
-}
-```
-
-Any LLM that implements this interface can be used with Helm.
-
-### Tool
-
-```typescript
-interface Tool {
-  name: string;
-  description: string;
-  parameters: JsonSchema;
-  riskLevel?: RiskLevel;
-  execute(args: Record<string, unknown>, signal?: AbortSignal): Promise<string>;
-}
-```
-
-Tools are the primary way agents interact with the world.
-
-### Journal
-
-```typescript
-interface JsonlJournal {
-  append(event: RunEvent): Promise<void>;
-  close(): Promise<void>;
-}
-```
-
-Append-only log of all events in a run. Used for replay, debugging, and observability.
-
-### RunEvent
-
-Discriminated union of all event types:
-- `run:start`, `run:end`, `turn:start`, `turn:end`
-- `tool:call`, `tool:result`
-- `error`, `retry`, `run:cancelled`
-- `permission:allowed`, `permission:denied`
-- `compaction`, `checkpoint:create`, `memory:load`, etc.
+- **Lifecycle**: `run:start`, `run:end`, `turn:start`, `turn:end`, `run:cancelled`
+- **Messages & Tools**: `assistant:text`, `tool:call`, `tool:result`
+- **Reliability**: `error`, `retry`, `compaction`
+- **Permissions**: `permission:allowed`, `permission:denied`
+- **Subagents**: `subagent:spawn`, `subagent:complete`
+- **Extensions**: `mcp:connect`, `mcp:disconnect`, `plugin:load`, `plugin:error`, `skill:call`, `skill:error`
+- **Hooks**: `hook:execute`, `hook:deny`, `hook:error`
+- **Memory**: `memory:load`, `memory:write`, `memory:clear`
+- **Checkpoints**: `checkpoint:create`, `checkpoint:restore`, `checkpoint:summarize`, `checkpoint:clean`
+- **Usage**: `usage:record`

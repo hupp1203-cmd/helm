@@ -1,6 +1,6 @@
 # Tools
 
-Tools are the primary way agents interact with the world.
+Tools are the primary way agents inspect and modify the workspace.
 
 ## Interface
 
@@ -8,25 +8,28 @@ Tools are the primary way agents interact with the world.
 interface Tool {
   name: string;
   description: string;
-  parameters: JsonSchema;
+  parameters: Record<string, unknown>;
   riskLevel?: RiskLevel;
   execute(args: Record<string, unknown>, signal?: AbortSignal): Promise<string>;
 }
 ```
 
-## Built-in File Tools
+## Built-in File Tools (6 Tools)
 
-Helm registers 5 file tools by default:
+`registerFileTools(toolRuntime, workspaceRoot)` registers 6 workspace-guarded tools:
 
 | Tool | Risk | Description |
 |------|------|-------------|
-| `read` | LOW | Read file contents with offset/limit |
-| `write` | HIGH | Create or overwrite a file |
-| `edit` | HIGH | Find and replace text in a file |
-| `ls` | LOW | List directory contents |
-| `glob` | LOW | Find files matching a pattern |
+| `read` | `LOW` | Read file contents with optional offset/limit |
+| `write` | `HIGH` | Create or overwrite a file |
+| `edit` | `HIGH` | Find and replace text in a file |
+| `ls` | `LOW` | List directory contents |
+| `glob` | `LOW` | Find files matching a glob pattern |
+| `grep` | `LOW` | Search file contents with regex or literal pattern |
 
-All file tools are sandboxed by `WorkspaceGuard` — they can only access files within the workspace root.
+## Built-in Bash Tool
+
+`registerBashTool(toolRuntime, workspaceRoot, opts?)` registers the `bash` tool (enabled by default in the REPL; disable with `--no-bash`). Commands are validated by `BashSafety` and executed with timeout and `AbortSignal` support.
 
 ## Custom Tools
 
@@ -48,55 +51,59 @@ toolRuntime.register({
     required: ['name'],
   },
   async execute(args) {
-    return `Hello, ${args.name}!`;
+    return `Hello, ${String(args.name)}!`;
   },
 });
 ```
 
 ## Risk Levels
 
+`RiskLevel` is a string enum:
+
 ```typescript
 enum RiskLevel {
-  LOW = 0,      // Read-only, no side effects
-  MEDIUM = 1,   // Minor side effects
-  HIGH = 2,     // Significant side effects (file writes)
-  CRITICAL = 3, // Destructive operations
+  LOW = "LOW",
+  MEDIUM = "MEDIUM",
+  HIGH = "HIGH",
+  CRITICAL = "CRITICAL",
 }
 ```
 
-Risk levels are used by the permission system to decide whether to allow, deny, or prompt for approval.
+## Permission & Interactive Approval
 
-## Permission Integration
+`PermissionRuntime` is deny-first. In interactive TTY sessions without an explicit `--non-interactive` policy, `ToolRuntime.setApprovalHandler(...)` prompts the user (`[y/N/a(lways)]`) before running mutating tools (`write`, `edit`, `bash`), MCP tools, or plugin tools. Read-only built-in tools (`read`, `ls`, `glob`, `grep`) are auto-allowed when no `--perms` file is supplied.
 
 ```typescript
-import { PermissionRuntime } from '@helm/runtime';
+import { PermissionRuntime, ToolRuntime } from '@helm/runtime';
+import { RiskLevel } from '@helm/core';
 
 const permRuntime = new PermissionRuntime();
-
-// Auto-approve low-risk tools
 permRuntime.allow({
   pattern: 'read',
   riskLevel: RiskLevel.LOW,
   description: 'Allow reading files',
 });
-
-// Deny dangerous tools
 permRuntime.deny({
   pattern: 'rm',
   riskLevel: RiskLevel.CRITICAL,
-  description: 'Deny rm command',
+  description: 'Deny rm tool',
+});
+
+const toolRuntime = new ToolRuntime(permRuntime);
+toolRuntime.setApprovalHandler(async ({ toolName, riskLevel, reason }) => {
+  console.log(`Approve ${toolName} (${riskLevel}): ${reason}`);
+  return false;
 });
 ```
 
-## WorkspaceGuard
+## `WorkspaceGuard`
 
-All file tools use `WorkspaceGuard` to prevent path traversal:
+All file tools use `WorkspaceGuard.validate(filePath)` to block path traversal, symlink escapes outside the workspace root, dangling symlinks pointing outside root, and symlink loops (`ELOOP`).
 
 ```typescript
 import { WorkspaceGuard } from '@helm/runtime';
 
 const guard = new WorkspaceGuard('/path/to/workspace');
-
-guard.validate('/path/to/workspace/src/index.ts'); // ✅ OK
-guard.validate('/etc/passwd'); // ❌ throws Error
+guard.validate('src/index.ts'); // returns resolved path inside workspace
+guard.validate('/etc/passwd');  // throws Error("Workspace escape blocked: ...")
 ```

@@ -1,25 +1,16 @@
 # API Reference
 
-## @helm/core
+Public API reference covering all 15 `@helm/*` workspace packages.
 
-Core types and interfaces.
+## `@helm/core`
 
-### RunEvent
+Core types, error taxonomy, journal, token budget, and streaming bus.
 
-Discriminated union of all event types in the system.
+### `RunEvent`
 
-```typescript
-type RunEvent =
-  | { type: 'run:start'; runId: string; timestamp: number }
-  | { type: 'run:end'; runId: string; timestamp: number; exitCode: number }
-  | { type: 'tool:call'; runId: string; toolName: string; args: Record<string, unknown>; timestamp: number }
-  | { type: 'tool:result'; runId: string; toolName: string; output: string; timestamp: number }
-  // ... 20+ event types
-```
+Discriminated union of 32 event types covering run/turn lifecycle, tools, errors, retries, permissions, compaction, subagents, MCP, plugins, skills, hooks, memory, checkpoints, and usage (`usage:record`).
 
-### JsonlJournal
-
-Append-only JSONL file writer.
+### `JsonlJournal`
 
 ```typescript
 class JsonlJournal {
@@ -30,58 +21,81 @@ class JsonlJournal {
 }
 ```
 
-### RiskLevel
+### `RiskLevel`
 
 ```typescript
 enum RiskLevel {
-  LOW = 0,
-  MEDIUM = 1,
-  HIGH = 2,
-  CRITICAL = 3,
+  LOW = "LOW",
+  MEDIUM = "MEDIUM",
+  HIGH = "HIGH",
+  CRITICAL = "CRITICAL",
 }
 ```
 
-### Provider
+### `Provider` & `Message`
 
 ```typescript
+interface TokenUsageSummary {
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens?: number;
+  reasoningTokens?: number;
+}
+
 interface Provider {
   send(messages: Message[], signal?: AbortSignal): Promise<Message>;
-  setTools?(tools: ToolDef[]): void;
+  setTools?(tools: { name: string; description: string; parameters: Record<string, unknown> }[]): void;
 }
 ```
 
-### Tool
+### `Tool`
 
 ```typescript
 interface Tool {
   name: string;
   description: string;
-  parameters: JsonSchema;
+  parameters: Record<string, unknown>;
   riskLevel?: RiskLevel;
   execute(args: Record<string, unknown>, signal?: AbortSignal): Promise<string>;
 }
 ```
 
-### StreamingBus
-
-Event emitter for real-time token streaming.
+### `TokenBudget`
 
 ```typescript
-class StreamingBus {
-  emit(event: StreamingEvent): void;
-  on(handler: (event: StreamingEvent) => void): void;
-  off(handler: (event: StreamingEvent) => void): void;
-  stats: { textTokens: number; toolCallDeltaCount: number };
+class TokenBudget {
+  readonly maxTokens: number;
+  readonly warnThreshold: number;
+  constructor(maxTokens: number, warnThreshold?: number);
+  get usedTokens(): number;
 }
 ```
 
+### `StreamingBus`
+
+```typescript
+class StreamingBus {
+  on(handler: StreamingEventHandler): () => void;
+  off(handler: StreamingEventHandler): void;
+  clear(): void;
+  emit(event: StreamingEvent): void;
+  resetStats(): void;
+  get stats(): Readonly<StreamingStats>;
+  get listenerCount(): number;
+}
+```
+
+### Errors
+
+- `HelmError`, `classifyAgentError(err)`, `providerError(...)`, `toolError(...)`, `harnessError(...)`
+
 ---
 
-## @helm/runtime
+## `@helm/runtime`
 
-Agent loop and tool runtime.
+Agent loop, tool execution, permissions, compaction, subagents, file tools, and bash tool.
 
-### AgentLoop
+### `AgentLoop`
 
 ```typescript
 class AgentLoop {
@@ -95,133 +109,158 @@ class AgentLoop {
 }
 ```
 
-#### AgentLoopOptions
+`AgentLoopOptions` supports `maxTurns`, `signal`, `maxDurationMs`, `retryPolicy` (`DEFAULT_RETRY_POLICY`), `tokenBudget`, `contextBuilder`, `compaction`, `maxCompactionsPerRun` (default `1`), `parentRunId`, `hookRuntime`, `streamingBus`, `parallelReadOnlyTools`, `onProviderResponse`, `onToolStart`, and `onToolComplete`.
 
-```typescript
-interface AgentLoopOptions {
-  maxTurns: number;
-  signal?: AbortSignal;
-  maxDurationMs?: number;
-  retryPolicy?: RetryPolicy;
-  tokenBudget?: TokenBudget;
-  contextBuilder?: ContextBuilder;
-  compaction?: Compaction;
-  hookRuntime?: HookRuntimeLike;
-  parentRunId?: string;
-}
-```
-
-### ToolRuntime
+### `ToolRuntime`
 
 ```typescript
 class ToolRuntime {
-  constructor(permissionRuntime?: PermissionRuntime, policy?: PermissionPolicy);
+  constructor(permissionRuntime?: PermissionRuntime, permissionPolicy?: PermissionPolicy);
+  setPermissionPolicy(policy: PermissionPolicy | undefined): void;
+  getPermissionPolicy(): PermissionPolicy | undefined;
+  setApprovalHandler(handler: ApprovalHandler | undefined): void;
+  hasApprovalHandler(): boolean;
+  requestApproval(toolName: string, args: Record<string, unknown>, decision: PermissionDecision): Promise<PermissionDecision>;
   register(tool: Tool): void;
+  replace(tool: Tool): void;
+  unregister(name: string): boolean;
+  has(name: string): boolean;
+  get(name: string): Tool | undefined;
   list(): Tool[];
   getToolNames(): string[];
-  execute(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<string>;
-  checkPermission(name: string, args: Record<string, unknown>): PermissionDecision | null;
+  checkPermission(toolName: string, args: Record<string, unknown>): PermissionDecision | null;
+  execute(name: string, args: Record<string, unknown>, signal?: AbortSignal, opts?: { skipPermissionCheck?: boolean }): Promise<string>;
 }
 ```
 
-### PermissionRuntime
+### `PermissionRuntime`
 
 ```typescript
 class PermissionRuntime {
-  allow(rule: PermissionRule): void;
-  deny(rule: PermissionRule): void;
-  check(toolName: string, args: Record<string, unknown>): PermissionDecision | null;
+  allow(rule: Permission): void;
+  deny(rule: Permission): void;
+  isExplicitlyDenied(toolName: string): boolean;
+  check(toolName: string, args: Record<string, unknown>, options?: PermissionCheckOptions): PermissionDecision;
 }
 ```
 
-### Compaction
+### `ContextBuilder`, `TokenCounter`, & `Compaction`
 
-```typescript
-interface Compaction {
-  strategy: 'summarize' | 'truncate';
-  compact(messages: Message[], tools: Tool[], signal: AbortSignal): Promise<CompactionResult>;
-}
-```
+- `CharTokenCounter` implements `TokenCounter`.
+- `ContextBuilder.build({ systemPrompt, messages, toolDefs })` returns `{ systemPrompt, messages, toolDefs, estimatedTokens }`.
+- `Compaction` takes `CompactionOptions` (`strategy`, `provider?`, `tokenCounter`, `keepRecentTurns?`, `systemPrompt?`) and exposes `compact(messages, tools, signal?)`.
 
-### FileTools
+### Built-in Tools & `WorkspaceGuard`
 
-```typescript
-function registerFileTools(toolRuntime: ToolRuntime, workspaceRoot: string): WorkspaceGuard;
-```
+- `registerFileTools(toolRuntime, workspaceRoot)` registers 6 sandboxed tools: `read`, `write`, `edit`, `ls`, `glob`, `grep`.
+- `registerBashTool(toolRuntime, workspaceRoot, opts?)` registers `bash` with `BashSafety` checks (`BASH_TOOL_RISK_LEVEL`).
+- `WorkspaceGuard.validate(filePath)` resolves canonical paths and blocks escapes, symlink escapes, dangling symlinks, and symlink loops.
 
-Registers `read`, `write`, `edit`, `ls`, `glob` tools.
+### `SubagentRuntime`
+
+- `new SubagentRuntime(opts)` + `createSubagentTool(runtime, parentRunId, depth)` spawns nested agent loops sharing the journal with `parentRunId`.
 
 ---
 
-## @helm/checkpoint
+## `@helm/provider-deepseek`
 
-Checkpoint and rewind system.
-
-### CheckpointManager
-
-```typescript
-class CheckpointManager {
-  constructor(opts: CheckpointManagerOptions);
-  createFromFileEdit(filePaths: string[], conversationIndex: number, description?: string): Checkpoint | null;
-  createFromPrompt(promptText: string, conversationIndex: number): Checkpoint | null;
-  createSessionStart(conversationIndex: number): Checkpoint | null;
-  list(): CheckpointListEntry[];
-  restore(checkpointId: string, action: RestoreAction): RestoreResult | null;
-  clean(): number;
-}
-```
+- `OpenAICompatibleProvider` (`apiKey`, `model?`, `baseURL?`, `maxTokens?`, `temperature?`, `maxRetries?`, `timeout?`, `includeUsage?`, `onText?`, `streamingBus?`).
+- `OpenAITokenCounter` (zero-arg constructor implementing `TokenCounter`).
 
 ---
 
-## @helm/memory
+## `@helm/mcp`
 
-Cross-session memory.
-
-### MemoryStore
-
-```typescript
-class MemoryStore {
-  constructor(opts?: { userDir?: string; projectDir?: string });
-  load(): MemoryLoadResult;
-  getInstructionText(): string;
-  getAutoText(): string;
-  getRulesForFile(filePath: string): MemoryRule[];
-  writeAutoMemory(write: AutoMemoryWrite): void;
-  search(keyword: string): SearchResult[];
-  clear(scope: 'session' | 'project' | 'all'): void;
-}
-```
+- `McpRegistry(journal, runId)`:
+  - `connect(servers: AnyMcpServerConfig[])` supports `transport: "stdio"` (default), `"sse"`, and `"streamableHttp"`.
+  - `tools(): Tool[]`, `instructions(): string`, `disconnect(): Promise<void>`.
 
 ---
 
-## @helm/mcp
+## `@helm/plugin`
 
-MCP client integration.
-
-### McpRegistry
-
-```typescript
-class McpRegistry {
-  constructor(journal: JsonlJournal, runId: string);
-  connect(servers: McpServerConfig[]): Promise<ConnectResult[]>;
-  tools(): Tool[];
-  disconnect(): Promise<void>;
-}
-```
+- `PluginLoader(opts)`: `loadAll()`, `getTools()`, `getLoadedPlugins()`, `count`, `destroyAll()`.
+- Manifest helpers: `readManifest(dir)`, `validateManifest(manifest)`.
+- Installer helpers: `installPlugin(spec, targetDir?)`, `uninstallPlugin(name, targetDir?)`, `listInstalledPlugins(targetDir?)`.
 
 ---
 
-## @helm/hooks
+## `@helm/skill`
 
-Lifecycle hooks.
+- `SkillRegistry(opts)`: `register(skill)`, `list()`, `execute(name, input, ctx)`.
+- `createBuiltinSkills(deps)` (supports `extraCommands`, `trustHook`, `untrustHook`).
+- `loadUserSkills(dir?)`, `parseSkillInput(raw)`.
 
-### HookRuntime
+---
 
-```typescript
-class HookRuntime {
-  constructor(opts: HookRuntimeOptions);
-  execute(event: string, context: HookContext): Promise<HookResult | null>;
-}
-```
+## `@helm/prompt`
 
-Hook events: `pre:tool`, `post:tool`, `session:start`.
+- `PromptBuilder.create(loaderOptions?)`:
+  - `.withProvider(name)`, `.useTemplate(name)`, `.useTemplateFile(filePath)`, `.registerBuiltins(opts)`, `.loadVarsFiles()`, `.setVariables(vars)`, `.applyOutputStyle(name)`, `.append(text)`, `.setSystemPromptOverride(val)`, `.build()`.
+
+---
+
+## `@helm/hooks`
+
+- `HookRuntime(options?: HookRuntimeOptions)`:
+  - `execute(event: HookEvent, context?): Promise<HookAggregateResult | null>`
+  - `hasHooksFor(event, toolName?)`, `getConfig()`, `getTrust()`.
+- Events: `session:start`, `session:end`, `user:prompt`, `pre:tool`, `post:tool`, `turn:start`, `turn:end`, `error`.
+
+---
+
+## `@helm/telemetry`
+
+- `loadTelemetryConfig(env?)` reads `HELM_*` environment variables.
+- `TelemetryManager(config?)`: `startSession(sessionId, model?, provider?)`, `endSession()`, `recordApiRequest(...)`, `recordToolCall(...)`, `recordHookExecute(...)`, `flush()`, `shutdown()`.
+- `traces` (`TracesCollector`) emits W3C 32-char `traceId` and 16-char `spanId`.
+
+---
+
+## `@helm/usage`
+
+- `UsageTracker(provider: string, model: string, options?: UsageTrackerOptions)`:
+  - `recordTokens(tokens)`, `getSessionTokens()`, `getSessionCost()`, `getSessionDurationMs()`, `checkBudget()`, `saveSession()`, `formatSessionStatus()`, `formatDailyStatus()`, `getDailyStats()`, `getMonthlyStats()`.
+- `UsageStorage(storageDir?)`, `calculateCost(...)`, `lookupPrice(...)`, `loadPriceTable(...)`, `checkBudget(...)`, `loadBudgetConfig(...)`.
+
+---
+
+## `@helm/memory`
+
+- `MemoryStore(opts?: { userDir?: string; projectDir?: string; maxChars?: number; maxLines?: number })`:
+  - `load()`, `getInstructionText()`, `getAutoText()`, `getRulesForFile(filePath)`, `writeAutoMemory(write)`, `writeProjectInstruction(content, heading?)`, `search(keyword)`, `clear(scope)`, `exportAll()`, `importAll(content)`.
+- Helpers: `detectAutoMemoryTriggers(userMsg, assistantMsg)`, `createAutoMemoryWrite(...)`, `matchGlob`, `matchesGlobs`, `filterRulesForFile`.
+
+---
+
+## `@helm/checkpoint`
+
+- `CheckpointManager(opts: CheckpointManagerOptions)`:
+  - `snapshotFile(filePath)` (captures pre-edit snapshot including `existed: false`, binary `base64`, and file `mode`).
+  - `createFromFileEdit(filePaths, convIndex, desc?, preSnapshots?)`, `createFromPrompt(text, convIndex)`, `createSessionStart(convIndex)`.
+  - `list()`, `listAll()`, `get(id)`, `restore(id, action)`, `clean()`, `gitCheckpoint(action, message?)`.
+- `CheckpointStore`: `snapshotFile(filePath, maxFileSize?, allowMissing = false)`.
+
+---
+
+## `@helm/eval`
+
+- `EvalRunner`: `runCase(evalCase: EvalCase)`, `runSuite(cases: EvalCase[])`.
+- `evaluateAssertion(assertion, events, capturedMessages)`.
+- Assertion types: `event:exists`, `event:order`, `tool:called`, `final:answer`, `error:category`, `no:error`.
+
+---
+
+## `@helm/replay`
+
+- `readJournal(filePath): ReadResult` (returns `{ events, warnings }`, validates against all 32 `RunEvent` types).
+- `replayEvents(events, observer?)`.
+- `computeStats(events): RunSummary` (includes `subagentCount`, `totalInputTokens`, `totalOutputTokens`, `totalCostUsd`).
+- `ReadError`.
+
+---
+
+## `@helm/cli`
+
+- Executable binary (`dist/bin/run.js`): `helm [repl]`, `helm run`, `helm plugin add|list|remove`, `helm replay`, `helm eval`, `--help`, `--version`.
+- Exports `startRepl(config: ReplConfig)` from `src/repl.ts`.

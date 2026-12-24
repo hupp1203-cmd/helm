@@ -5,6 +5,10 @@ on:
   push:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -21,3 +25,26 @@ jobs:
       - run: pnpm build
       - run: pnpm typecheck
       - run: pnpm test
+      - run: pnpm examples
+      - name: Built ESM smoke test
+        run: |
+          node --input-type=module -e '
+            import { mkdtempSync, rmSync } from "node:fs";
+            import { tmpdir } from "node:os";
+            import { join } from "node:path";
+            import "./packages/core/dist/index.js";
+            import "./packages/runtime/dist/index.js";
+            import { UsageStorage } from "./packages/usage/dist/index.js";
+            import "./packages/eval/dist/index.js";
+            import "./packages/replay/dist/index.js";
+            const dir = mkdtempSync(join(tmpdir(), "helm-smoke-"));
+            try {
+              const stats = new UsageStorage(dir).getMonthlyStats();
+              if (typeof stats.total_cost !== "number") throw new Error("unexpected monthly stats");
+            } finally {
+              rmSync(dir, { recursive: true, force: true });
+            }
+          '
+          node packages/cli/dist/bin/run.js --version
+          node packages/cli/dist/bin/run.js --help > /dev/null
+          node packages/cli/dist/bin/run.js plugin list > /dev/null

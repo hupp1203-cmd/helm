@@ -4,12 +4,12 @@
  * Run: npx tsx examples/basic/provider.ts
  */
 
-import type { Provider, Message, ToolDef } from '../../packages/core/dist/index.js';
-import { AgentLoop, ToolRuntime, ScriptedProvider } from '../../packages/runtime/dist/index.js';
-import { JsonlJournal } from '../../packages/core/dist/index.js';
-import { mkdtempSync } from 'node:fs';
-import { join } from 'node:path';
-import { tmpdir } from 'node:os';
+import type { Provider, Message, ToolDef } from "@helm/core";
+import { JsonlJournal } from "@helm/core";
+import { AgentLoop, ToolRuntime } from "@helm/runtime";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 
 /**
  * A simple echo provider that repeats the user's message.
@@ -20,11 +20,11 @@ class EchoProvider implements Provider {
 
   async send(messages: Message[]): Promise<Message> {
     const last = messages[messages.length - 1];
-    const userText = typeof last?.content === 'string' ? last.content : '';
+    const userText = typeof last?.content === "string" ? last.content : "";
 
     return {
-      role: 'assistant',
-      content: `Echo: ${userText}`,
+      role: "assistant",
+      content: `Echo (${this.tools.length} tool(s) available): ${userText}`,
     };
   }
 
@@ -37,17 +37,25 @@ async function main() {
   const provider = new EchoProvider();
   const toolRuntime = new ToolRuntime();
 
-  const journalPath = join(mkdtempSync(join(tmpdir(), 'helm-')), 'run.jsonl');
+  const tmpDir = mkdtempSync(join(tmpdir(), "helm-provider-"));
+  const journalPath = join(tmpDir, "run.jsonl");
   const journal = new JsonlJournal(journalPath);
-  await journal.open();
 
-  const loop = new AgentLoop(provider, toolRuntime, journal, { maxTurns: 5 });
-  const result = await loop.run('provider-run', 'Hello from custom provider!');
+  try {
+    await journal.open();
 
-  const lastMessage = result.messages[result.messages.length - 1];
-  console.log('Agent:', lastMessage?.content);
+    const loop = new AgentLoop(provider, toolRuntime, journal, { maxTurns: 5 });
+    const result = await loop.run("provider-run", "Hello from custom provider!");
 
-  await journal.close();
+    const lastMessage = result.messages[result.messages.length - 1];
+    console.log("Agent:", lastMessage?.content);
+  } finally {
+    await journal.close().catch(() => {});
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 }
 
-main().catch(console.error);
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

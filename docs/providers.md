@@ -1,92 +1,87 @@
 # Providers
 
-A Provider is any LLM that implements the `Provider` interface.
+A Provider is any LLM backend implementing the `Provider` interface from `@helm/core`.
 
 ## Interface
 
 ```typescript
 interface Provider {
   send(messages: Message[], signal?: AbortSignal): Promise<Message>;
-  setTools?(tools: ToolDef[]): void;
+  setTools?(tools: { name: string; description: string; parameters: Record<string, unknown> }[]): void;
 }
 ```
 
-- `send()` — send messages to the LLM, return the assistant's response
-- `setTools()` — optional, notify provider of available tools (for function calling)
+- `send()` — sends conversation history to the LLM and returns the assistant `Message` (optionally including `toolCalls`, `reasoningContent`, and `usage`).
+- `setTools()` — optional; notifies the provider of available tool definitions before each turn.
 
 ## Built-in Providers
 
-### ScriptedProvider
+### `ScriptedProvider` (`@helm/runtime`)
 
-Returns pre-defined responses. Used for testing.
+Returns pre-defined responses for deterministic tests, evals, and offline demos.
 
 ```typescript
 import { ScriptedProvider } from '@helm/runtime';
 
 const provider = new ScriptedProvider([
   { role: 'assistant', content: 'Hello!' },
-  { role: 'assistant', content: 'Done.', toolCalls: [{ id: 'tc1', name: 'echo', args: { text: 'hi' } }] },
+  {
+    role: 'assistant',
+    content: '',
+    toolCalls: [{ id: 'tc1', name: 'echo', args: { text: 'hi' } }],
+  },
 ]);
 ```
 
-### OpenAICompatibleProvider
+### `OpenAICompatibleProvider` (`@helm/provider-deepseek`)
 
-Works with any OpenAI-compatible API (DeepSeek, OpenAI, etc.).
+Works with DeepSeek and any OpenAI-compatible Chat Completions SSE endpoint.
 
 ```typescript
-import { OpenAICompatibleProvider } from '@helm/provider-deepseek';
+import { OpenAICompatibleProvider, OpenAITokenCounter } from '@helm/provider-deepseek';
 
 const provider = new OpenAICompatibleProvider({
-  apiKey: process.env.DEEPSEEK_API_KEY,
+  apiKey: process.env.DEEPSEEK_API_KEY!,
   model: 'deepseek-v4-flash',
-  streamingBus, // optional: for real-time streaming
+  baseURL: 'https://api.deepseek.com', // optional override
+  includeUsage: true,                  // default: true
+  maxRetries: 0,                       // let AgentLoop retryPolicy own retries
+  streamingBus,                        // optional StreamingBus
 });
+
+const tokenCounter = new OpenAITokenCounter();
 ```
+
+Key capabilities:
+- Requests SSE token usage via `stream_options.include_usage` (default `true`) and handles final usage-only chunks without `choices`.
+- Preserves `reasoningContent` across multi-turn tool-call round-trips.
+- Sorts streamed tool call deltas by index and flags malformed JSON via `__parseError`.
 
 ## Custom Provider
 
-```typescript
-import type { Provider, Message } from '@helm/core';
+See [examples/basic/provider.ts](../examples/basic/provider.ts) for a complete runnable example.
 
-class MyProvider implements Provider {
-  async send(messages: Message[], signal?: AbortSignal): Promise<Message> {
-    const lastMessage = messages[messages.length - 1];
-
-    // Call your LLM here
-    const response = await callMyLLM(messages, { signal });
-
-    return {
-      role: 'assistant',
-      content: response.text,
-      toolCalls: response.toolCalls, // if using function calling
-    };
-  }
-
-  setTools(tools: ToolDef[]): void {
-    // Store tools for function calling
-    this.tools = tools;
-  }
-}
-```
-
-## Using with CLI
+## Using with the CLI
 
 ```bash
-# DeepSeek
-pnpm repl --provider=deepseek --api-key=YOUR_KEY
+# Default scripted provider (no API key required)
+pnpm repl
 
-# Custom provider (via programmatic API)
-# See examples/providers/custom.ts
+# DeepSeek provider
+pnpm repl:deepseek --api-key=YOUR_KEY
+
+# Custom OpenAI-compatible endpoint
+pnpm repl --provider=deepseek --model=my-model --base-url=https://example.com/v1
 ```
 
 ## Error Handling
 
-Providers should throw `AgentError` (from `@helm/core`) for classified errors:
+Providers should throw `HelmError` via `providerError(...)` from `@helm/core`:
 
 ```typescript
-import { AgentError } from '@helm/core';
+import { providerError } from '@helm/core';
 
-throw new AgentError('Rate limit exceeded', 'provider', 'rate_limit');
+throw providerError('Rate limit exceeded', 'rate_limit', { retryable: true });
 ```
 
-The AgentLoop will catch, classify, and retry based on the retry policy.
+`AgentLoop` catches, classifies (`classifyAgentError`), and retries based on its configured `retryPolicy`.

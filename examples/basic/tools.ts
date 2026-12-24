@@ -4,34 +4,35 @@
  * Run: npx tsx examples/basic/tools.ts
  */
 
-import { AgentLoop, ToolRuntime, ScriptedProvider } from '../../packages/runtime/dist/index.js';
-import { JsonlJournal, RiskLevel } from '../../packages/core/dist/index.js';
-import { mkdtempSync } from 'node:fs';
-import { join } from 'node:path';
-import { tmpdir } from 'node:os';
+import { AgentLoop, ToolRuntime, ScriptedProvider } from "@helm/runtime";
+import { JsonlJournal, RiskLevel } from "@helm/core";
+import { readJournal } from "@helm/replay";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 
 async function main() {
   const toolRuntime = new ToolRuntime();
 
   // Register a custom calculator tool
   toolRuntime.register({
-    name: 'calculate',
-    description: 'Evaluate a math expression',
+    name: "calculate",
+    description: "Evaluate a simple arithmetic expression",
     riskLevel: RiskLevel.LOW,
     parameters: {
-      type: 'object',
+      type: "object",
       properties: {
-        expression: { type: 'string', description: 'Math expression to evaluate' },
+        expression: { type: "string", description: "Math expression to evaluate" },
       },
-      required: ['expression'],
+      required: ["expression"],
     },
     async execute(args) {
-      const expr = String(args.expression ?? '');
+      const expr = String(args.expression ?? "");
       try {
         // Simple eval for demo (don't do this in production!)
         const result = Function(`"use strict"; return (${expr})`)();
         return JSON.stringify({ expression: expr, result });
-      } catch (err) {
+      } catch {
         return JSON.stringify({ error: `Failed to evaluate: ${expr}` });
       }
     },
@@ -39,10 +40,10 @@ async function main() {
 
   // Register a timestamp tool
   toolRuntime.register({
-    name: 'now',
-    description: 'Get the current timestamp',
+    name: "now",
+    description: "Get the current timestamp",
     riskLevel: RiskLevel.LOW,
-    parameters: { type: 'object', properties: {} },
+    parameters: { type: "object", properties: {} },
     async execute() {
       return JSON.stringify({ timestamp: new Date().toISOString() });
     },
@@ -51,35 +52,47 @@ async function main() {
   // Scripted provider: agent calls calculate, then responds
   const provider = new ScriptedProvider([
     {
-      role: 'assistant',
-      content: '',
+      role: "assistant",
+      content: "",
       toolCalls: [
-        { id: 'tc1', name: 'calculate', args: { expression: '2 + 3 * 4' } },
+        { id: "tc1", name: "calculate", args: { expression: "2 + 3 * 4" } },
       ],
     },
     {
-      role: 'assistant',
-      content: 'The result of 2 + 3 * 4 is 14.',
+      role: "assistant",
+      content: "The result of 2 + 3 * 4 is 14.",
     },
   ]);
 
-  const journalPath = join(mkdtempSync(join(tmpdir(), 'helm-')), 'run.jsonl');
+  const tmpDir = mkdtempSync(join(tmpdir(), "helm-tools-"));
+  const journalPath = join(tmpDir, "run.jsonl");
   const journal = new JsonlJournal(journalPath);
-  await journal.open();
 
-  const loop = new AgentLoop(provider, toolRuntime, journal, { maxTurns: 5 });
-  const result = await loop.run('tools-run', 'Calculate 2 + 3 * 4');
+  try {
+    await journal.open();
 
-  const lastMessage = result.messages[result.messages.length - 1];
-  console.log('Agent:', lastMessage?.content);
+    const loop = new AgentLoop(provider, toolRuntime, journal, { maxTurns: 5 });
+    const result = await loop.run("tools-run", "Calculate 2 + 3 * 4");
 
-  // Show tool calls from journal
-  const events = (await import('node:fs')).readFileSync(journalPath, 'utf-8')
-    .trim().split('\n').map(l => JSON.parse(l));
-  const toolCalls = events.filter((e: { type: string }) => e.type === 'tool:call');
-  console.log('Tool calls:', toolCalls.map((e: { toolName: string }) => e.toolName));
+    const lastMessage = result.messages[result.messages.length - 1];
+    console.log("Agent:", lastMessage?.content);
 
-  await journal.close();
+    // Flush and close before reading the journal back with @helm/replay
+    await journal.close();
+
+    const { events } = readJournal(journalPath);
+    const toolCalls = events.filter((e) => e.type === "tool:call");
+    console.log(
+      "Tool calls:",
+      toolCalls.map((e) => (e.type === "tool:call" ? e.toolName : "")),
+    );
+  } finally {
+    await journal.close().catch(() => {});
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 }
 
-main().catch(console.error);
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

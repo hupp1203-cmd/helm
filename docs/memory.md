@@ -1,98 +1,74 @@
 # Memory
 
-Cross-session memory system for persistent instructions, auto-memory, and rules.
+Cross-session memory system for persistent instructions, auto-memory, and glob-scoped rules.
 
 ## Memory Types
 
 | Type | Scope | Purpose |
 |------|-------|---------|
 | Instruction | user/project | Persistent instructions loaded every session |
-| Auto | project | Agent-learned facts (corrections, discoveries, preferences) |
-| Rule | project | File-specific rules matched by glob patterns |
+| Auto | project | Agent-learned facts (`correction`, `discovery`, `preference`, `debug_success`) |
+| Rule | user/project | File-specific rules matched by glob patterns |
 
 ## Storage
 
 ```
 ~/.helm/memory/
 ├── user.md              # User-level instructions
-└── rules/               # User-level rules
+└── rules/               # User-level glob rules
 
 .helm/memory/
 ├── project.md           # Project-level instructions
-├── auto.md              # Auto-memory (agent-written)
+├── auto.md              # Auto-memory (agent-written, atomic writes)
 └── rules/
     ├── typescript.md    # Rules matched by glob
     └── python.md
 ```
 
-## MemoryStore
+## `MemoryStore`
 
 ```typescript
-import { MemoryStore } from '@helm/memory';
+import { MemoryStore, detectAutoMemoryTriggers } from '@helm/memory';
 
-const store = new MemoryStore();
-
-// Load all memory
-const result = store.load();
-
-// Get instruction text for system prompt
-const instructions = store.getInstructionText();
-
-// Get auto-memory text
-const auto = store.getAutoText();
-
-// Get rules for a specific file
-const rules = store.getRulesForFile('src/index.ts');
-
-// Search memory
-const matches = store.search('typescript');
-
-// Write auto-memory
-store.writeAutoMemory({
-  trigger: 'correction',
-  content: 'User prefers const over let',
+const store = new MemoryStore({
+  projectDir: '.helm/memory',
 });
 
-// Clear memory
-store.clear('session');
+const result = store.load();
+const instructions = store.getInstructionText();
+const auto = store.getAutoText();
+const rules = store.getRulesForFile('src/index.ts');
+const matches = store.search('typescript');
+
+store.writeAutoMemory({
+  trigger: 'debug_success',
+  content: 'Root cause was missing await; verified with pnpm test.',
+});
+
+const exported = store.exportAll();
+store.importAll(exported);
+store.clear('project'); // 'session' | 'project' | 'all'
 ```
 
-## Memory File Format
-
-```markdown
----
-type: instruction
-project: helm
----
-
-## Coding Style
-
-- Use TypeScript strict mode
-- Prefer interface over type
-- Always annotate return types
-
-## Build Commands
-
-- `pnpm test` — run tests
-- `pnpm build` — build project
-```
+- Writes to `auto.md` and `project.md` are atomic (write-temp-then-rename).
+- `exportAll()` produces a lossless markdown export preserving scopes and rule metadata (`globs`, `description`).
+- `search()` matches headings, rule descriptions, and body content (case-insensitive).
 
 ## CLI Flags
 
 ```bash
-# Disable memory
 pnpm repl --no-memory
-
-# Disable auto-memory writing
 pnpm repl --no-auto-memory
 ```
 
 ## Slash Commands
 
 ```
-/memory list          # Show memory summary
-/memory show          # Display all memory
-/memory search <q>    # Search memory
-/memory clear         # Clear memory
-/memory export        # Export as markdown
+/memory                       # Same as /memory list
+/memory list                  # Show memory summary
+/memory show                  # Display all loaded memory entries
+/memory search <keyword>      # Search headings, descriptions, and content
+/memory clear [session|project|all]
+/memory export                # Export memory as lossless markdown
+/memory import <markdown>     # Import markdown (supports multiline input)
 ```
