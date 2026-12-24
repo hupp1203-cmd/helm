@@ -1,18 +1,12 @@
 import type { Message, ToolDef } from "@helm/core";
 import type { TokenCounter } from "@helm/runtime";
-// gpt-tokenizer is ESM-only; use dynamic import for vitest compatibility
-import { encode, decode } from "gpt-tokenizer";
+// gpt-tokenizer is ESM-only; default export uses o200k_base encoding.
+import { encode } from "gpt-tokenizer";
 
 // ── OpenAITokenCounter ────────────────────────────────────────────────────
 //
-// Uses the cl100k_base encoding (same as GPT-4 / DeepSeek) via the
-// gpt-tokenizer package for accurate token counts.
-//
-// Tradeoff: gpt-tokenizer is a pure-JS port of tiktoken. It's not
-// identical to the API's internal counter but is within ~1-2% accuracy,
-// which is sufficient for budget estimation and context window management.
-
-const MODEL_PREFIX = "cl100k_base";
+// Uses gpt-tokenizer's default encoding (o200k_base) as a pure-JS
+// approximation for budget estimation and context window management.
 
 export class OpenAITokenCounter implements TokenCounter {
   countText(text: string): number {
@@ -26,6 +20,7 @@ export class OpenAITokenCounter implements TokenCounter {
   }
 
   countMessages(messages: Message[]): number {
+    if (messages.length === 0) return 0;
     let total = 0;
     for (const msg of messages) {
       // Role overhead (~3 tokens per message for formatting)

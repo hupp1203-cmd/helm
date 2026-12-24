@@ -66,4 +66,19 @@ describe("TokenBudget", () => {
     budget.consume(150);
     expect(budget.remainingTokens).toBe(0);
   });
+
+  it("throws on NaN/Infinity maxTokens and invalid warnThreshold", () => {
+    expect(() => new TokenBudget(NaN)).toThrow("must be positive");
+    expect(() => new TokenBudget(Infinity)).toThrow("must be positive");
+    expect(() => new TokenBudget(100, 0)).toThrow("warnThreshold");
+    expect(() => new TokenBudget(100, 1.5)).toThrow("warnThreshold");
+    expect(() => new TokenBudget(100, NaN)).toThrow("warnThreshold");
+  });
+
+  it("throws on negative or non-finite consume()", () => {
+    const budget = new TokenBudget(100);
+    expect(() => budget.consume(-5)).toThrow("non-negative finite");
+    expect(() => budget.consume(NaN)).toThrow("non-negative finite");
+    expect(() => budget.consume(Infinity)).toThrow("non-negative finite");
+  });
 });

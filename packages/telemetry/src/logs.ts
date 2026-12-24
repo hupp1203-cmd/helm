@@ -2,6 +2,8 @@
 
 import type { LogEntry, LogLevel } from "./types.js";
 
+const MAX_BUFFER_SIZE = 10_000;
+
 /**
  * In-memory logs collector.
  *
@@ -38,6 +40,9 @@ export class LogsCollector {
   }
 
   private append(level: LogLevel, event: string, message?: string, attributes?: Record<string, unknown>): void {
+    if (this.entries.length >= MAX_BUFFER_SIZE) {
+      this.entries.shift();
+    }
     this.entries.push({
       level,
       event,

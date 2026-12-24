@@ -5,6 +5,11 @@ import type { PluginManifest } from "./types.js";
 import { PluginError } from "./types.js";
 
 const MANIFEST_FILE = "plugin.json";
+const VALID_RISK_LEVELS = new Set(["LOW", "MEDIUM", "HIGH", "CRITICAL"]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
 /**
  * Read and validate a plugin manifest from a directory.
@@ -52,11 +57,11 @@ export function readManifest(pluginDir: string): PluginManifest {
  * Normalizes optional fields and checks required fields.
  */
 export function validateManifest(raw: unknown, pluginDir: string): PluginManifest {
-  if (typeof raw !== "object" || raw === null) {
+  if (!isPlainObject(raw)) {
     throw new PluginError("manifest must be a JSON object", pluginDir);
   }
 
-  const obj = raw as Record<string, unknown>;
+  const obj = raw;
 
   // Required fields
   if (typeof obj.name !== "string" || obj.name.trim() === "") {
@@ -127,10 +132,10 @@ function validateToolDef(
   index: number,
   pluginDir: string,
 ): PluginManifest["tools"] extends (infer T)[] | undefined ? T : never {
-  if (typeof raw !== "object" || raw === null) {
+  if (!isPlainObject(raw)) {
     throw new PluginError(`tools[${index}] must be an object`, pluginDir);
   }
-  const obj = raw as Record<string, unknown>;
+  const obj = raw;
   if (typeof obj.name !== "string" || obj.name.trim() === "") {
     throw new PluginError(`tools[${index}] missing required field "name"`, pluginDir);
   }
@@ -138,10 +143,21 @@ function validateToolDef(
     name: obj.name,
   };
   if (typeof obj.description === "string") def.description = obj.description;
-  if (typeof obj.parameters === "object" && obj.parameters !== null) {
-    def.parameters = obj.parameters as Record<string, unknown>;
+  if (obj.parameters !== undefined) {
+    if (!isPlainObject(obj.parameters)) {
+      throw new PluginError(`tools[${index}].parameters must be an object`, pluginDir);
+    }
+    def.parameters = obj.parameters;
   }
-  if (typeof obj.riskLevel === "string") def.riskLevel = obj.riskLevel;
+  if (obj.riskLevel !== undefined) {
+    if (typeof obj.riskLevel !== "string" || !VALID_RISK_LEVELS.has(obj.riskLevel)) {
+      throw new PluginError(
+        `tools[${index}].riskLevel must be one of LOW, MEDIUM, HIGH, CRITICAL`,
+        pluginDir,
+      );
+    }
+    def.riskLevel = obj.riskLevel;
+  }
   return def as PluginManifest["tools"] extends (infer T)[] | undefined ? T : never;
 }
 
@@ -150,10 +166,10 @@ function validateSkillDef(
   index: number,
   pluginDir: string,
 ): PluginManifest["skills"] extends (infer T)[] | undefined ? T : never {
-  if (typeof raw !== "object" || raw === null) {
+  if (!isPlainObject(raw)) {
     throw new PluginError(`skills[${index}] must be an object`, pluginDir);
   }
-  const obj = raw as Record<string, unknown>;
+  const obj = raw;
   if (typeof obj.name !== "string" || obj.name.trim() === "") {
     throw new PluginError(`skills[${index}] missing required field "name"`, pluginDir);
   }
@@ -167,10 +183,10 @@ function validatePromptDef(
   index: number,
   pluginDir: string,
 ): PluginManifest["prompts"] extends (infer T)[] | undefined ? T : never {
-  if (typeof raw !== "object" || raw === null) {
+  if (!isPlainObject(raw)) {
     throw new PluginError(`prompts[${index}] must be an object`, pluginDir);
   }
-  const obj = raw as Record<string, unknown>;
+  const obj = raw;
   if (typeof obj.name !== "string" || obj.name.trim() === "") {
     throw new PluginError(`prompts[${index}] missing required field "name"`, pluginDir);
   }
@@ -185,10 +201,10 @@ function validateConfigDef(
   index: number,
   pluginDir: string,
 ): PluginManifest["config"] extends (infer T)[] | undefined ? T : never {
-  if (typeof raw !== "object" || raw === null) {
+  if (!isPlainObject(raw)) {
     throw new PluginError(`config[${index}] must be an object`, pluginDir);
   }
-  const obj = raw as Record<string, unknown>;
+  const obj = raw;
   if (typeof obj.key !== "string" || obj.key.trim() === "") {
     throw new PluginError(`config[${index}] missing required field "key"`, pluginDir);
   }

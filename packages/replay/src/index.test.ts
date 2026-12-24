@@ -551,4 +551,40 @@ describe("computeStats", () => {
 
     fs.rmSync(dir, { recursive: true, force: true });
   });
+
+  it("recognizes all core RunEvent types and isolates subagent run:start/run:end", () => {
+    const events: RunEvent[] = [
+      { type: "run:start", runId: "root", timestamp: 1000 },
+      { type: "subagent:spawn", runId: "root", childRunId: "sub-1", task: "help", timestamp: 1100 },
+      { type: "run:start", runId: "sub-1", parentRunId: "root", timestamp: 1105 },
+      { type: "run:end", runId: "sub-1", timestamp: 1200, exitCode: 0 },
+      { type: "usage:record", runId: "root", turnIndex: 0, inputTokens: 10, outputTokens: 20, costUsd: 0.001, timestamp: 1300 },
+      { type: "run:end", runId: "root", timestamp: 1500, exitCode: 0 },
+    ];
+    const filePath = makeJournalFile(events);
+    try {
+      const result = readJournal(filePath);
+      expect(result.warnings).toHaveLength(0);
+      const stats = computeStats(result.events);
+      expect(stats.durationMs).toBe(500);
+      expect(stats.subagentCount).toBe(1);
+      expect(stats.totalInputTokens).toBe(10);
+      expect(stats.totalOutputTokens).toBe(20);
+      expect(stats.totalCostUsd).toBeCloseTo(0.001, 6);
+    } finally {
+      fs.rmSync(path.dirname(filePath), { recursive: true, force: true });
+    }
+  });
+
+  it("reports accurate line numbers even with leading blank lines", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "helm-replay-lines-"));
+    const filePath = path.join(dir, "leading.jsonl");
+    fs.writeFileSync(filePath, "\n\nnot-json\n", "utf-8");
+    try {
+      const result = readJournal(filePath);
+      expect(result.warnings[0]!.line).toBe(3);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

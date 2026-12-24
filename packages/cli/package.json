@@ -22,7 +22,9 @@
     "@helm/telemetry": "workspace:*",
     "@helm/usage": "workspace:*",
     "@helm/memory": "workspace:*",
-    "@helm/checkpoint": "workspace:*"
+    "@helm/checkpoint": "workspace:*",
+    "@helm/eval": "workspace:*",
+    "@helm/replay": "workspace:*"
   },
   "optionalDependencies": {
     "@helm/provider-deepseek": "workspace:*"

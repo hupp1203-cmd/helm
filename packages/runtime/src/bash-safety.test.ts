@@ -216,4 +216,64 @@ describe("BashSafety", () => {
     expect(result.safe).toBe(false);
     expect(result.reason).toContain("not in the allowlist");
   });
+
+  // ── Security bypass regressions ─────────────────────────────────────────
+
+  it("blocks ~/.ssh/id_rsa home directory escape", () => {
+    const { safety } = setup();
+    expect(safety.check("cat ~/.ssh/id_rsa").safe).toBe(false);
+    expect(safety.check("ls ~").safe).toBe(false);
+    expect(safety.check("ls ~root").safe).toBe(false);
+    expect(safety.check("cat $HOME/.ssh/id_rsa").safe).toBe(false);
+  });
+
+  it("blocks command and process substitutions", () => {
+    const { safety } = setup();
+    expect(safety.check("echo $(cat package.json)").safe).toBe(false);
+    expect(safety.check("echo `date`").safe).toBe(false);
+    expect(safety.check("cat <(ls)").safe).toBe(false);
+  });
+
+  it("blocks newline and background separators with unknown commands", () => {
+    const { safety } = setup();
+    expect(safety.check("ls\nwhoami").safe).toBe(false);
+    expect(safety.check("ls & whoami").safe).toBe(false);
+  });
+
+  it("blocks workspace-local binary spoofing (./ls)", () => {
+    const { safety } = setup();
+    expect(safety.check("./ls").safe).toBe(false);
+    expect(safety.check("../bin/echo hi").safe).toBe(false);
+  });
+
+  it("blocks quoted and attached out-of-workspace paths", () => {
+    const { safety } = setup();
+    expect(safety.check('cat "/etc/passwd"').safe).toBe(false);
+    expect(safety.check("cat '/etc/passwd'").safe).toBe(false);
+    expect(safety.check("echo x>/tmp/pwn").safe).toBe(false);
+    expect(safety.check("grep x --file=/etc/passwd").safe).toBe(false);
+    expect(safety.check("ls ..").safe).toBe(false);
+  });
+
+  it("blocks dangerous find and node inline execution flags", () => {
+    const { safety } = setup();
+    expect(safety.check("find . -delete").safe).toBe(false);
+    expect(safety.check("find . -exec rm {} ;").safe).toBe(false);
+    expect(safety.check("node -e \"console.log(1)\"").safe).toBe(false);
+    expect(safety.check("node --eval=1+1").safe).toBe(false);
+    expect(safety.check("node --version").safe).toBe(true);
+  });
+
+  it("blocks dd with of= and multiline rm -rf", () => {
+    const { safety } = setup();
+    expect(safety.check("dd of=/dev/sda").safe).toBe(false);
+    expect(safety.check("rm \\\n-rf src").safe).toBe(false);
+  });
+
+  it("handles quoted pipe characters without false positives", () => {
+    const { safety } = setup();
+    const res = safety.check('grep "foo|bar" package.json');
+    expect(res.safe).toBe(true);
+    expect(res.warnings).toBeUndefined();
+  });
 });

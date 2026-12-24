@@ -190,8 +190,9 @@ describe("SubagentRuntime", () => {
 
     // Subagent with no provider responses — should still complete without crash
     const result = await sr.spawn("Do something.", "parent-run-6", 0);
-    // The AgentLoop handles the error and exits
-    expect(result.exitCode).toBe(0);
+    // Fatal provider failure now properly exits with code 1
+    expect(result.exitCode).toBe(1);
+    expect(result.events.length).toBeGreaterThan(0);
 
     await rm(dir, { recursive: true, force: true });
   });
@@ -260,5 +261,60 @@ describe("createSubagentTool", () => {
     const tool = createSubagentTool(sr, "parent", 0);
     const output = await tool.execute({ task: "" });
     expect(output).toContain("Error: task is required");
+  });
+
+  it("empty allowedTools array grants zero tools instead of inheriting all", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "helm-sub-empty-"));
+    const journalPath = join(dir, "journal.jsonl");
+    const toolRuntime = makeToolRuntime();
+    const provider = new ScriptedProvider([
+      { role: "assistant", content: "No tools used." },
+    ]);
+
+    const sr = new SubagentRuntime({
+      provider,
+      journalPath,
+      toolRuntime,
+      maxDepth: 2,
+    });
+
+    const res = await sr.spawn("task", "parent", 0, []);
+    expect(res.exitCode).toBe(0);
+    expect(res.summary).toContain("Tools available: none");
+    expect(res.summary).toContain("No tools used.");
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it("assigns unique childRunIds to sibling spawns and enforces nested maxDepth", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "helm-sub-depth-"));
+    const journalPath = join(dir, "journal.jsonl");
+    const toolRuntime = makeToolRuntime();
+    const provider = new ScriptedProvider([
+      {
+        role: "assistant",
+        content: "Spawning nested",
+        toolCalls: [{ id: "nested-1", name: "spawn_subagent", args: { task: "nested task" } }],
+      },
+      { role: "assistant", content: "First done" },
+      { role: "assistant", content: "Second done" },
+    ]);
+
+    const sr = new SubagentRuntime({
+      provider,
+      journalPath,
+      toolRuntime,
+      maxDepth: 1,
+    });
+    toolRuntime.register(createSubagentTool(sr, "root", 0));
+
+    const r1 = await sr.spawn("first", "root", 0);
+    const r2 = await sr.spawn("second", "root", 0);
+    expect(r1.summary).toContain("root-s1");
+    expect(r2.summary).toContain("root-s1-2");
+    // The nested spawn_subagent call inside r1 must be refused because depth 1 >= maxDepth 1
+    const nestedToolResult = r1.events.find((e) => e.type === "tool:result");
+    expect(String(nestedToolResult?.output ?? "")).toContain("max depth 1 reached");
+
+    await rm(dir, { recursive: true, force: true });
   });
 });

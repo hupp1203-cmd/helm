@@ -1,5 +1,6 @@
 // packages/telemetry/src/config.ts
 
+import { homedir } from "node:os";
 import type { TelemetryConfig } from "./types.js";
 
 /**
@@ -7,8 +8,8 @@ import type { TelemetryConfig } from "./types.js";
  *
  * Environment variables:
  *   HELM_TELEMETRY_ENABLED    — 1/0 (default: 0)
- *   HELM_METRICS_EXPORTER     — console, file, none (default: none)
- *   HELM_LOGS_EXPORTER        — console, file, none (default: none)
+ *   HELM_METRICS_EXPORTER     — console, file, none (default: file when enabled, else none)
+ *   HELM_LOGS_EXPORTER        — console, file, none (default: file when enabled, else none)
  *   HELM_TRACES_EXPORTER      — console, file, none (default: none)
  *   HELM_TELEMETRY_DIR        — file export directory (default: ~/.helm/telemetry/)
  *   HELM_LOG_USER_PROMPTS     — 1/0 (default: 0)
@@ -23,7 +24,7 @@ export function loadTelemetryConfig(env: Record<string, string | undefined> = pr
   const logsExporter = parseExporter(env.HELM_LOGS_EXPORTER) ?? (enabled ? "file" : "none");
   const tracesExporter = parseExporter(env.HELM_TRACES_EXPORTER) ?? "none";
 
-  const home = env.HOME ?? "/tmp";
+  const home = env.HOME || homedir();
   const fileExportDir = env.HELM_TELEMETRY_DIR ?? `${home}/.helm/telemetry`;
 
   return {

@@ -50,7 +50,7 @@ export class HookRuntime {
       projectRoot: options.projectRoot,
       homeDir: options.homeDir,
     });
-    this.trust = new TrustRegistry(options.homeDir);
+    this.trust = new TrustRegistry(options.homeDir, options.projectRoot);
     this.sessionId = options.sessionId ?? `session_${Date.now()}`;
     this.cwd = options.cwd ?? process.cwd();
     this.bypassTrust = options.bypassTrust ?? false;
@@ -70,7 +70,9 @@ export class HookRuntime {
       toolName?: string;
       toolInput?: Record<string, unknown>;
       toolOutput?: string;
+      prompt?: string;
       error?: string;
+      signal?: AbortSignal;
     } = {},
   ): Promise<HookAggregateResult | null> {
     if (this.disabled) return null;
@@ -87,8 +89,14 @@ export class HookRuntime {
       tool_output: context.toolOutput,
       cwd: this.cwd,
       timestamp: new Date().toISOString(),
+      prompt: context.prompt,
       error: context.error,
     };
+
+    const effectiveSignal =
+      this.signal && context.signal
+        ? AbortSignal.any([this.signal, context.signal])
+        : (context.signal ?? this.signal);
 
     const results: HookResult[] = [];
     const systemMessages: string[] = [];
@@ -97,10 +105,10 @@ export class HookRuntime {
     let modifiedInput: Record<string, unknown> | undefined;
     let hadUntrusted = false;
 
-    for (const rule of rules) {
+    outer: for (const rule of rules) {
       for (const handler of rule.handlers) {
         // Trust check
-        if (!this.bypassTrust && !this.trust.isTrusted(handler.command)) {
+        if (!this.bypassTrust && !this.trust.isTrusted(handler.command, this.cwd)) {
           hadUntrusted = true;
           results.push({
             decision: "allow",
@@ -110,25 +118,26 @@ export class HookRuntime {
           continue;
         }
 
-        const result = await executeHandler(handler, input, this.signal);
+        const result = await executeHandler(handler, input, effectiveSignal);
         results.push(result);
 
         if (result.systemMessage) {
           systemMessages.push(result.systemMessage);
         }
 
-        // Deny takes precedence
-        if (result.decision === "deny" && finalDecision !== "deny") {
+        // Deny takes precedence and short-circuits subsequent hooks
+        if (result.decision === "deny") {
           finalDecision = "deny";
           denyReason = result.reason ?? "Hook denied";
+          modifiedInput = undefined;
+          break outer;
         }
 
-        // Modify accumulates (last modify wins)
+        // Chain modified input so subsequent hooks inspect the updated payload
         if (result.decision === "modify" && result.modifiedInput) {
-          if (finalDecision !== "deny") {
-            finalDecision = "modify";
-          }
+          finalDecision = "modify";
           modifiedInput = result.modifiedInput;
+          input.tool_input = result.modifiedInput;
         }
       }
     }

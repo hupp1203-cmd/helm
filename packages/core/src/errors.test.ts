@@ -3,6 +3,8 @@ import {
   HelmError,
   classifyAgentError,
   providerError,
+  toolError,
+  harnessError,
   type AgentError,
   type ProviderError,
   type ToolError,
@@ -123,5 +125,39 @@ describe("providerError helper", () => {
   it("sets retryable=false for unknown", () => {
     const err = providerError("unknown", "???");
     expect(err.agentError.retryable).toBe(false);
+  });
+
+  it("propagates cause on providerError, toolError, and harnessError", () => {
+    const root = new Error("root cause");
+    const pErr = providerError("network", "net fail", undefined, root);
+    expect(pErr.cause).toBe(root);
+
+    const tErr = toolError("tool_timeout", "timed out", "bash", true, root);
+    expect(tErr.agentError).toEqual({
+      type: "tool",
+      category: "tool_timeout",
+      message: "timed out",
+      retryable: true,
+      toolName: "bash",
+    });
+    expect(tErr.cause).toBe(root);
+
+    const hErr = harnessError("max_turns", "limit reached", false, root);
+    expect(hErr.agentError).toEqual({
+      type: "harness",
+      category: "max_turns",
+      message: "limit reached",
+      retryable: false,
+    });
+    expect(hErr.cause).toBe(root);
+  });
+
+  it("does not trust forged Error with name HelmError missing agentError", () => {
+    const forged = new Error("fake");
+    forged.name = "HelmError";
+    const result = classifyAgentError(forged);
+    expect(result.type).toBe("provider");
+    expect(result.category).toBe("unknown");
+    expect(result.message).toBe("fake");
   });
 });

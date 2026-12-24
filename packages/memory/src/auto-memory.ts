@@ -7,42 +7,46 @@ export function detectAutoMemoryTriggers(
   assistantMessage: string,
 ): AutoMemoryTrigger | null {
   const lower = userMessage.toLowerCase();
+  const assistantLower = assistantMessage.toLowerCase();
 
-  // Correction: user corrects the agent
+  // Correction: user explicitly corrects the agent
   if (
+    lower.includes("不要这样") ||
     lower.includes("不要") ||
     lower.includes("不对") ||
     lower.includes("错了") ||
-    lower.includes("wrong") ||
-    lower.includes("don't") ||
-    lower.includes("actually") ||
     lower.includes("纠正") ||
-    lower.includes("correction")
+    /\b(?:that's wrong|you're wrong|wrong approach|correction:|no,\s+actually|don't do that)\b/.test(lower) ||
+    /\bwrong\b/.test(lower)
   ) {
     return "correction";
   }
 
-  // Discovery: agent discovers something new
+  // Discovery: explicit instruction to remember something
   if (
     lower.includes("记住") ||
-    lower.includes("remember") ||
-    lower.includes("note that") ||
-    lower.includes("keep in mind")
+    /\b(?:remember (?:this|that|to)|note that|keep in mind)\b/.test(lower)
   ) {
     return "discovery";
   }
 
-  // Preference: user expresses a preference
+  // Preference: explicit user style/tooling preference
   if (
     lower.includes("我喜欢") ||
     lower.includes("我偏好") ||
-    lower.includes("i prefer") ||
-    lower.includes("i like") ||
-    lower.includes("always") ||
     lower.includes("从不") ||
-    lower.includes("never")
+    /\b(?:i prefer|i like to|i always prefer|always use|never use)\b/.test(lower)
   ) {
     return "preference";
+  }
+
+  // Debug success: assistant resolved a bug/root cause with verification
+  if (
+    assistantLower &&
+    /(?:root cause|fixed the bug|issue was caused by|问题根因|已修复)/.test(assistantLower) &&
+    /(?:tests? pass|all passing|verified|测试通过)/.test(assistantLower)
+  ) {
+    return "debug_success";
   }
 
   return null;

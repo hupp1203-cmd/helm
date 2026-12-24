@@ -30,8 +30,11 @@ export class TokenBudget {
   readonly warnThreshold: number;
 
   constructor(maxTokens: number, warnThreshold: number = DEFAULT_WARN_THRESHOLD) {
-    if (maxTokens <= 0) {
+    if (!Number.isFinite(maxTokens) || maxTokens <= 0) {
       throw new Error("maxTokens must be positive");
+    }
+    if (!Number.isFinite(warnThreshold) || warnThreshold <= 0 || warnThreshold > 1) {
+      throw new Error("warnThreshold must be a finite number in (0, 1]");
     }
     this.maxTokens = maxTokens;
     this.warnThreshold = warnThreshold;
@@ -54,6 +57,9 @@ export class TokenBudget {
   }
 
   consume(tokens: number): void {
+    if (!Number.isFinite(tokens) || tokens < 0) {
+      throw new Error("tokens must be a non-negative finite number");
+    }
     this._usedTokens += tokens;
   }
 

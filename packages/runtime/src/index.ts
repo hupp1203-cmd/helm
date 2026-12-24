@@ -1,6 +1,6 @@
 export { ScriptedProvider, type ScriptedErrorEntry, type ScriptedResponse } from "./scripted-provider.js";
 export { AgentLoop, type AgentLoopOptions, type AgentLoopResult, type MessageRecord, type HookRuntimeLike } from "./agent-loop.js";
-export { ToolRuntime } from "./tool-runtime.js";
+export { ToolRuntime, type ApprovalHandler } from "./tool-runtime.js";
 export { PermissionRuntime } from "./permission-runtime.js";
 export {
   type RetryPolicy,
@@ -18,10 +18,11 @@ export {
   createEditTool,
   createLsTool,
   createGlobTool,
+  createGrepTool,
   registerFileTools,
   FILE_TOOL_RISK_LEVELS,
 } from "./file-tools.js";
-export type { FileToolOptions } from "./file-tools.js";
+export type { FileToolOptions, GrepMatch } from "./file-tools.js";
 export { BashSafety } from "./bash-safety.js";
 export type { BashSafetyResult } from "./bash-safety.js";
 export { createBashTool, registerBashTool, BASH_TOOL_RISK_LEVEL } from "./bash-tool.js";

@@ -62,17 +62,31 @@ export class StreamingBus {
     };
   }
 
+  /** Unsubscribe a previously registered handler. */
+  off(handler: StreamingEventHandler): void {
+    this.handlers.delete(handler);
+  }
+
+  /** Remove all active subscribers. */
+  clear(): void {
+    this.handlers.clear();
+  }
+
   /** Emit a streaming event to all subscribers. Synchronous. */
   emit(event: StreamingEvent): void {
     this.updateStats(event);
-    for (const handler of this.handlers) {
-      handler(event);
+    for (const handler of [...this.handlers]) {
+      try {
+        handler(event);
+      } catch {
+        // Isolate subscriber errors so remaining listeners and providers continue
+      }
     }
   }
 
-  /** Current aggregate statistics. */
+  /** Current aggregate statistics (shallow copy). */
   get stats(): Readonly<StreamingStats> {
-    return this._stats;
+    return { ...this._stats };
   }
 
   /** Reset all statistics to zero. */

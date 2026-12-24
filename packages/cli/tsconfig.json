@@ -14,7 +14,13 @@
     { "path": "../skill" },
     { "path": "../provider-deepseek" },
     { "path": "../memory" },
-    { "path": "../checkpoint" }
+    { "path": "../checkpoint" },
+    { "path": "../prompt" },
+    { "path": "../hooks" },
+    { "path": "../telemetry" },
+    { "path": "../usage" },
+    { "path": "../eval" },
+    { "path": "../replay" }
   ],
   "include": ["bin/**/*.ts", "src/**/*.ts"]
 }

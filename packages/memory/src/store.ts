@@ -1,8 +1,9 @@
 // packages/memory/src/store.ts
-import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
+import { homedir } from "node:os";
 import { join, resolve, basename } from "node:path";
+import { matchesGlobs } from "./rules.js";
 import type {
-  MemoryScope,
   MemoryEntry,
   MemoryRule,
   MemoryLoadResult,
@@ -14,11 +15,17 @@ const DEFAULT_MAX_CHARS = 25 * 1024; // 25KB
 const DEFAULT_MAX_LINES = 200;
 
 function userMemoryDir(): string {
-  return resolve(process.env.HOME ?? "/tmp", ".helm", "memory");
+  return resolve(homedir(), ".helm", "memory");
 }
 
 function projectMemoryDir(): string {
   return resolve(process.cwd(), ".helm", "memory");
+}
+
+function atomicWriteFile(filePath: string, content: string): void {
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  writeFileSync(tmpPath, content, "utf-8");
+  renameSync(tmpPath, filePath);
 }
 
 /**
@@ -54,13 +61,14 @@ export class MemoryStore {
     };
 
     // Load user-level memories
-    this.loadFile(this.userDir, "user.md", "user", result);
+    this.loadFile(this.userDir, "user.md", "user", "instruction", result);
     // Load project-level memories
-    this.loadFile(this.projectDir, "project.md", "project", result);
+    this.loadFile(this.projectDir, "project.md", "project", "instruction", result);
     // Load auto memories
-    this.loadFile(this.projectDir, "auto.md", "project", result);
-    // Load rules
-    this.loadRules(result);
+    this.loadFile(this.projectDir, "auto.md", "project", "auto", result);
+    // Load rules from both user and project directories
+    this.loadRulesFromDir(join(this.userDir, "rules"), result);
+    this.loadRulesFromDir(join(this.projectDir, "rules"), result);
 
     // Check size limits
     const totalChars = [...result.instructions, ...result.auto]
@@ -115,86 +123,50 @@ export class MemoryStore {
     return result.rules.filter((rule) => matchesGlobs(filePath, rule.globs));
   }
 
-  /** Write an auto-memory entry to project auto.md. */
+  /** Write an auto-memory entry to project auto.md (atomic). */
   writeAutoMemory(write: AutoMemoryWrite): void {
     const autoPath = join(this.projectDir, "auto.md");
     ensureDir(this.projectDir);
 
-    let existing = "";
-    if (existsSync(autoPath)) {
-      existing = readFileSync(autoPath, "utf-8");
-    }
-
-    const timestamp = new Date().toISOString().split("T")[0];
+    const existing = existsSync(autoPath) ? readFileSync(autoPath, "utf-8") : "";
+    const timestamp = new Date().toISOString().split("T")[0]!;
     const section = `\n\n### ${write.trigger}: ${timestamp}\n\n${write.content}${write.context ? `\n\nContext: ${write.context}` : ""}\n`;
 
-    // Update frontmatter if exists, or create new
-    if (existing.startsWith("---")) {
-      const endIdx = existing.indexOf("---", 3);
-      if (endIdx !== -1) {
-        const frontmatter = existing.slice(0, endIdx + 3);
-        const body = existing.slice(endIdx + 3);
-        // Update updated field
-        const updatedFrontmatter = frontmatter.replace(
-          /updated: .*/,
-          `updated: ${timestamp}`,
-        );
-        writeFileSync(autoPath, updatedFrontmatter + body + section, "utf-8");
-      } else {
-        writeFileSync(autoPath, existing + section, "utf-8");
-      }
-    } else {
-      const header = `---\ntype: auto\nproject: ${this.getProjectName()}\ncreated: ${timestamp}\nupdated: ${timestamp}\n---\n`;
-      writeFileSync(autoPath, header + (existing || "\n") + section, "utf-8");
-    }
-
-    // Invalidate cache
+    const next = appendWithFrontmatter(existing, "auto", this.getProjectName(), timestamp, section);
+    atomicWriteFile(autoPath, next);
     this.loaded = null;
   }
 
-  /** Write a project instruction memory. */
+  /** Write a project instruction memory (atomic). */
   writeProjectInstruction(content: string, heading?: string): void {
     const projectPath = join(this.projectDir, "project.md");
     ensureDir(this.projectDir);
 
-    let existing = "";
-    if (existsSync(projectPath)) {
-      existing = readFileSync(projectPath, "utf-8");
-    }
-
-    const timestamp = new Date().toISOString().split("T")[0];
+    const existing = existsSync(projectPath) ? readFileSync(projectPath, "utf-8") : "";
+    const timestamp = new Date().toISOString().split("T")[0]!;
     const section = heading ? `\n\n## ${heading}\n\n${content}\n` : `\n\n${content}\n`;
 
-    if (existing.startsWith("---")) {
-      const endIdx = existing.indexOf("---", 3);
-      if (endIdx !== -1) {
-        const frontmatter = existing.slice(0, endIdx + 3);
-        const body = existing.slice(endIdx + 3);
-        const updatedFrontmatter = frontmatter.replace(
-          /updated: .*/,
-          `updated: ${timestamp}`,
-        );
-        writeFileSync(projectPath, updatedFrontmatter + body + section, "utf-8");
-      } else {
-        writeFileSync(projectPath, existing + section, "utf-8");
-      }
-    } else {
-      const header = `---\ntype: instruction\nproject: ${this.getProjectName()}\ncreated: ${timestamp}\nupdated: ${timestamp}\n---\n`;
-      writeFileSync(projectPath, header + (existing || "\n") + section, "utf-8");
-    }
-
+    const next = appendWithFrontmatter(existing, "instruction", this.getProjectName(), timestamp, section);
+    atomicWriteFile(projectPath, next);
     this.loaded = null;
   }
 
-  /** Search memory content by keyword (case-insensitive). */
+  /** Search memory content, headings, and rule descriptions (case-insensitive). */
   search(keyword: string): Array<{ entry: MemoryEntry | MemoryRule; match: string }> {
+    const trimmed = keyword.trim();
+    if (!trimmed) return [];
+
     const result = this.load();
-    const lower = keyword.toLowerCase();
+    const lower = trimmed.toLowerCase();
     const matches: Array<{ entry: MemoryEntry | MemoryRule; match: string }> = [];
 
     for (const entry of [...result.instructions, ...result.auto]) {
-      const content = entry.content.toLowerCase();
-      if (content.includes(lower)) {
+      const heading = entry.heading ?? "";
+      if (heading.toLowerCase().includes(lower)) {
+        matches.push({ entry, match: heading });
+        continue;
+      }
+      if (entry.content.toLowerCase().includes(lower)) {
         const lines = entry.content.split("\n");
         const matchLine = lines.find((l) => l.toLowerCase().includes(lower));
         matches.push({ entry, match: matchLine?.trim() ?? entry.content.slice(0, 80) });
@@ -202,8 +174,11 @@ export class MemoryStore {
     }
 
     for (const rule of result.rules) {
-      const content = rule.content.toLowerCase();
-      if (content.includes(lower)) {
+      if (rule.description.toLowerCase().includes(lower)) {
+        matches.push({ entry: rule, match: rule.description });
+        continue;
+      }
+      if (rule.content.toLowerCase().includes(lower)) {
         const lines = rule.content.split("\n");
         const matchLine = lines.find((l) => l.toLowerCase().includes(lower));
         matches.push({ entry: rule, match: matchLine?.trim() ?? rule.content.slice(0, 80) });
@@ -213,21 +188,32 @@ export class MemoryStore {
     return matches;
   }
 
-  /** Clear all memory for a given scope. */
+  /** Clear memory for a given scope ("session" clears cache; "project" clears project files; "all" clears user + project). */
   clear(scope: "session" | "project" | "all"): void {
-    if (scope === "session" || scope === "all") {
-      this.loaded = null;
-    }
+    this.loaded = null;
+
     if (scope === "project" || scope === "all") {
       const autoPath = join(this.projectDir, "auto.md");
       if (existsSync(autoPath)) {
-        writeFileSync(autoPath, "", "utf-8");
+        atomicWriteFile(autoPath, "");
       }
-      this.loaded = null;
+      const projectPath = join(this.projectDir, "project.md");
+      if (existsSync(projectPath)) {
+        atomicWriteFile(projectPath, "");
+      }
+      clearRulesDir(join(this.projectDir, "rules"));
+    }
+
+    if (scope === "all") {
+      const userPath = join(this.userDir, "user.md");
+      if (existsSync(userPath)) {
+        atomicWriteFile(userPath, "");
+      }
+      clearRulesDir(join(this.userDir, "rules"));
     }
   }
 
-  /** Export all memory as a single markdown string. */
+  /** Export all memory as a lossless markdown string preserving scopes and rule metadata. */
   exportAll(): string {
     const result = this.load();
     const parts: string[] = ["# Helm Memory Export\n"];
@@ -235,6 +221,7 @@ export class MemoryStore {
     if (result.instructions.length > 0) {
       parts.push("## Instructions\n");
       for (const entry of result.instructions) {
+        parts.push(`<!-- scope:${entry.scope} type:instruction -->`);
         if (entry.heading) parts.push(`### ${entry.heading}`);
         parts.push(entry.content);
         parts.push("");
@@ -244,6 +231,7 @@ export class MemoryStore {
     if (result.auto.length > 0) {
       parts.push("## Auto Memory\n");
       for (const entry of result.auto) {
+        parts.push(`<!-- scope:${entry.scope} type:auto -->`);
         if (entry.heading) parts.push(`### ${entry.heading}`);
         parts.push(entry.content);
         parts.push("");
@@ -253,6 +241,7 @@ export class MemoryStore {
     if (result.rules.length > 0) {
       parts.push("## Rules\n");
       for (const rule of result.rules) {
+        parts.push(`<!-- rule:${JSON.stringify({ name: basename(rule.source), description: rule.description, globs: rule.globs })} -->`);
         parts.push(`### ${rule.description || basename(rule.source)}`);
         parts.push(rule.content);
         parts.push("");
@@ -262,20 +251,17 @@ export class MemoryStore {
     return parts.join("\n");
   }
 
-  /** Import memory from a markdown string (appends to project memory). */
+  /** Import memory from a markdown string (appends to project memory atomically). */
   importAll(content: string): void {
     const projectPath = join(this.projectDir, "project.md");
     ensureDir(this.projectDir);
 
-    const timestamp = new Date().toISOString().split("T")[0];
-    const header = `---\ntype: instruction\nproject: ${this.getProjectName()}\ncreated: ${timestamp}\nupdated: ${timestamp}\n---\n\n`;
-
-    if (existsSync(projectPath)) {
-      const existing = readFileSync(projectPath, "utf-8");
-      writeFileSync(projectPath, existing + "\n\n" + content, "utf-8");
-    } else {
-      writeFileSync(projectPath, header + content, "utf-8");
-    }
+    const timestamp = new Date().toISOString().split("T")[0]!;
+    const existing = existsSync(projectPath) ? readFileSync(projectPath, "utf-8") : "";
+    const next = existing
+      ? `${existing}\n\n${content}`
+      : `---\ntype: instruction\nproject: ${this.getProjectName()}\ncreated: ${timestamp}\nupdated: ${timestamp}\n---\n\n${content}`;
+    atomicWriteFile(projectPath, next);
 
     this.loaded = null;
   }
@@ -299,23 +285,34 @@ export class MemoryStore {
 
   // ── Private helpers ───────────────────────────────────────────────────────
 
-  private loadFile(dir: string, filename: string, scope: "user" | "project", result: MemoryLoadResult): void {
+  private loadFile(
+    dir: string,
+    filename: string,
+    scope: "user" | "project",
+    defaultType: "instruction" | "auto",
+    result: MemoryLoadResult,
+  ): void {
     const filePath = join(dir, filename);
     if (!existsSync(filePath)) return;
 
     try {
       const raw = readFileSync(filePath, "utf-8");
-      const lines = raw.split("\n");
+      if (!raw.trim()) return;
+      const lines = raw.replace(/\r\n/g, "\n").split("\n");
       result.totalLines += lines.length;
 
       const { frontmatter, body } = parseFrontmatter(raw);
+      const entryType: "instruction" | "auto" =
+        frontmatter.type === "auto" || frontmatter.type === "instruction"
+          ? frontmatter.type
+          : defaultType;
       const sections = splitSections(body);
 
       for (const section of sections) {
         const entry: MemoryEntry = {
           id: `${filePath}#${section.heading ?? "root"}`,
           scope,
-          type: (frontmatter.type as "instruction" | "auto") ?? "instruction",
+          type: entryType,
           source: filePath,
           heading: section.heading,
           content: section.content.trim(),
@@ -338,8 +335,7 @@ export class MemoryStore {
     }
   }
 
-  private loadRules(result: MemoryLoadResult): void {
-    const rulesDir = join(this.projectDir, "rules");
+  private loadRulesFromDir(rulesDir: string, result: MemoryLoadResult): void {
     if (!existsSync(rulesDir)) return;
 
     try {
@@ -350,13 +346,11 @@ export class MemoryStore {
 
         try {
           const raw = readFileSync(filePath, "utf-8");
-          const lines = raw.split("\n");
+          const lines = raw.replace(/\r\n/g, "\n").split("\n");
           result.totalLines += lines.length;
 
-          const { frontmatter, body } = parseFrontmatter(raw);
-          const globs = frontmatter.globs
-            ? frontmatter.globs.split(",").map((g: string) => g.trim())
-            : [];
+          const { frontmatter, lists, body } = parseFrontmatter(raw);
+          const globs = parseGlobsField(frontmatter.globs, lists.globs);
 
           result.rules.push({
             source: filePath,
@@ -386,45 +380,126 @@ export class MemoryStore {
 
 // ── Utility functions ───────────────────────────────────────────────────────
 
-/** Parse YAML frontmatter from markdown content. */
-function parseFrontmatter(raw: string): { frontmatter: Record<string, string>; body: string } {
+function appendWithFrontmatter(
+  existing: string,
+  defaultType: "auto" | "instruction",
+  projectName: string,
+  timestamp: string,
+  section: string,
+): string {
+  const normalized = existing.replace(/\r\n/g, "\n");
+  const fmMatch = normalized.match(/^---[ \t]*\n([\s\S]*?)^---[ \t]*(?:\n|$)([\s\S]*)$/m);
+  if (fmMatch && fmMatch.index === 0) {
+    let fm = fmMatch[1]!;
+    if (/^updated:/m.test(fm)) {
+      fm = fm.replace(/^updated:.*$/m, `updated: ${timestamp}`);
+    } else {
+      fm = `${fm.trimEnd()}\nupdated: ${timestamp}\n`;
+    }
+    return `---\n${fm}---\n${fmMatch[2]!}${section}`;
+  }
+  const header = `---\ntype: ${defaultType}\nproject: ${projectName}\ncreated: ${timestamp}\nupdated: ${timestamp}\n---\n`;
+  return header + (normalized || "\n") + section;
+}
+
+/** Parse YAML frontmatter (supporting CRLF, key:value, and YAML list arrays). */
+function parseFrontmatter(raw: string): {
+  frontmatter: Record<string, string>;
+  lists: Record<string, string[]>;
+  body: string;
+} {
+  const normalized = raw.replace(/\r\n/g, "\n");
   const frontmatter: Record<string, string> = {};
+  const lists: Record<string, string[]> = {};
 
-  if (!raw.startsWith("---")) {
-    return { frontmatter, body: raw };
+  const match = normalized.match(/^---[ \t]*\n([\s\S]*?)^---[ \t]*(?:\n|$)([\s\S]*)$/m);
+  if (!match || match.index !== 0) {
+    return { frontmatter, lists, body: normalized };
   }
 
-  const endIdx = raw.indexOf("---", 3);
-  if (endIdx === -1) {
-    return { frontmatter, body: raw };
-  }
+  const yamlContent = match[1]!;
+  const body = match[2]!.trim();
 
-  const yamlContent = raw.slice(3, endIdx).trim();
-  const body = raw.slice(endIdx + 3).trim();
+  let currentListKey: string | null = null;
+  for (const rawLine of yamlContent.split("\n")) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
 
-  for (const line of yamlContent.split("\n")) {
-    const colonIdx = line.indexOf(":");
+    if (currentListKey && /^-\s+/.test(trimmed)) {
+      const item = trimmed.replace(/^-\s+/, "").trim().replace(/^["']|["']$/g, "");
+      if (item) lists[currentListKey]!.push(item);
+      continue;
+    }
+
+    currentListKey = null;
+    const colonIdx = rawLine.indexOf(":");
     if (colonIdx !== -1) {
-      const key = line.slice(0, colonIdx).trim();
-      const value = line.slice(colonIdx + 1).trim();
-      frontmatter[key] = value;
+      const key = rawLine.slice(0, colonIdx).trim();
+      const value = rawLine.slice(colonIdx + 1).trim();
+      if (value === "") {
+        lists[key] = [];
+        currentListKey = key;
+      } else {
+        frontmatter[key] = value;
+      }
     }
   }
 
-  return { frontmatter, body };
+  return { frontmatter, lists, body };
 }
 
-/** Split markdown body into sections by headings. */
+function parseGlobsField(scalar: string | undefined, list: string[] | undefined): string[] {
+  if (list && list.length > 0) return list;
+  if (!scalar) return [];
+  const trimmed = scalar.trim();
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        return parsed.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((s) => s.trim());
+      }
+    } catch {
+      // Fallback: strip brackets and split commas
+      return trimmed
+        .slice(1, -1)
+        .split(",")
+        .map((s) => s.trim().replace(/^["']|["']$/g, ""))
+        .filter(Boolean);
+    }
+  }
+  return trimmed
+    .split(",")
+    .map((g) => g.trim().replace(/^["']|["']$/g, ""))
+    .filter(Boolean);
+}
+
+/** Split markdown body into sections by headings, ignoring headings inside fenced code blocks. */
 function splitSections(body: string): Array<{ heading: string | null; content: string }> {
   if (!body) return [{ heading: null, content: "" }];
 
   const sections: Array<{ heading: string | null; content: string }> = [];
-  const lines = body.split("\n");
+  const lines = body.replace(/\r\n/g, "\n").split("\n");
   let currentHeading: string | null = null;
   let currentLines: string[] = [];
+  let inFence = false;
+  let fenceChar = "";
 
   for (const line of lines) {
-    const match = line.match(/^(#{1,3})\s+(.+)$/);
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]![0]!;
+      if (!inFence) {
+        inFence = true;
+        fenceChar = marker;
+      } else if (marker === fenceChar) {
+        inFence = false;
+        fenceChar = "";
+      }
+      currentLines.push(line);
+      continue;
+    }
+
+    const match = !inFence ? line.match(/^(#{1,3})\s+(.+)$/) : null;
     if (match) {
       if (currentLines.length > 0 || currentHeading) {
         sections.push({
@@ -449,55 +524,17 @@ function splitSections(body: string): Array<{ heading: string | null; content: s
   return sections;
 }
 
-/** Check if a file path matches any of the glob patterns. */
-function matchesGlobs(filePath: string, globs: string[]): boolean {
-  if (globs.length === 0) return true; // no globs = match all
-
-  for (const glob of globs) {
-    if (matchGlob(filePath, glob)) return true;
-  }
-  return false;
-}
-
-/** Simple glob matching (supports **, *, ?). */
-function matchGlob(filePath: string, pattern: string): boolean {
-  const normalizedPath = filePath.replace(/\\/g, "/");
-  const normalizedPattern = pattern.replace(/\\/g, "/");
-
-  // Build regex from glob pattern character by character
-  let regexStr = "";
-  let i = 0;
-  while (i < normalizedPattern.length) {
-    const c = normalizedPattern[i];
-    if (c === "*" && normalizedPattern[i + 1] === "*") {
-      // ** — match any number of path segments (including zero)
-      if (normalizedPattern[i + 2] === "/") {
-        regexStr += "(.*/)?";
-        i += 3;
-      } else {
-        regexStr += ".*";
-        i += 2;
+function clearRulesDir(rulesDir: string): void {
+  if (!existsSync(rulesDir)) return;
+  try {
+    for (const entry of readdirSync(rulesDir, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith(".md")) {
+        unlinkSync(join(rulesDir, entry.name));
       }
-    } else if (c === "*") {
-      // * — match within a single segment (no slash)
-      regexStr += "[^/]*";
-      i++;
-    } else if (c === "?") {
-      // ? — match a single non-slash character
-      regexStr += "[^/]";
-      i++;
-    } else if (".+^${}()|[]\\".includes(c)) {
-      // Escape regex special characters
-      regexStr += "\\" + c;
-      i++;
-    } else {
-      regexStr += c;
-      i++;
     }
+  } catch {
+    // Non-fatal
   }
-
-  const regex = new RegExp(`^${regexStr}$`);
-  return regex.test(normalizedPath);
 }
 
 /** Ensure a directory exists. */

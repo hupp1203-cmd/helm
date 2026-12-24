@@ -1,5 +1,6 @@
 // packages/cli/src/keybindings.ts
 import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { resolve } from "node:path";
 
 export type KeyAction =
@@ -33,19 +34,37 @@ const DEFAULTS: Array<[KeyAction, KeyBinding]> = [
   ["escape",      { name: "escape" }],
 ];
 
+function isValidKeyBinding(v: unknown): v is KeyBinding {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const o = v as Record<string, unknown>;
+  if (typeof o.name !== "string" || !o.name) return false;
+  if (o.ctrl !== undefined && typeof o.ctrl !== "boolean") return false;
+  if (o.shift !== undefined && typeof o.shift !== "boolean") return false;
+  if (o.sequence !== undefined && typeof o.sequence !== "string") return false;
+  return true;
+}
+
 export function loadKeybindings(): Keybindings {
   const map: Keybindings = new Map();
   for (const [action, binding] of DEFAULTS) {
     map.set(action, [binding]);
   }
 
-  const userFile = resolve(process.env.HOME ?? "/tmp", ".helm", "keybindings.json");
+  const userFile = resolve(homedir(), ".helm", "keybindings.json");
   if (existsSync(userFile)) {
     try {
-      const user = JSON.parse(readFileSync(userFile, "utf-8")) as Record<string, KeyBinding[]>;
-      for (const [action, bindings] of Object.entries(user)) {
+      const parsed: unknown = JSON.parse(readFileSync(userFile, "utf-8"));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return map;
+      }
+      for (const [action, bindings] of Object.entries(parsed as Record<string, unknown>)) {
         if (map.has(action as KeyAction)) {
-          map.set(action as KeyAction, bindings);
+          if (Array.isArray(bindings)) {
+            const valid = bindings.filter(isValidKeyBinding);
+            if (valid.length > 0) {
+              map.set(action as KeyAction, valid);
+            }
+          }
         } else {
           process.stderr.write(`[helm] keybindings: unknown action "${action}", ignored\n`);
         }

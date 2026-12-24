@@ -204,4 +204,48 @@ describe("runtime", () => {
     const trust = runtime.getTrust();
     expect(trust.list()).toHaveLength(0);
   });
+
+  it("chains modified tool_input between modify hooks and short-circuits on deny", async () => {
+    const mod1 = join(tempDir, "mod1.sh");
+    writeFileSync(
+      mod1,
+      `#!/bin/sh\necho '{"decision":"modify","modified_input":{"step":1}}'`,
+    );
+    chmodSync(mod1, 0o755);
+
+    const mod2 = join(tempDir, "mod2.sh");
+    writeFileSync(
+      mod2,
+      `#!/bin/sh\ncat | grep -q '"step":1' && echo '{"decision":"modify","modified_input":{"step":2}}' || echo '{"decision":"deny","reason":"missing step 1"}'`,
+    );
+    chmodSync(mod2, 0o755);
+
+    createHooksConfig({
+      hooks: {
+        "pre:tool": [
+          { handlers: [{ type: "command", command: mod1 }, { type: "command", command: mod2 }] },
+        ],
+      },
+    });
+    const rtModify = new HookRuntime({ projectRoot: tempDir, bypassTrust: true });
+    const resModify = await rtModify.execute("pre:tool", { toolName: "bash", toolInput: { step: 0 } });
+    expect(resModify?.decision).toBe("modify");
+    expect(resModify?.modifiedInput).toEqual({ step: 2 });
+
+    const denyScript = createHookScript("deny-first.sh", '{"decision":"deny","reason":"stop here"}');
+    const afterScript = createHookScript("after.sh", '{"system_message":"should not run"}');
+    createHooksConfig({
+      hooks: {
+        "pre:tool": [
+          { handlers: [{ type: "command", command: mod1 }, { type: "command", command: denyScript }, { type: "command", command: afterScript }] },
+        ],
+      },
+    });
+    const rtDeny = new HookRuntime({ projectRoot: tempDir, bypassTrust: true });
+    const resDeny = await rtDeny.execute("pre:tool", { toolName: "bash", toolInput: { step: 0 } });
+    expect(resDeny?.decision).toBe("deny");
+    expect(resDeny?.reason).toBe("stop here");
+    expect(resDeny?.modifiedInput).toBeUndefined();
+    expect(resDeny?.results).toHaveLength(2);
+  });
 });

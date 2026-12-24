@@ -70,12 +70,14 @@ const RISK_ORDER: Record<RiskLevel, number> = {
 
 /**
  * Returns true when `toolRisk` is at or below `threshold`.
- * Tools without a risk level are treated as CRITICAL (conservative).
+ * Tools without a risk level are never auto-approved (returns false).
  */
 export function riskAtOrBelow(
   toolRisk: RiskLevel | undefined,
   threshold: RiskLevel,
 ): boolean {
-  const effective = toolRisk ?? RiskLevel.CRITICAL;
-  return RISK_ORDER[effective] <= RISK_ORDER[threshold];
+  if (toolRisk === undefined) {
+    return false;
+  }
+  return RISK_ORDER[toolRisk] <= RISK_ORDER[threshold];
 }

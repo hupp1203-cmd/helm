@@ -138,8 +138,7 @@ describe("prompt-builder", () => {
         .append("Second append")
         .build();
 
-      // Second append overwrites first (by design — append sets, not accumulates)
-      expect(prompt.layers.append).toBe("Second append");
+      expect(prompt.layers.append).toBe("First append\n\nSecond append");
     });
   });
 

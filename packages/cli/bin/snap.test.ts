@@ -276,3 +276,90 @@ describe("status bar width breakpoints snapshots", () => {
     expect(r).toContain("3bg");
   });
 });
+
+describe("M4 CLI UI hardening", () => {
+  afterEach(() => { vi.resetModules(); });
+
+  it("no-color preset produces zero ANSI escapes and empty reset", async () => {
+    const { buildTheme } = await import("../src/theme.js");
+    const t = buildTheme("no-color", "no-color");
+    expect(t.reset).toBe("");
+    expect(t.accent("hi")).toBe("hi");
+    expect(t.bold("hi")).toBe("hi");
+    expect(t.error("hi")).toBe("hi");
+  });
+
+  it("setActiveTheme mutates shared theme object live", async () => {
+    const { theme, setActiveTheme, getActiveThemeName } = await import("../src/theme.js");
+    const orig = getActiveThemeName();
+    const prevForce = process.env.FORCE_COLOR;
+    process.env.FORCE_COLOR = "1";
+    try {
+      setActiveTheme("high-contrast");
+      expect(getActiveThemeName()).toBe("high-contrast");
+      expect(theme.accent("x")).toMatch(/\x1b\[/);
+      setActiveTheme("no-color");
+      expect(getActiveThemeName()).toBe("no-color");
+      expect(theme.accent("x")).toBe("x");
+      expect(theme.reset).toBe("");
+    } finally {
+      if (prevForce === undefined) delete process.env.FORCE_COLOR;
+      else process.env.FORCE_COLOR = prevForce;
+      setActiveTheme(orig);
+    }
+  });
+
+  it("sanitize strips CR, 8-bit CSI, DCS/APC/PM/SOS, unterminated OSC, 2-byte ESC while preserving SGR", async () => {
+    const { sanitize, isBinary } = await import("../src/sanitize.js");
+    expect(sanitize("a\r\nb\rc")).toBe("a\nb c".replace(" ", ""));
+    expect(sanitize("\x9b31mred\x9b0m")).toBe("red");
+    expect(sanitize("\x1bP1;2|payload\x1b\\ok")).toBe("ok");
+    expect(sanitize("\x1b_app\x1b\\ok")).toBe("ok");
+    expect(sanitize("\x1b]0;unterminated title")).toBe("");
+    expect(sanitize("\x1b7saved\x1b8restored\x1bc")).toBe("savedrestored");
+    expect(sanitize("\x1b[32mgreen\x1b[0m")).toBe("\x1b[32mgreen\x1b[0m");
+    expect(isBinary(Buffer.alloc(0))).toBe(false);
+  });
+
+  it("status bar renders auto-deny without warning glyph", async () => {
+    const { renderStatusBar } = await import("../src/status-bar.js");
+    const { buildTheme } = await import("../src/theme.js");
+    const t = buildTheme("no-color");
+    const r = renderStatusBar({
+      theme: t, cols: 100,
+      model: "ds", mode: "auto-deny",
+      contextPct: 20, cost: null, durationMs: 0,
+      currentTool: null, bgTasks: 0,
+    });
+    expect(r).toContain("⊘ auto-deny");
+    expect(r).not.toContain("⚠");
+  });
+
+  it("renderMd strips fence language tag and anchors headings to line start", async () => {
+    const { renderMd } = await import("../src/transcript.js");
+    const { buildTheme } = await import("../src/theme.js");
+    const t = buildTheme("no-color");
+    const md = "# Title\n#### Sub\nnot ## heading\n```ts\nconst x = 1;\n```";
+    const out = renderMd(md, t);
+    expect(out).toContain("Title");
+    expect(out).toContain("Sub");
+    expect(out).toContain("not ## heading");
+    expect(out).toContain("const x = 1;");
+    expect(out).not.toContain("```ts");
+  });
+
+  it("TurnStateMachine enqueue while running keeps state running and allows cancelling", async () => {
+    const { TurnStateMachine } = await import("../src/state-machine.js");
+    const sm = new TurnStateMachine();
+    sm.send("sending");
+    sm.send("running");
+    sm.enqueue("follow-up");
+    expect(sm.state).toBe("running");
+    expect(sm.pendingInput).toBe("follow-up");
+    expect(sm.canSend("cancelling")).toBe(true);
+    sm.send("cancelling");
+    expect(sm.state).toBe("cancelling");
+    sm.send("idle");
+    expect(sm.dequeue()).toBe("follow-up");
+  });
+});

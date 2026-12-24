@@ -36,4 +36,12 @@ describe("createAutoMemoryWrite", () => {
     const write = createAutoMemoryWrite("correction", "use interface not type");
     expect(write.context).toBeUndefined();
   });
+
+  it("detects debug_success from assistantMessage and avoids casual false positives", () => {
+    expect(
+      detectAutoMemoryTriggers("why did it fail?", "The root cause was a null check. Fixed the bug and all tests pass."),
+    ).toBe("debug_success");
+    expect(detectAutoMemoryTriggers("I don't know if this works", "")).toBeNull();
+    expect(detectAutoMemoryTriggers("It is actually nice today", "")).toBeNull();
+  });
 });

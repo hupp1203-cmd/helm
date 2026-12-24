@@ -1,5 +1,7 @@
+import { execFile } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { promisify } from "node:util";
 import { CheckpointStore } from "./store.js";
 import type {
   Checkpoint,
@@ -10,6 +12,13 @@ import type {
   RestoreResult,
 } from "./types.js";
 
+const execFileAsync = promisify(execFile);
+
+function isInsideRoot(root: string, target: string): boolean {
+  const rel = path.relative(path.resolve(root), path.resolve(target));
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
 // ── Checkpoint Manager ───────────────────────────────────────────────────
 // High-level API for checkpoint lifecycle: create, restore, summarize.
 
@@ -19,6 +28,7 @@ export class CheckpointManager {
   private counter = 0;
   private enabled: boolean;
   private maxFileSize: number;
+  private workspaceRoot?: string;
 
   constructor(opts: CheckpointManagerOptions) {
     this.store = new CheckpointStore({
@@ -28,6 +38,20 @@ export class CheckpointManager {
     this.sessionId = opts.sessionId;
     this.enabled = opts.enabled !== false;
     this.maxFileSize = opts.maxFileSize ?? 1024 * 1024; // 1MB default
+    this.workspaceRoot = opts.workspaceRoot ? path.resolve(opts.workspaceRoot) : undefined;
+    this.counter = this.detectMaxCounter();
+  }
+
+  private detectMaxCounter(): number {
+    let max = 0;
+    for (const entry of this.store.list(this.sessionId)) {
+      const m = /^cp-(\d+)$/.exec(entry.id);
+      if (m) {
+        const n = Number.parseInt(m[1]!, 10);
+        if (n > max) max = n;
+      }
+    }
+    return max;
   }
 
   // ── Checkpoint creation ────────────────────────────────────────────────
@@ -36,20 +60,18 @@ export class CheckpointManager {
     filePaths: string[],
     conversationIndex: number,
     description?: string,
+    preSnapshots?: FileSnapshot[],
   ): Checkpoint | null {
     if (!this.enabled) return null;
 
     const files: FileSnapshot[] = [];
-    for (const fp of filePaths) {
-      // Skip files that are too large
-      try {
-        const stat = fs.statSync(fp);
-        if (stat.size > this.maxFileSize) continue;
-      } catch {
-        // file may not exist yet — that's ok for write tools
+    if (preSnapshots && preSnapshots.length > 0) {
+      files.push(...preSnapshots);
+    } else {
+      for (const fp of filePaths) {
+        const snapshot = this.store.snapshotFile(fp, this.maxFileSize, true);
+        if (snapshot) files.push(snapshot);
       }
-      const snapshot = this.store.snapshotFile(fp);
-      if (snapshot) files.push(snapshot);
     }
 
     if (files.length === 0) return null;
@@ -66,6 +88,12 @@ export class CheckpointManager {
 
     this.store.save(checkpoint);
     return checkpoint;
+  }
+
+  /** Capture a pre-edit snapshot of a file (records existed: false if it does not yet exist). */
+  snapshotFile(filePath: string): FileSnapshot | null {
+    if (!this.enabled) return null;
+    return this.store.snapshotFile(filePath, this.maxFileSize, true);
   }
 
   createFromPrompt(
@@ -110,6 +138,7 @@ export class CheckpointManager {
   list(): CheckpointListEntry[] {
     return this.store.list(this.sessionId).map((e) => ({
       id: e.id,
+      sessionId: e.sessionId,
       type: e.type,
       timestamp: e.timestamp,
       description: e.description ?? this.defaultDescription(e.type),
@@ -121,6 +150,7 @@ export class CheckpointManager {
   listAll(): CheckpointListEntry[] {
     return this.store.list().map((e) => ({
       id: e.id,
+      sessionId: e.sessionId,
       type: e.type,
       timestamp: e.timestamp,
       description: e.description ?? this.defaultDescription(e.type),
@@ -138,17 +168,89 @@ export class CheckpointManager {
     const checkpoint = this.store.load(this.sessionId, checkpointId);
     if (!checkpoint) return null;
 
+    if (action === "summarize_from" || action === "summarize_up_to") {
+      return {
+        action,
+        checkpointId,
+        filesRestored: [],
+        conversationIndex: checkpoint.conversationIndex,
+        summarizeRange: {
+          mode: action === "summarize_from" ? "from" : "up_to",
+          boundaryIndex: checkpoint.conversationIndex,
+        },
+      };
+    }
+
     const filesRestored: string[] = [];
+    const filesRemoved: string[] = [];
+    const errors: Array<{ path: string; error: string }> = [];
 
     if (action === "code+conversation" || action === "code") {
-      for (const snapshot of checkpoint.files) {
+      // Collect snapshots from the target checkpoint and all subsequent file_edit checkpoints
+      // in reverse chronological order so the earliest snapshot per file wins (full rewind).
+      const sessionEntries = this.store.list(this.sessionId);
+      const targetIdx = sessionEntries.findIndex((e) => e.id === checkpointId);
+      const chain: Checkpoint[] = [];
+
+      if (targetIdx !== -1) {
+        for (let i = sessionEntries.length - 1; i >= targetIdx; i--) {
+          const entry = sessionEntries[i]!;
+          if (entry.type === "file_edit") {
+            const loaded = this.store.load(this.sessionId, entry.id);
+            if (loaded) chain.push(loaded);
+          }
+        }
+      } else {
+        chain.push(checkpoint);
+      }
+
+      const toRestore = new Map<string, FileSnapshot>();
+      for (const cp of chain) {
+        for (const snap of cp.files) {
+          toRestore.set(path.resolve(snap.path), snap);
+        }
+      }
+
+      for (const [resolvedPath, snapshot] of toRestore) {
+        if (this.workspaceRoot && !isInsideRoot(this.workspaceRoot, resolvedPath)) {
+          errors.push({
+            path: snapshot.path,
+            error: `Refused to restore outside workspaceRoot (${this.workspaceRoot})`,
+          });
+          continue;
+        }
+
         try {
-          const dir = path.dirname(snapshot.path);
+          if (snapshot.existed === false) {
+            if (fs.existsSync(resolvedPath)) {
+              fs.unlinkSync(resolvedPath);
+              filesRemoved.push(snapshot.path);
+            }
+            continue;
+          }
+
+          const dir = path.dirname(resolvedPath);
           fs.mkdirSync(dir, { recursive: true });
-          fs.writeFileSync(snapshot.path, snapshot.content, "utf-8");
+          const data =
+            snapshot.encoding === "base64"
+              ? Buffer.from(snapshot.content, "base64")
+              : Buffer.from(snapshot.content, "utf-8");
+          const tmpPath = `${resolvedPath}.helm-restore.${process.pid}.${Date.now()}`;
+          fs.writeFileSync(tmpPath, data);
+          if (snapshot.mode !== undefined) {
+            try {
+              fs.chmodSync(tmpPath, snapshot.mode);
+            } catch {
+              // Ignore chmod failures on restricted filesystems
+            }
+          }
+          fs.renameSync(tmpPath, resolvedPath);
           filesRestored.push(snapshot.path);
-        } catch {
-          // skip files that can't be restored
+        } catch (err) {
+          errors.push({
+            path: snapshot.path,
+            error: err instanceof Error ? err.message : String(err),
+          });
         }
       }
     }
@@ -157,6 +259,8 @@ export class CheckpointManager {
       action,
       checkpointId,
       filesRestored,
+      ...(filesRemoved.length > 0 ? { filesRemoved } : {}),
+      ...(errors.length > 0 ? { errors } : {}),
       conversationIndex: checkpoint.conversationIndex,
     };
   }
@@ -179,23 +283,20 @@ export class CheckpointManager {
     action: "stash" | "commit",
     message?: string,
   ): Promise<{ success: boolean; output: string }> {
-    const { execSync } = await import("node:child_process");
     const label = `helm-checkpoint: ${message ?? this.nextId()}`;
+    const opts = {
+      cwd: this.workspaceRoot ?? process.cwd(),
+      timeout: 10_000,
+    };
 
     try {
       if (action === "stash") {
-        const output = execSync(`git stash push -m "${label}"`, {
-          encoding: "utf-8",
-          timeout: 10000,
-        });
-        return { success: true, output: output.trim() };
+        const { stdout } = await execFileAsync("git", ["stash", "push", "-m", label], opts);
+        return { success: true, output: stdout.trim() };
       } else {
-        execSync("git add -A", { encoding: "utf-8", timeout: 10000 });
-        const output = execSync(`git commit -m "${label}" --allow-empty`, {
-          encoding: "utf-8",
-          timeout: 10000,
-        });
-        return { success: true, output: output.trim() };
+        await execFileAsync("git", ["add", "-A"], opts);
+        const { stdout } = await execFileAsync("git", ["commit", "-m", label, "--allow-empty"], opts);
+        return { success: true, output: stdout.trim() };
       }
     } catch (err) {
       return {

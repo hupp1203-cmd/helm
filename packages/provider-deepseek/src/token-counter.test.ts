@@ -37,6 +37,10 @@ describe("OpenAITokenCounter", () => {
   });
 
   describe("countMessages", () => {
+    it("returns 0 for empty message array", () => {
+      expect(counter.countMessages([])).toBe(0);
+    });
+
     it("returns a positive count for a user message", () => {
       const messages: Message[] = [
         { role: "user", content: "Hello" },

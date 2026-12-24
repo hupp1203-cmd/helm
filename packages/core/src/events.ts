@@ -16,6 +16,7 @@ export type RunEvent =
       runId: string;
       turnIndex: number;
       toolName: string;
+      toolCallId?: string;
       args: Record<string, unknown>;
       timestamp: number;
     }
@@ -24,6 +25,7 @@ export type RunEvent =
       runId: string;
       turnIndex: number;
       toolName: string;
+      toolCallId?: string;
       output: string;
       timestamp: number;
     }
@@ -231,6 +233,19 @@ export type RunEvent =
       type: "checkpoint:clean";
       runId: string;
       removed: number;
+      timestamp: number;
+    }
+  | {
+      type: "usage:record";
+      runId: string;
+      turnIndex: number;
+      provider?: string;
+      model?: string;
+      inputTokens: number;
+      outputTokens: number;
+      cachedTokens?: number;
+      reasoningTokens?: number;
+      costUsd?: number;
       timestamp: number;
     };
 

@@ -83,6 +83,8 @@ export interface LoadedPlugin {
   skills: PluginSkillDef[];
   /** Prompts registered from this plugin. */
   prompts: PluginPromptDef[];
+  /** Resolved plugin configuration passed to init(). */
+  config?: Record<string, unknown>;
 }
 
 /** The default export interface a plugin entry file should provide. */

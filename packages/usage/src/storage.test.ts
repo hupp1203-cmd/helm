@@ -89,4 +89,29 @@ describe("UsageStorage", () => {
     expect(stats.sessions).toBe(0);
     expect(stats.total_cost).toBe(0);
   });
+
+  it("loads monthly stats in ESM without crashing and counts unique sessions", () => {
+    const storage = new UsageStorage(tempDir);
+    storage.record({ ...SAMPLE_RECORD, session_id: "sess-a", timestamp: "2026-12-01T10:00:00Z" });
+    storage.record({ ...SAMPLE_RECORD, session_id: "sess-a", timestamp: "2026-12-01T11:00:00Z" });
+    storage.record({ ...SAMPLE_RECORD, session_id: "sess-b", timestamp: "2026-12-01T12:00:00Z" });
+
+    const monthly = storage.getMonthlyStats();
+    expect(monthly.sessions).toBe(2);
+    expect(monthly.total_input_tokens).toBe(3000);
+    expect(monthly.period_start).toBe("2026-12-01T10:00:00Z");
+    expect(monthly.period_end).toBe("2026-12-01T12:00:00Z");
+  });
+
+  it("skips corrupt JSONL lines instead of dropping the whole day", async () => {
+    const { writeFileSync } = await import("node:fs");
+    const today = new Date().toISOString().slice(0, 10);
+    writeFileSync(
+      join(tempDir, `${today}.jsonl`),
+      `${JSON.stringify(SAMPLE_RECORD)}\n{not valid json\n${JSON.stringify({ ...SAMPLE_RECORD, session_id: "good-2" })}\n`,
+    );
+    const storage = new UsageStorage(tempDir);
+    const records = storage.loadToday();
+    expect(records).toHaveLength(2);
+  });
 });

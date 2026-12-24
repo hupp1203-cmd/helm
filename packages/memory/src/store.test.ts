@@ -218,4 +218,29 @@ describe("MemoryStore", () => {
     const result2 = store.load();
     expect(result2.instructions.length).toBeGreaterThanOrEqual(1);
   });
+
+  it("parses YAML list and JSON array globs, loads user rules, and preserves fenced code headings", () => {
+    mkdirSync(join(userDir, "rules"), { recursive: true });
+    writeFileSync(
+      join(userDir, "rules", "yaml.md"),
+      "---\ndescription: YAML rule\nglobs:\n  - \"**/*.tsx\"\n  - \"src/**/*.{ts,js}\"\n---\nUse hooks.\n",
+    );
+    mkdirSync(join(projectDir, "rules"), { recursive: true });
+    writeFileSync(
+      join(projectDir, "rules", "json.md"),
+      "---\ndescription: JSON rule\nglobs: [\"*.md\"]\n---\nKeep concise.\n",
+    );
+    writeFileSync(
+      join(projectDir, "auto.md"),
+      "## Note\n\n```md\n# Not a heading\n```\nAfter fence.\n",
+    );
+    const store = new MemoryStore({ userDir, projectDir });
+    const loaded = store.load();
+    expect(loaded.auto).toHaveLength(1);
+    expect(loaded.auto[0]!.content).toContain("# Not a heading");
+    expect(store.getRulesForFile("/repo/src/app/index.tsx")).toHaveLength(1);
+    expect(store.getRulesForFile("README.md")).toHaveLength(1);
+    expect(store.search("")).toEqual([]);
+    expect(store.search("YAML rule")).toHaveLength(1);
+  });
 });

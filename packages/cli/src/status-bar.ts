@@ -39,10 +39,11 @@ export function renderStatusBar(opts: StatusBarOptions): string {
 
   const ctxStr = ctxColor(`${contextPct}%`);
   const durStr = theme.textMuted(fmtDuration(durationMs));
-  const isAutoApprove = mode === "auto-approve" || mode === "auto-deny";
-  const modeStr = isAutoApprove
+  const modeStr = mode === "auto-approve"
     ? theme.error(`⚠ ${mode}`)
-    : theme.textMuted(mode);
+    : mode === "auto-deny"
+      ? theme.warning(`⊘ ${mode}`)
+      : theme.textMuted(mode);
   const sep = theme.borderMuted(" │ ");
 
   if (cols >= 100) {

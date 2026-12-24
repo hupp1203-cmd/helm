@@ -81,4 +81,22 @@ describe("loadBudgetConfig", () => {
     expect(config.session_limit).toBeUndefined();
     expect(config.warning_threshold).toBe(0.8);
   });
+
+  it("ignores invalid/negative env limits and handles limit=0 without NaN", () => {
+    const config = loadBudgetConfig({
+      HELM_BUDGET_SESSION: "abc",
+      HELM_BUDGET_DAILY: "-5",
+      HELM_BUDGET_WARNING: "1.5",
+    });
+    expect(config.session_limit).toBeUndefined();
+    expect(config.daily_limit).toBeUndefined();
+    expect(config.warning_threshold).toBe(0.8);
+
+    const zeroOk = checkBudget({ session_limit: 0, warning_threshold: 0.8 }, 0, 0, 0);
+    expect(zeroOk.ok).toBe(true);
+    expect(Number.isNaN(zeroOk.ratio)).toBe(false);
+
+    const zeroExceeded = checkBudget({ session_limit: 0, warning_threshold: 0.8 }, 0.01, 0, 0);
+    expect(zeroExceeded.ok).toBe(false);
+  });
 });

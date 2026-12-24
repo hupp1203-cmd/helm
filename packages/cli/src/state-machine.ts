@@ -14,7 +14,7 @@ type Transition = TurnState;
 
 const TRANSITIONS: Record<TurnState, TurnState[]> = {
   idle:             ["sending", "queued"],
-  queued:           ["sending", "idle"],
+  queued:           ["sending", "cancelling", "failed", "completed", "idle"],
   sending:          ["running", "failed", "cancelling"],
   running:          ["waiting_approval", "cancelling", "failed", "completed"],
   waiting_approval: ["running", "cancelling"],
@@ -33,6 +33,10 @@ export class TurnStateMachine {
   get state(): TurnState { return this._state; }
   get pendingInput(): string | null { return this._pendingInput; }
 
+  canSend(next: Transition): boolean {
+    return TRANSITIONS[this._state].includes(next);
+  }
+
   send(next: Transition): void {
     const allowed = TRANSITIONS[this._state];
     if (!allowed.includes(next)) {
@@ -44,7 +48,7 @@ export class TurnStateMachine {
 
   enqueue(input: string): void {
     this._pendingInput = input;
-    if (this._state !== "queued") {
+    if (this._state === "idle") {
       this._state = "queued";
       for (const l of this.listeners) l(this._state);
     }

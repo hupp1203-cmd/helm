@@ -79,13 +79,33 @@ export class PermissionRuntime {
     }
   }
 
-  /** Match a pattern against a tool name. Trailing * acts as prefix wildcard. */
+  /** Return true if the tool matches an explicit deny rule. */
+  isExplicitlyDenied(toolName: string): boolean {
+    return this.denylist.some((perm) => this.matchPattern(perm.pattern, toolName));
+  }
+
+  /** Remove all allow and deny rules. */
+  clear(): void {
+    this.allowlist = [];
+    this.denylist = [];
+  }
+
+  /** Remove allow rules matching the exact pattern string. */
+  removeAllow(pattern: string): void {
+    this.allowlist = this.allowlist.filter((perm) => perm.pattern !== pattern);
+  }
+
+  /** Remove deny rules matching the exact pattern string. */
+  removeDeny(pattern: string): void {
+    this.denylist = this.denylist.filter((perm) => perm.pattern !== pattern);
+  }
+
+  /** Match a pattern against a tool name. `*` acts as a wildcard anywhere. */
   private matchPattern(pattern: string, toolName: string): boolean {
-    if (pattern.endsWith("*")) {
-      const prefix = pattern.slice(0, -1);
-      return toolName.startsWith(prefix);
-    }
-    return pattern === toolName;
+    if (pattern === "*") return true;
+    if (!pattern.includes("*")) return pattern === toolName;
+    const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+    return new RegExp(`^${escaped}$`).test(toolName);
   }
 
   /** List all allowed permissions */

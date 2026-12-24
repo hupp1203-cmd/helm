@@ -53,6 +53,20 @@ export class UsageTracker {
   };
   /** Session ID. */
   private sessionId: string;
+  /** Snapshot of session cost already persisted via saveSession() to avoid double counting. */
+  private savedTokens: TokenUsage = {
+    input_tokens: 0,
+    cached_tokens: 0,
+    output_tokens: 0,
+    reasoning_tokens: 0,
+  };
+  private savedCost: CostBreakdown = {
+    input_cost: 0,
+    cached_cost: 0,
+    output_cost: 0,
+    reasoning_cost: 0,
+    total_cost: 0,
+  };
 
   constructor(
     provider: string,
@@ -103,34 +117,59 @@ export class UsageTracker {
     return Date.now() - this.startTime.getTime();
   }
 
-  /** Check if current cost is within budget. */
+  /** Check if current cost is within budget without double-counting persisted deltas. */
   checkBudget(): BudgetCheckResult {
     const dailyStats = this.storage.getDailyStats();
     const monthlyStats = this.storage.getMonthlyStats();
+    const unsavedCost = Math.max(0, this.sessionCost.total_cost - this.savedCost.total_cost);
 
     return checkBudget(
       this.budgetConfig,
       this.sessionCost.total_cost,
-      dailyStats.total_cost + this.sessionCost.total_cost,
-      monthlyStats.total_cost + this.sessionCost.total_cost,
+      dailyStats.total_cost + unsavedCost,
+      monthlyStats.total_cost + unsavedCost,
     );
   }
 
-  /** Save current session to storage. */
+  /** Save unsaved session delta to storage (safe to call multiple times). */
   saveSession(): void {
     if (!this.enabled) return;
+
+    const deltaTokens: TokenUsage = {
+      input_tokens: this.sessionTokens.input_tokens - this.savedTokens.input_tokens,
+      cached_tokens: this.sessionTokens.cached_tokens - this.savedTokens.cached_tokens,
+      output_tokens: this.sessionTokens.output_tokens - this.savedTokens.output_tokens,
+      reasoning_tokens: this.sessionTokens.reasoning_tokens - this.savedTokens.reasoning_tokens,
+    };
+    const deltaCost: CostBreakdown = {
+      input_cost: this.sessionCost.input_cost - this.savedCost.input_cost,
+      cached_cost: this.sessionCost.cached_cost - this.savedCost.cached_cost,
+      output_cost: this.sessionCost.output_cost - this.savedCost.output_cost,
+      reasoning_cost: this.sessionCost.reasoning_cost - this.savedCost.reasoning_cost,
+      total_cost: this.sessionCost.total_cost - this.savedCost.total_cost,
+    };
+
+    const hasDelta =
+      deltaTokens.input_tokens > 0 ||
+      deltaTokens.cached_tokens > 0 ||
+      deltaTokens.output_tokens > 0 ||
+      deltaTokens.reasoning_tokens > 0 ||
+      deltaCost.total_cost > 0;
+    if (!hasDelta) return;
 
     const record: UsageRecord = {
       session_id: this.sessionId,
       timestamp: new Date().toISOString(),
       model: this.model,
       provider: this.provider,
-      tokens: { ...this.sessionTokens },
-      cost: { ...this.sessionCost },
+      tokens: deltaTokens,
+      cost: deltaCost,
       duration_ms: this.getSessionDurationMs(),
     };
 
     this.storage.record(record);
+    this.savedTokens = { ...this.sessionTokens };
+    this.savedCost = { ...this.sessionCost };
   }
 
   /** Format session status for display. */
@@ -138,35 +177,45 @@ export class UsageTracker {
     const tokens = this.sessionTokens;
     const cost = this.sessionCost;
     const duration = this.getSessionDurationMs();
+    const width = 46;
+    const row = (text: string) => `│ ${text.padEnd(width - 2)} │`;
 
     const lines = [
-      "╭─ Session Usage ─────────────────────────────╮",
-      `│ Model:         ${this.model.padEnd(28)} │`,
-      `│ Input tokens:  ${String(tokens.input_tokens).padStart(12)} (cached: ${String(tokens.cached_tokens).padStart(8)}) │`,
-      `│ Output tokens: ${String(tokens.output_tokens).padStart(28)} │`,
-      `│ Total cost:    ${("$" + cost.total_cost.toFixed(6)).padEnd(28)} │`,
-      `│ Duration:      ${formatDuration(duration).padEnd(28)} │`,
-      "╰──────────────────────────────────────────────╯",
+      `╭─ Session Usage ${"─".repeat(width - 16)}╮`,
+      row(`Model:         ${this.model}`),
+      row(`Input tokens:  ${tokens.input_tokens} (cached: ${tokens.cached_tokens})`),
+      row(`Output tokens: ${tokens.output_tokens}`),
+      row(`Reasoning:     ${tokens.reasoning_tokens}`),
+      row(`Total cost:    $${cost.total_cost.toFixed(6)}`),
+      row(`Duration:      ${formatDuration(duration)}`),
+      `╰${"─".repeat(width)}╯`,
     ];
 
     return lines.join("\n");
   }
 
-  /** Format daily status for display. */
+  /** Format daily status for display using the daily limit ratio specifically. */
   formatDailyStatus(): string {
     const stats = this.storage.getDailyStats();
-    const budget = this.checkBudget();
+    const unsavedCost = Math.max(0, this.sessionCost.total_cost - this.savedCost.total_cost);
+    const totalDailyCost = stats.total_cost + unsavedCost;
+    const width = 46;
+    const row = (text: string) => `│ ${text.padEnd(width - 2)} │`;
 
-    const budgetInfo = this.budgetConfig.daily_limit
-      ? `$${this.budgetConfig.daily_limit.toFixed(2)} (${(budget.ratio * 100).toFixed(1)}% used)`
-      : "No limit";
+    let budgetInfo = "No limit";
+    if (this.budgetConfig.daily_limit !== undefined && this.budgetConfig.daily_limit > 0) {
+      const dailyRatio = totalDailyCost / this.budgetConfig.daily_limit;
+      budgetInfo = `$${this.budgetConfig.daily_limit.toFixed(2)} (${(dailyRatio * 100).toFixed(1)}% used)`;
+    } else if (this.budgetConfig.daily_limit === 0) {
+      budgetInfo = "$0.00";
+    }
 
     const lines = [
-      "╭─ Daily Usage ───────────────────────────────╮",
-      `│ Sessions:    ${String(stats.sessions).padStart(32)} │`,
-      `│ Total cost:  ${("$" + stats.total_cost.toFixed(4)).padEnd(32)} │`,
-      `│ Budget:      ${budgetInfo.padEnd(32)} │`,
-      "╰──────────────────────────────────────────────╯",
+      `╭─ Daily Usage ${"─".repeat(width - 14)}╮`,
+      row(`Sessions:      ${stats.sessions}`),
+      row(`Total cost:    $${totalDailyCost.toFixed(4)}`),
+      row(`Budget:        ${budgetInfo}`),
+      `╰${"─".repeat(width)}╯`,
     ];
 
     return lines.join("\n");

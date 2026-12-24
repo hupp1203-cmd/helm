@@ -1,6 +1,20 @@
+export interface TokenUsageSummary {
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens?: number;
+  reasoningTokens?: number;
+}
+
 export type Message =
+  | { role: "system"; content: string }
   | { role: "user"; content: string }
-  | { role: "assistant"; content: string; toolCalls?: ToolCall[] }
+  | {
+      role: "assistant";
+      content: string;
+      toolCalls?: ToolCall[];
+      reasoningContent?: string;
+      usage?: TokenUsageSummary;
+    }
   | { role: "tool"; content: string; toolCallId: string };
 
 export interface ToolCall {

@@ -588,3 +588,104 @@ describe("CLI --mcp-config flag", () => {
     expect(stderr).toContain("Failed to load --mcp-config");
   });
 });
+
+// ── M4 subcommands, flags, and REPL direct commands ──────────────────
+
+describe("CLI M4 subcommands and flags", () => {
+  it("supports --help and --version", () => {
+    const h = runCli(["--help"]);
+    expect(h.status).toBe(0);
+    expect(h.stdout).toContain("Usage:");
+    expect(h.stdout).toContain("helm replay");
+    expect(h.stdout).toContain("helm eval");
+
+    const v = runCli(["--version"]);
+    expect(v.status).toBe(0);
+    expect(v.stdout.trim()).toMatch(/^\d+\.\d+\.\d+/);
+  });
+
+  it("supports helm plugin list", () => {
+    const res = runCli(["plugin", "list"]);
+    expect(res.status).toBe(0);
+    expect(res.stdout).toMatch(/No plugins installed\.|Installed plugins/);
+  });
+
+  it("supports helm replay --stats --json", () => {
+    const runId = "replay-cli-test";
+    const runRes = runCli([tools, script, perms, runId]);
+    expect(runRes.status).toBe(0);
+
+    const replayRes = runCli(["replay", `/tmp/helm-${runId}.jsonl`, "--stats", "--json"]);
+    expect(replayRes.status).toBe(0);
+    const parsed = JSON.parse(replayRes.stdout) as { stats: { turnCount: number; exitCode: number } };
+    expect(parsed.stats.turnCount).toBeGreaterThan(0);
+    expect(parsed.stats.exitCode).toBe(0);
+  });
+
+  it("supports helm eval with passing and failing suites", async () => {
+    const { writeFileSync, rmSync } = await import("node:fs");
+    const passPath = "/tmp/helm-eval-cli-pass.json";
+    const failPath = "/tmp/helm-eval-cli-fail.json";
+    try {
+      writeFileSync(passPath, JSON.stringify([
+        {
+          name: "basic-pass",
+          script: [{ role: "assistant", content: "Hello world!" }],
+          assertions: [{ type: "final:answer", contains: "Hello" }, { type: "no:error" }],
+        },
+      ]));
+      const passRes = runCli(["eval", passPath, "--json"]);
+      expect(passRes.status).toBe(0);
+      const passJson = JSON.parse(passRes.stdout) as { passedCases: number; failedCases: number };
+      expect(passJson.passedCases).toBe(1);
+      expect(passJson.failedCases).toBe(0);
+
+      writeFileSync(failPath, JSON.stringify({
+        cases: [
+          {
+            name: "basic-fail",
+            script: [{ role: "assistant", content: "Nope" }],
+            assertions: [{ type: "final:answer", contains: "Expected" }],
+          },
+        ],
+      }));
+      const failRes = runCli(["eval", failPath]);
+      expect(failRes.status).toBe(1);
+      expect(failRes.stdout).toContain("FAIL");
+    } finally {
+      rmSync(passPath, { force: true });
+      rmSync(failPath, { force: true });
+    }
+  });
+
+  it("rejects unknown batch flags and invalid budget flags", () => {
+    const unknownBatch = runCli(["run", tools, script, perms, "--totally-unknown"]);
+    expect(unknownBatch.status).toBe(1);
+    expect(unknownBatch.stderr).toContain("Unknown flag");
+
+    const badBudget = spawnSync("node", [bin, "repl", "--budget-session=abc"], {
+      input: "/exit\n",
+      encoding: "utf-8",
+      timeout: 10000,
+    });
+    expect(badBudget.status).toBe(1);
+    expect(badBudget.stderr).toContain("Invalid --budget-session");
+  });
+
+  it("supports REPL /mode, /theme, /rewind, /compact, /expand, /hooks without double Goodbye", () => {
+    const res = spawnSync("node", [bin, "repl", "--provider=scripted"], {
+      input: "/mode auto-deny\n/theme light\n/rewind\n/compact\n/expand\n/hooks\n/exit\n",
+      encoding: "utf-8",
+      timeout: 10000,
+    });
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain("Permission mode: auto-deny");
+    expect(res.stdout).toContain("Theme switched to: light");
+    expect(res.stdout).toContain("Select action:");
+    expect(res.stdout).toContain("Nothing to compact");
+    expect(res.stdout).toContain("No collapsed tool output");
+    expect(res.stdout).toContain("Hooks");
+    const goodbyeMatches = res.stdout.match(/Goodbye\./g) ?? [];
+    expect(goodbyeMatches.length).toBe(1);
+  });
+});

@@ -1,6 +1,11 @@
 export { type RunEvent, eventToString } from "./events.js";
 export { JsonlJournal } from "./journal.js";
-export { type Message, type ToolCall, type Provider } from "./provider.js";
+export {
+  type Message,
+  type ToolCall,
+  type TokenUsageSummary,
+  type Provider,
+} from "./provider.js";
 export { type Tool } from "./tool.js";
 export {
   type StreamingEvent,
@@ -25,5 +30,7 @@ export {
   HelmError,
   classifyAgentError,
   providerError,
+  toolError,
+  harnessError,
 } from "./errors.js";
 export { type ToolDef, type ContextWindow, TokenBudget } from "./context.js";

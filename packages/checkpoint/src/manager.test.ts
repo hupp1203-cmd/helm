@@ -215,4 +215,45 @@ describe("CheckpointManager", () => {
     const list = mgr.list();
     expect(list[0].description).toBe("Session start");
   });
+
+  it("isolates session deletes, resumes counter, deletes new files on rewind, and preserves binary/mode", () => {
+    const store = new CheckpointStore({ checkpointDir });
+    const mgr1 = new CheckpointManager({ sessionId: "s1", checkpointDir, workspaceRoot: tmpDir });
+    const mgr2 = new CheckpointManager({ sessionId: "s2", checkpointDir, workspaceRoot: tmpDir });
+    mgr1.createSessionStart(0);
+    mgr2.createSessionStart(0);
+
+    // Deleting s1/cp-001 must NOT remove s2/cp-001 from the index
+    expect(store.delete("s1", "cp-001")).toBe(true);
+    expect(mgr2.list().map((c) => c.id)).toContain("cp-001");
+
+    // Resuming s2 continues at cp-002 instead of colliding on cp-001
+    const mgr2Resumed = new CheckpointManager({ sessionId: "s2", checkpointDir, workspaceRoot: tmpDir });
+    expect(mgr2Resumed.createFromPrompt("next", 1)!.id).toBe("cp-002");
+
+    // Pre-edit snapshot of a non-existent file deletes it on rewind
+    const newFile = join(tmpDir, "created.txt");
+    const preSnap = mgr2Resumed.snapshotFile(newFile)!;
+    expect(preSnap.existed).toBe(false);
+    writeFileSync(newFile, "new content");
+    const cpNew = mgr2Resumed.createFromFileEdit([newFile], 2, "create file", [preSnap])!;
+
+    // Binary file snapshot preserves exact bytes
+    const binFile = join(tmpDir, "data.bin");
+    const origBytes = Buffer.from([0x00, 0xff, 0x10, 0x80]);
+    writeFileSync(binFile, origBytes);
+    const cpBin = mgr2Resumed.createFromFileEdit([binFile], 3, "edit bin")!;
+    writeFileSync(binFile, Buffer.from([0x01, 0x02]));
+
+    // Rewinding to cpNew rolls back BOTH cpBin and cpNew
+    const res = mgr2Resumed.restore(cpNew.id, "code+conversation")!;
+    expect(existsSync(newFile)).toBe(false);
+    expect(res.filesRemoved).toContain(newFile);
+    expect(readFileSync(binFile).equals(origBytes)).toBe(true);
+    expect(cpBin.files[0]!.encoding).toBe("base64");
+
+    // summarize_from returns slice metadata
+    const sumRes = mgr2Resumed.restore(cpNew.id, "summarize_from")!;
+    expect(sumRes.summarizeRange).toEqual({ mode: "from", boundaryIndex: 2 });
+  });
 });

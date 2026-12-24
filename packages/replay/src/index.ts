@@ -25,30 +25,62 @@ export interface RunSummary {
   cancelled: boolean;
   cancelledReason: "external" | "timeout" | null;
   exitCode: number | null;
+  subagentCount?: number;
+  totalInputTokens?: number;
+  totalOutputTokens?: number;
+  totalCostUsd?: number;
 }
 
 export type ReplayObserver = (event: RunEvent, index: number) => void;
 
-// ── Known event types ─────────────────────────────────────────────────────
+// ── Known event types (synced with @helm/core RunEvent) ───────────────────
 
 const KNOWN_EVENT_TYPES = new Set([
   "run:start",
   "run:end",
   "turn:start",
   "turn:end",
+  "assistant:text",
   "tool:call",
   "tool:result",
   "error",
   "run:cancelled",
   "retry",
+  "permission:allowed",
+  "permission:denied",
+  "compaction",
+  "subagent:spawn",
+  "subagent:complete",
+  "mcp:connect",
+  "mcp:disconnect",
+  "plugin:load",
+  "plugin:error",
+  "skill:call",
+  "skill:error",
+  "hook:execute",
+  "hook:deny",
+  "hook:error",
+  "memory:load",
+  "memory:write",
+  "memory:clear",
+  "checkpoint:create",
+  "checkpoint:restore",
+  "checkpoint:summarize",
+  "checkpoint:clean",
+  "usage:record",
 ]);
 
 // ── JournalReader ─────────────────────────────────────────────────────────
 
 function isRunEvent(obj: unknown): obj is RunEvent {
-  if (obj === null || typeof obj !== "object") return false;
+  if (obj === null || typeof obj !== "object" || Array.isArray(obj)) return false;
   const o = obj as Record<string, unknown>;
-  return typeof o.type === "string" && typeof o.timestamp === "number";
+  return (
+    typeof o.type === "string" &&
+    o.type.length > 0 &&
+    typeof o.timestamp === "number" &&
+    Number.isFinite(o.timestamp)
+  );
 }
 
 export function readJournal(filePath: string): ReadResult {
@@ -61,16 +93,15 @@ export function readJournal(filePath: string): ReadResult {
     throw new ReadError(`Cannot read journal file: ${filePath}`, filePath);
   }
 
-  const content = raw.trim();
-  if (!content) {
+  if (raw.length === 0) {
     return { events: [], warnings: [] };
   }
 
-  const lines = content.split("\n");
+  const lines = raw.split(/\r?\n/);
   const events: RunEvent[] = [];
 
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
+    const line = lines[i]!;
     if (line.trim() === "") continue;
 
     let parsed: unknown;
@@ -123,6 +154,7 @@ export function computeStats(events: RunEvent[]): RunSummary {
   const eventCounts: Record<string, number> = {};
   const toolCallCounts: Record<string, number> = {};
   const errorsByCategory: Record<string, number> = {};
+  const subagentRunIds = new Set<string>();
   let turnCount = 0;
   let errorCount = 0;
   let retryAttemptCount = 0;
@@ -130,20 +162,39 @@ export function computeStats(events: RunEvent[]): RunSummary {
   let cancelled = false;
   let cancelledReason: "external" | "timeout" | null = null;
   let exitCode: number | null = null;
+  let rootRunId: string | null = null;
   let startTimestamp: number | null = null;
   let endTimestamp: number | null = null;
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  let totalCostUsd = 0;
+  let hasUsage = false;
 
   for (const event of events) {
     eventCounts[event.type] = (eventCounts[event.type] ?? 0) + 1;
 
     switch (event.type) {
+      case "subagent:spawn":
+        subagentRunIds.add(event.childRunId);
+        break;
+
       case "run:start":
-        startTimestamp = event.timestamp;
+        if (event.parentRunId) {
+          subagentRunIds.add(event.runId);
+        } else if (rootRunId === null) {
+          rootRunId = event.runId;
+          startTimestamp = event.timestamp;
+        }
         break;
 
       case "run:end":
-        endTimestamp = event.timestamp;
-        exitCode = event.exitCode;
+        if (rootRunId !== null && event.runId === rootRunId) {
+          endTimestamp = event.timestamp;
+          exitCode = event.exitCode;
+        } else if (rootRunId === null && !subagentRunIds.has(event.runId)) {
+          endTimestamp = event.timestamp;
+          exitCode = event.exitCode;
+        }
         break;
 
       case "turn:start":
@@ -172,14 +223,25 @@ export function computeStats(events: RunEvent[]): RunSummary {
         break;
 
       case "run:cancelled":
-        cancelled = true;
-        cancelledReason = event.reason;
+        if (rootRunId === null || event.runId === rootRunId) {
+          cancelled = true;
+          cancelledReason = event.reason;
+        }
+        break;
+
+      case "usage:record":
+        hasUsage = true;
+        totalInputTokens += event.inputTokens;
+        totalOutputTokens += event.outputTokens;
+        if (event.costUsd !== undefined) {
+          totalCostUsd += event.costUsd;
+        }
         break;
     }
   }
 
   const durationMs =
-    startTimestamp !== null && endTimestamp !== null
+    startTimestamp !== null && endTimestamp !== null && endTimestamp >= startTimestamp
       ? endTimestamp - startTimestamp
       : null;
 
@@ -195,6 +257,8 @@ export function computeStats(events: RunEvent[]): RunSummary {
     cancelled,
     cancelledReason,
     exitCode,
+    ...(subagentRunIds.size > 0 ? { subagentCount: subagentRunIds.size } : {}),
+    ...(hasUsage ? { totalInputTokens, totalOutputTokens, totalCostUsd } : {}),
   };
 }
 

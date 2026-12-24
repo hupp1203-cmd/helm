@@ -142,4 +142,19 @@ describe("UsageTracker", () => {
     const duration = tracker.getSessionDurationMs();
     expect(duration).toBeGreaterThanOrEqual(0);
   });
+
+  it("does not double-count session cost after saveSession()", () => {
+    const tracker = new UsageTracker("deepseek", "deepseek-chat", {
+      priceTable: TEST_PRICES,
+      budgetConfig: { session_limit: 100, daily_limit: 100, warning_threshold: 0.8 },
+      storageDir: tempDir,
+    });
+    tracker.recordTokens({ input_tokens: 1_000_000, cached_tokens: 0, output_tokens: 0, reasoning_tokens: 0 });
+    const costBefore = tracker.getSessionCost().total_cost;
+    tracker.saveSession();
+    const dailyAfter = tracker.getDailyStats().total_cost;
+    expect(dailyAfter).toBeCloseTo(costBefore, 6);
+    const dailyStatus = tracker.formatDailyStatus();
+    expect(dailyStatus).toContain(`$${dailyAfter.toFixed(4)}`);
+  });
 });

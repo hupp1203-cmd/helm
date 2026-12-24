@@ -2,7 +2,7 @@
 export { PluginLoader, EnvConfigSource, StaticConfigSource } from "./loader.js";
 export type { PluginLoaderOptions, PluginLoadResult, PluginConfigSource } from "./loader.js";
 export { readManifest, validateManifest } from "./manifest.js";
-export { installPlugin } from "./installer.js";
+export { installPlugin, uninstallPlugin, listInstalledPlugins } from "./installer.js";
 export {
   PluginError,
   type PluginManifest,

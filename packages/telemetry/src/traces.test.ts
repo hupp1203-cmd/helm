@@ -7,7 +7,7 @@ describe("TracesCollector", () => {
   it("starts and ends a span", () => {
     const tc = new TracesCollector();
     const { traceId, spanId } = tc.startSpan("test-span");
-    expect(traceId).toMatch(/^[0-9a-f]{16}$/);
+    expect(traceId).toMatch(/^[0-9a-f]{32}$/);
     expect(spanId).toMatch(/^[0-9a-f]{16}$/);
 
     tc.endSpan(spanId, "ok");

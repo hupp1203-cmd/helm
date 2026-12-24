@@ -1027,4 +1027,201 @@ describe("OpenAICompatibleProvider", () => {
       expect(bus.stats.toolCallDeltaCount).toBeGreaterThanOrEqual(1);
     });
   });
+
+  // ── Stream options, usage, reasoning & malformed args ─────────────────
+
+  describe("SSE usage, reasoningContent, and edge cases", () => {
+    it("sends stream_options.include_usage by default and can disable it", async () => {
+      const mockClient = createMockClient([textChunk("OK", "stop")]);
+      const provider = makeProvider();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (provider as any).client = mockClient;
+
+      await provider.send([{ role: "user", content: "Hi" }]);
+      const defaultArg = mockClient.chat.completions.create.mock.calls[0][0] as MockCreateArgs;
+      expect(defaultArg.stream_options).toEqual({ include_usage: true });
+
+      const providerNoUsage = makeProvider({ includeUsage: false });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (providerNoUsage as any).client = mockClient;
+      await providerNoUsage.send([{ role: "user", content: "Hi" }]);
+      const disabledArg = mockClient.chat.completions.create.mock.calls[1][0] as MockCreateArgs;
+      expect(disabledArg.stream_options).toBeUndefined();
+    });
+
+    it("captures chunk.usage even when choices is empty", async () => {
+      const chunks = [
+        textChunk("Done"),
+        finalChunk("stop"),
+        {
+          choices: [],
+          usage: {
+            prompt_tokens: 12,
+            completion_tokens: 34,
+            total_tokens: 46,
+            completion_tokens_details: { reasoning_tokens: 10 },
+          },
+        },
+      ];
+      const mockClient = createMockClient([]);
+      vi.mocked(mockClient.chat.completions.create).mockResolvedValueOnce(mockStream(chunks));
+
+      const provider = makeProvider();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (provider as any).client = mockClient;
+
+      const result = await provider.send([{ role: "user", content: "Hi" }]);
+      if (result.role === "assistant") {
+        expect(result.usage).toEqual({
+          inputTokens: 12,
+          outputTokens: 34,
+          reasoningTokens: 10,
+        });
+      } else {
+        expect.fail("Expected assistant message");
+      }
+    });
+
+    it("captures finish_reason when delta is missing", async () => {
+      const chunks = [
+        textChunk("Hi"),
+        { choices: [{ index: 0, finish_reason: "stop" }] },
+      ];
+      const mockClient = createMockClient([]);
+      vi.mocked(mockClient.chat.completions.create).mockResolvedValueOnce(mockStream(chunks));
+
+      const provider = makeProvider();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (provider as any).client = mockClient;
+
+      const result = await provider.send([{ role: "user", content: "Hi" }]);
+      expect(asAssistant(result).content).toBe("Hi");
+    });
+
+    it("accumulates reasoningContent and echoes it in outbound assistant messages", async () => {
+      const chunks = [
+        { choices: [{ index: 0, delta: { reasoning_content: "Step 1. " }, finish_reason: null }] },
+        { choices: [{ index: 0, delta: { reasoning_content: "Step 2." }, finish_reason: null }] },
+        textChunk("42", "stop"),
+      ];
+      const mockClient = createMockClient([]);
+      vi.mocked(mockClient.chat.completions.create).mockResolvedValueOnce(mockStream(chunks));
+
+      const provider = makeProvider();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (provider as any).client = mockClient;
+
+      const first = await provider.send([
+        { role: "system", content: "You are concise." },
+        { role: "user", content: "Think" },
+      ]);
+      expect(first.role).toBe("assistant");
+      if (first.role === "assistant") {
+        expect(first.reasoningContent).toBe("Step 1. Step 2.");
+      }
+
+      vi.mocked(mockClient.chat.completions.create).mockResolvedValueOnce(
+        mockStream([textChunk("OK", "stop")]),
+      );
+      await provider.send([
+        { role: "system", content: "You are concise." },
+        { role: "user", content: "Think" },
+        first,
+        { role: "user", content: "Continue" },
+      ]);
+      const secondCall = mockClient.chat.completions.create.mock.calls[1][0] as MockCreateArgs;
+      expect(secondCall.messages?.[0]).toEqual({ role: "system", content: "You are concise." });
+      expect((secondCall.messages?.[2] as Record<string, unknown>).reasoning_content).toBe("Step 1. Step 2.");
+    });
+
+    it("sorts out-of-order streaming tool calls by index", async () => {
+      const chunks = [
+        toolCallChunk(1, { id: "call_second", name: "read", arguments: '{"p":"b"}' }),
+        toolCallChunk(0, { id: "call_first", name: "read", arguments: '{"p":"a"}' }),
+        finalChunk("tool_calls"),
+      ];
+      const mockClient = createMockClient([]);
+      vi.mocked(mockClient.chat.completions.create).mockResolvedValueOnce(mockStream(chunks));
+
+      const provider = makeProvider();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (provider as any).client = mockClient;
+
+      const result = await provider.send([{ role: "user", content: "Read both" }]);
+      const assistant = asAssistant(result);
+      expect(assistant.toolCalls?.map((t) => t.id)).toEqual(["call_first", "call_second"]);
+    });
+
+    it("marks malformed or non-object tool call JSON with __parseError", async () => {
+      const chunks = [
+        toolCallChunk(0, { id: "call_bad", name: "bash", arguments: "{broken" }),
+        toolCallChunk(1, { id: "call_arr", name: "bash", arguments: "[1,2,3]" }),
+        finalChunk("tool_calls"),
+      ];
+      const mockClient = createMockClient([]);
+      vi.mocked(mockClient.chat.completions.create).mockResolvedValueOnce(mockStream(chunks));
+
+      const provider = makeProvider();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (provider as any).client = mockClient;
+
+      const result = await provider.send([{ role: "user", content: "Run" }]);
+      const assistant = asAssistant(result);
+      expect(assistant.toolCalls?.[0].args).toMatchObject({
+        __parseError: "Invalid JSON arguments",
+        __rawArguments: "{broken",
+      });
+      expect(assistant.toolCalls?.[1].args).toMatchObject({
+        __parseError: "Invalid JSON arguments",
+        __rawArguments: "[1,2,3]",
+      });
+    });
+
+    it("maps real OpenAI SDK error classes and HTTP 408 correctly", async () => {
+      const OpenAIMod = (await import("openai")).default;
+      const cases = [
+        {
+          err: new OpenAIMod.APIConnectionTimeoutError({ message: "timed out" }),
+          category: "timeout",
+          retryable: true,
+        },
+        {
+          err: new OpenAIMod.APIConnectionError({ message: "conn lost" }),
+          category: "network",
+          retryable: true,
+        },
+        {
+          err: Object.assign(new Error("Request Timeout"), { status: 408 }),
+          category: "timeout",
+          retryable: true,
+        },
+      ];
+
+      for (const tc of cases) {
+        const mockClient = createMockClient([], { throwOnCreate: tc.err });
+        const provider = makeProvider();
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (provider as any).client = mockClient;
+
+        try {
+          await provider.send([{ role: "user", content: "Hi" }]);
+          expect.fail(`Expected ${tc.category}`);
+        } catch (err) {
+          const helmErr = err as HelmError;
+          expect(helmErr.agentError.category).toBe(tc.category);
+          expect(helmErr.agentError.retryable).toBe(tc.retryable);
+          expect(helmErr.cause).toBe(tc.err);
+        }
+      }
+
+      const abortErr = new OpenAIMod.APIUserAbortError({ message: "aborted" });
+      const mockAbortClient = createMockClient([], { throwOnCreate: abortErr });
+      const abortProvider = makeProvider();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (abortProvider as any).client = mockAbortClient;
+      await expect(abortProvider.send([{ role: "user", content: "Hi" }])).rejects.toMatchObject({
+        name: "AbortError",
+      });
+    });
+  });
 });

@@ -37,7 +37,13 @@ export interface ToolError {
 
 export interface HarnessError {
   type: "harness";
-  category: "invalid_state" | "journal_write_failure" | "internal";
+  category:
+    | "invalid_state"
+    | "journal_write_failure"
+    | "budget_exhausted"
+    | "subagent_crash"
+    | "max_turns"
+    | "internal";
   message: string;
   retryable: boolean;
 }
@@ -54,15 +60,22 @@ const PROVIDER_RETRYABLE: Record<ProviderError["category"], boolean> = {
 /** Error subclass that carries a structured AgentError payload. */
 export class HelmError extends Error {
   readonly agentError: AgentError;
-  constructor(error: AgentError) {
-    super(error.message);
+  constructor(error: AgentError, cause?: unknown) {
+    super(error.message, cause !== undefined ? { cause } : undefined);
     this.name = "HelmError";
     this.agentError = error;
   }
 }
 
 function isHelmError(err: unknown): err is HelmError {
-  return err instanceof Error && err.name === "HelmError";
+  return (
+    err instanceof HelmError ||
+    (err instanceof Error &&
+      err.name === "HelmError" &&
+      "agentError" in err &&
+      typeof (err as { agentError?: unknown }).agentError === "object" &&
+      (err as { agentError?: unknown }).agentError !== null)
+  );
 }
 
 /**
@@ -97,12 +110,54 @@ export function providerError(
   category: ProviderError["category"],
   message: string,
   statusCode?: number,
+  cause?: unknown,
 ): HelmError {
-  return new HelmError({
-    type: "provider",
-    category,
-    message,
-    retryable: PROVIDER_RETRYABLE[category],
-    statusCode,
-  });
+  return new HelmError(
+    {
+      type: "provider",
+      category,
+      message,
+      retryable: PROVIDER_RETRYABLE[category],
+      statusCode,
+    },
+    cause,
+  );
+}
+
+/** Create a HelmError for a tool-level failure. */
+export function toolError(
+  category: ToolError["category"],
+  message: string,
+  toolName?: string,
+  retryable = false,
+  cause?: unknown,
+): HelmError {
+  return new HelmError(
+    {
+      type: "tool",
+      category,
+      message,
+      retryable,
+      toolName,
+    },
+    cause,
+  );
+}
+
+/** Create a HelmError for a harness-level failure. */
+export function harnessError(
+  category: HarnessError["category"],
+  message: string,
+  retryable = false,
+  cause?: unknown,
+): HelmError {
+  return new HelmError(
+    {
+      type: "harness",
+      category,
+      message,
+      retryable,
+    },
+    cause,
+  );
 }

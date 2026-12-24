@@ -1,7 +1,8 @@
 // packages/prompt/src/prompt-loader.ts
 
 import { readFileSync, existsSync } from "node:fs";
-import { resolve, join } from "node:path";
+import { homedir } from "node:os";
+import { resolve, relative, isAbsolute } from "node:path";
 
 /**
  * Prompt loader with layered file resolution.
@@ -11,7 +12,7 @@ import { resolve, join } from "node:path";
  *   2. Global-level:  ~/.helm/prompts/<name>.tpl
  *   3. Built-in default
  *
- * Per-provider: first try <provider>.tpl, fallback to default.tpl.
+ * Per-provider: when loading "default", first try <provider>.tpl, fallback to default.tpl.
  */
 
 export interface PromptLoaderOptions {
@@ -23,6 +24,18 @@ export interface PromptLoaderOptions {
   providerName?: string;
 }
 
+export interface ParsedOutputStyle {
+  name?: string;
+  description?: string;
+  body: string;
+  keepCodingInstructions: boolean;
+}
+
+function isInsideDir(baseDir: string, targetPath: string): boolean {
+  const rel = relative(resolve(baseDir), resolve(targetPath));
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
 export class PromptLoader {
   private projectRoot: string;
   private homeDir: string;
@@ -30,46 +43,68 @@ export class PromptLoader {
 
   constructor(options: PromptLoaderOptions = {}) {
     this.projectRoot = options.projectRoot ?? process.cwd();
-    this.homeDir = options.homeDir ?? process.env.HOME ?? "/tmp";
+    this.homeDir = options.homeDir ?? homedir();
     this.providerName = options.providerName ?? "default";
+  }
+
+  /** Update the current provider name used for per-provider template resolution. */
+  setProviderName(providerName: string): void {
+    this.providerName = providerName || "default";
   }
 
   /**
    * Load a prompt template by name.
-   * Tries provider-specific first, then falls back to default.
-   *
-   * @param name — template name (without .tpl extension), e.g. "default", "coding"
-   * @returns template string, or null if not found
+   * For "default", tries provider-specific template first then falls back to "default".
+   * For explicit names (e.g. "coding"), tries the requested name first.
    */
   loadTemplate(name: string): string | null {
-    // Try provider-specific template first
-    const providerTemplate = this.resolveTemplate(this.providerName);
-    if (providerTemplate) return providerTemplate;
+    if (name === "default" && this.providerName !== "default") {
+      const providerTemplate = this.resolveTemplate(this.providerName);
+      if (providerTemplate !== null) return providerTemplate;
+    }
 
-    // Fallback to requested name
-    if (name !== this.providerName) {
-      return this.resolveTemplate(name);
+    const namedTemplate = this.resolveTemplate(name);
+    if (namedTemplate !== null) return namedTemplate;
+
+    if (name !== "default" && name !== this.providerName && this.providerName !== "default") {
+      return this.resolveTemplate(this.providerName);
     }
 
     return null;
   }
 
   /**
+   * Load a prompt template directly from an explicit file path (e.g. `--prompt-file`).
+   * Returns null if the file does not exist or cannot be read.
+   */
+  loadTemplateFile(filePath: string): string | null {
+    const resolved = resolve(filePath);
+    if (!existsSync(resolved)) return null;
+    try {
+      return readFileSync(resolved, "utf-8");
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * Resolve a template name to file content.
-   * Searches project-level first, then global-level.
+   * Searches project-level first, then global-level, with path traversal protection.
    */
   private resolveTemplate(name: string): string | null {
     const fileName = name.endsWith(".tpl") ? name : `${name}.tpl`;
 
     // Project-level
-    const projectPath = resolve(this.projectRoot, ".helm", "prompts", fileName);
-    if (existsSync(projectPath)) {
+    const projectBase = resolve(this.projectRoot, ".helm", "prompts");
+    const projectPath = resolve(projectBase, fileName);
+    if (isInsideDir(projectBase, projectPath) && existsSync(projectPath)) {
       return readFileSync(projectPath, "utf-8");
     }
 
     // Global-level
-    const globalPath = resolve(this.homeDir, ".helm", "prompts", fileName);
-    if (existsSync(globalPath)) {
+    const globalBase = resolve(this.homeDir, ".helm", "prompts");
+    const globalPath = resolve(globalBase, fileName);
+    if (isInsideDir(globalBase, globalPath) && existsSync(globalPath)) {
       return readFileSync(globalPath, "utf-8");
     }
 
@@ -77,23 +112,22 @@ export class PromptLoader {
   }
 
   /**
-   * Load an output style by name from ~/.helm/output-styles/.
-   *
-   * @param name — style name (without .md extension)
-   * @returns parsed style meta + body, or null
+   * Load an output style by name from .helm/output-styles/ or ~/.helm/output-styles/.
    */
-  loadOutputStyle(name: string): { body: string; keepCodingInstructions: boolean } | null {
+  loadOutputStyle(name: string): ParsedOutputStyle | null {
     const fileName = name.endsWith(".md") ? name : `${name}.md`;
 
     // Try project-level first
-    const projectPath = resolve(this.projectRoot, ".helm", "output-styles", fileName);
-    if (existsSync(projectPath)) {
+    const projectBase = resolve(this.projectRoot, ".helm", "output-styles");
+    const projectPath = resolve(projectBase, fileName);
+    if (isInsideDir(projectBase, projectPath) && existsSync(projectPath)) {
       return this.parseOutputStyle(readFileSync(projectPath, "utf-8"));
     }
 
     // Global-level
-    const globalPath = resolve(this.homeDir, ".helm", "output-styles", fileName);
-    if (existsSync(globalPath)) {
+    const globalBase = resolve(this.homeDir, ".helm", "output-styles");
+    const globalPath = resolve(globalBase, fileName);
+    if (isInsideDir(globalBase, globalPath) && existsSync(globalPath)) {
       return this.parseOutputStyle(readFileSync(globalPath, "utf-8"));
     }
 
@@ -102,61 +136,85 @@ export class PromptLoader {
 
   /**
    * Parse output style markdown with optional YAML front-matter.
-   *
-   * Format:
-   *   ---
-   *   name: Style Name
-   *   description: What it does
-   *   keep-coding-instructions: true
-   *   ---
-   *   Body content here...
+   * Supports CRLF line endings and empty front-matter blocks.
    */
-  private parseOutputStyle(content: string): { body: string; keepCodingInstructions: boolean } {
-    const frontMatterMatch = content.match(/^---\n([\s\S]*?)\n---\n([\s\S]*)$/);
+  private parseOutputStyle(content: string): ParsedOutputStyle {
+    const normalized = content.replace(/\r\n/g, "\n");
+    const frontMatterMatch = normalized.match(/^---[ \t]*\n([\s\S]*?)^---[ \t]*(?:\n|$)([\s\S]*)$/m);
 
-    if (!frontMatterMatch) {
-      return { body: content.trim(), keepCodingInstructions: true };
+    if (!frontMatterMatch || frontMatterMatch.index !== 0) {
+      return { body: normalized.trim(), keepCodingInstructions: true };
     }
 
     const frontMatter = frontMatterMatch[1]!;
     const body = frontMatterMatch[2]!.trim();
     let keepCodingInstructions = true;
+    let name: string | undefined;
+    let description: string | undefined;
 
-    // Simple YAML parsing for keep-coding-instructions
-    const keepMatch = frontMatter.match(/keep-coding-instructions:\s*(true|false)/i);
-    if (keepMatch) {
-      keepCodingInstructions = keepMatch[1]!.toLowerCase() === "true";
+    for (const rawLine of frontMatter.split("\n")) {
+      const line = rawLine.trim();
+      const keepMatch = line.match(/^keep-coding-instructions:\s*(true|false)$/i);
+      if (keepMatch) {
+        keepCodingInstructions = keepMatch[1]!.toLowerCase() === "true";
+        continue;
+      }
+      const nameMatch = line.match(/^name:\s*(.+)$/);
+      if (nameMatch) {
+        name = nameMatch[1]!.trim();
+        continue;
+      }
+      const descMatch = line.match(/^description:\s*(.+)$/);
+      if (descMatch) {
+        description = descMatch[1]!.trim();
+      }
     }
 
-    return { body, keepCodingInstructions };
+    return {
+      ...(name !== undefined ? { name } : {}),
+      ...(description !== undefined ? { description } : {}),
+      body,
+      keepCodingInstructions,
+    };
   }
 
   /**
-   * Load variables from a vars.json file.
-   * Searches project-level first, then global-level.
+   * Load global and project vars.json files separately so callers can apply
+   * proper layer precedence (PROJECT_FILE overrides GLOBAL_FILE).
+   */
+  loadVarsFilesLayered(): {
+    global: Record<string, string> | null;
+    project: Record<string, string> | null;
+  } {
+    const globalPath = resolve(this.homeDir, ".helm", "prompts", "vars.json");
+    const projectPath = resolve(this.projectRoot, ".helm", "prompts", "vars.json");
+    return {
+      global: existsSync(globalPath) ? this.parseVarsFile(globalPath) : null,
+      project: existsSync(projectPath) ? this.parseVarsFile(projectPath) : null,
+    };
+  }
+
+  /**
+   * Load variables from vars.json files merged (project overrides global).
    */
   loadVarsFile(): Record<string, string> | null {
-    // Project-level
-    const projectPath = resolve(this.projectRoot, ".helm", "prompts", "vars.json");
-    if (existsSync(projectPath)) {
-      return this.parseVarsFile(projectPath);
-    }
-
-    // Global-level
-    const globalPath = resolve(this.homeDir, ".helm", "prompts", "vars.json");
-    if (existsSync(globalPath)) {
-      return this.parseVarsFile(globalPath);
-    }
-
-    return null;
+    const layered = this.loadVarsFilesLayered();
+    if (!layered.global && !layered.project) return null;
+    return {
+      ...(layered.global ?? {}),
+      ...(layered.project ?? {}),
+    };
   }
 
   private parseVarsFile(filePath: string): Record<string, string> | null {
     try {
       const content = readFileSync(filePath, "utf-8");
-      const vars = JSON.parse(content) as Record<string, unknown>;
+      const parsed: unknown = JSON.parse(content);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return null;
+      }
       const result: Record<string, string> = {};
-      for (const [key, value] of Object.entries(vars)) {
+      for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
         if (typeof value === "string") {
           result[key] = value;
         }

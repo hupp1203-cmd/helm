@@ -1,6 +1,8 @@
 // packages/telemetry/src/metrics.ts
 
-import type { MetricEntry, MetricType } from "./types.js";
+import type { MetricEntry } from "./types.js";
+
+const MAX_BUFFER_SIZE = 10_000;
 
 /**
  * In-memory metrics collector.
@@ -11,9 +13,16 @@ import type { MetricEntry, MetricType } from "./types.js";
 export class MetricsCollector {
   private entries: MetricEntry[] = [];
 
+  private push(entry: MetricEntry): void {
+    if (this.entries.length >= MAX_BUFFER_SIZE) {
+      this.entries.shift();
+    }
+    this.entries.push(entry);
+  }
+
   /** Increment a counter metric. */
   increment(name: string, value = 1, labels?: Record<string, string>): void {
-    this.entries.push({
+    this.push({
       name,
       type: "counter",
       value,
@@ -24,7 +33,7 @@ export class MetricsCollector {
 
   /** Record a histogram metric (e.g. duration). */
   record(name: string, value: number, labels?: Record<string, string>): void {
-    this.entries.push({
+    this.push({
       name,
       type: "histogram",
       value,

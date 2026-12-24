@@ -16,9 +16,7 @@
   "dependencies": {
     "@helm/core": "workspace:*",
     "@helm/runtime": "workspace:*",
+    "gpt-tokenizer": "^3.4.0",
     "openai": "^6.42.0"
-  },
-  "devDependencies": {
-    "gpt-tokenizer": "^3.4.0"
   }
 }

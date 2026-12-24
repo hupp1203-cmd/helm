@@ -73,12 +73,13 @@ describe("PluginLoader", () => {
     expect(loader.count).toBeGreaterThan(0);
   });
 
-  it("skips plugin with missing entry file but still loads manifest tools", async () => {
+  it("fails plugin when explicit manifest.main entry file is missing", async () => {
     const loader = new PluginLoader({ pluginDirs: [FIXTURES], skipDefaultDirs: true });
     const results = await loader.loadAll();
     const brokenResult = results.find((r) => r.pluginName === "broken-plugin");
     expect(brokenResult).toBeDefined();
-    expect(brokenResult!.status).toBe("loaded");
+    expect(brokenResult!.status).toBe("failed");
+    expect(brokenResult!.error).toContain("entry file not found");
     const brokenTools = loader.getTools().filter((t) => t.name.startsWith("broken-plugin__"));
     expect(brokenTools).toHaveLength(0);
   });
@@ -253,5 +254,98 @@ describe("PluginLoader", () => {
     const errorEvent = events.find((e) => e.type === "plugin:error" && e.pluginName === "invalid-manifest-plugin");
     expect(errorEvent).toBeDefined();
     expect(errorEvent!.message).toContain("invalid plugin name");
+  });
+
+  it("rejects manifest.main path traversal outside plugin directory", async () => {
+    const tmpDir = makeTmpDir();
+    try {
+      const pluginDir = resolve(tmpDir, "escape-plugin");
+      mkdirSync(pluginDir, { recursive: true });
+      writeFileSync(resolve(pluginDir, "plugin.json"), JSON.stringify({
+        name: "escape-plugin",
+        version: "1.0.0",
+        main: "../../outside.js",
+      }));
+      const loader = new PluginLoader({ pluginDirs: [tmpDir], skipDefaultDirs: true });
+      const results = await loader.loadAll();
+      expect(results[0]!.status).toBe("failed");
+      expect(results[0]!.error).toContain("escapes plugin directory");
+    } finally {
+      cleanup(tmpDir);
+    }
+  });
+
+  it("discovers plugins installed under node_modules (regular and scoped)", async () => {
+    const tmpDir = makeTmpDir();
+    try {
+      const regularDir = resolve(tmpDir, "node_modules", "helm-plugin-reg");
+      const scopedDir = resolve(tmpDir, "node_modules", "@acme", "helm-plugin-scoped");
+      mkdirSync(regularDir, { recursive: true });
+      mkdirSync(scopedDir, { recursive: true });
+      writeFileSync(resolve(regularDir, "plugin.json"), JSON.stringify({ name: "reg-plugin", version: "1.0.0" }));
+      writeFileSync(resolve(scopedDir, "plugin.json"), JSON.stringify({ name: "scoped-plugin", version: "2.0.0" }));
+
+      const loader = new PluginLoader({ pluginDirs: [tmpDir], skipDefaultDirs: true });
+      const results = await loader.loadAll();
+      expect(results.filter((r) => r.status === "loaded")).toHaveLength(2);
+      const names = loader.getLoadedPlugins().map((p) => p.name).sort();
+      expect(names).toEqual(["reg-plugin", "scoped-plugin"]);
+    } finally {
+      cleanup(tmpDir);
+    }
+  });
+
+  it("clears internal maps on destroyAll()", async () => {
+    const tmpDir = makeTmpDir();
+    try {
+      const pluginDir = resolve(tmpDir, "clear-test");
+      mkdirSync(pluginDir, { recursive: true });
+      writeFileSync(resolve(pluginDir, "plugin.json"), JSON.stringify({ name: "clear-test", version: "1.0.0" }));
+      const loader = new PluginLoader({ pluginDirs: [tmpDir], skipDefaultDirs: true });
+      await loader.loadAll();
+      expect(loader.count).toBe(1);
+      await loader.destroyAll();
+      expect(loader.count).toBe(0);
+      expect(loader.getLoadedPlugins()).toHaveLength(0);
+    } finally {
+      cleanup(tmpDir);
+    }
+  });
+
+  it("supports scoped StaticConfigSource and stores resolved config on LoadedPlugin", async () => {
+    const configSource = new StaticConfigSource({
+      "test-plugin:apiKey": "scoped-secret",
+      apiKey: "fallback-secret",
+    });
+    const loader = new PluginLoader({
+      pluginDirs: [FIXTURES],
+      skipDefaultDirs: true,
+      configSource,
+    });
+    await loader.loadAll();
+    const plugin = loader.getLoadedPlugins().find((p) => p.name === "test-plugin");
+    expect(plugin?.config).toEqual({ apiKey: "scoped-secret" });
+  });
+
+  it("validates installer package specs and lists/uninstalls local plugins", async () => {
+    const { installPlugin, listInstalledPlugins, uninstallPlugin } = await import("./installer.js");
+    const tmpDir = makeTmpDir();
+    try {
+      await expect(installPlugin("--evil", tmpDir)).rejects.toThrow("invalid package specifier");
+      await expect(installPlugin("pkg; rm -rf /", tmpDir)).rejects.toThrow();
+
+      const pDir = resolve(tmpDir, "local-plug");
+      mkdirSync(pDir, { recursive: true });
+      writeFileSync(resolve(pDir, "plugin.json"), JSON.stringify({ name: "local-plug", version: "1.2.3" }));
+      const listed = listInstalledPlugins(tmpDir);
+      expect(listed).toEqual([
+        expect.objectContaining({ name: "local-plug", version: "1.2.3" }),
+      ]);
+      expect(await uninstallPlugin("local-plug", tmpDir)).toBe(true);
+      expect(listInstalledPlugins(tmpDir)).toEqual([]);
+      expect(await uninstallPlugin("local-plug", tmpDir)).toBe(false);
+    } finally {
+      cleanup(tmpDir);
+    }
   });
 });

@@ -1,6 +1,7 @@
 import * as readline from "node:readline";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import {
   JsonlJournal,
   RiskLevel,
@@ -9,6 +10,7 @@ import {
   type NonInteractiveStrategy,
   StreamingBus,
 } from "@helm/core";
+import type { Provider, Tool, Message } from "@helm/core";
 import {
   AgentLoop,
   ToolRuntime,
@@ -16,11 +18,15 @@ import {
   Compaction,
   CharTokenCounter,
   ContextBuilder,
+  SubagentRuntime,
+  createSubagentTool,
+  registerFileTools,
+  registerBashTool,
   type CompactionStrategy,
   type MessageRecord,
+  type TokenCounter,
 } from "@helm/runtime";
-import { registerFileTools } from "@helm/runtime";
-import { McpRegistry } from "@helm/mcp";
+import { McpRegistry, type AnyMcpServerConfig } from "@helm/mcp";
 import { PluginLoader } from "@helm/plugin";
 import { SkillRegistry, createBuiltinSkills, loadUserSkills, parseSkillInput } from "@helm/skill";
 import { PromptBuilder } from "@helm/prompt";
@@ -28,9 +34,12 @@ import { HookRuntime } from "@helm/hooks";
 import type { HookEvent } from "@helm/hooks";
 import { TelemetryManager, loadTelemetryConfig } from "@helm/telemetry";
 import { UsageTracker } from "@helm/usage";
-import { MemoryStore } from "@helm/memory";
-import { CheckpointManager } from "@helm/checkpoint";
-import type { Provider, Tool, Message } from "@helm/core";
+import {
+  MemoryStore,
+  detectAutoMemoryTriggers,
+  createAutoMemoryWrite,
+} from "@helm/memory";
+import { CheckpointManager, type FileSnapshot } from "@helm/checkpoint";
 import {
   PasteBuffer,
   pastePlaceholder,
@@ -38,7 +47,13 @@ import {
   BRACKETED_PASTE_ON,
   BRACKETED_PASTE_OFF,
 } from "./paste.js";
-import { theme } from "./theme.js";
+import {
+  theme,
+  VALID_THEME_PRESETS,
+  getActiveThemeName,
+  setActiveTheme,
+  type ThemePreset,
+} from "./theme.js";
 import { InputFrame } from "./input-frame.js";
 import { renderStatusBar } from "./status-bar.js";
 import { sanitize, isBinary, collapseOutput } from "./sanitize.js";
@@ -50,22 +65,30 @@ import {
   renderSystemNotice,
   pickVerb,
 } from "./transcript.js";
-import { loadKeybindings } from "./keybindings.js";
+import { loadKeybindings, matchesBinding } from "./keybindings.js";
 import { openExternalEditor } from "./editor.js";
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
 export interface McpServerFlag {
   name: string;
-  command: string;
+  transport?: "stdio" | "sse" | "streamableHttp";
+  command?: string;
   args?: string[];
   env?: Record<string, string>;
-  riskLevel?: string;
+  url?: string;
+  headers?: Record<string, string>;
+  timeoutMs?: number;
+  riskLevel?: "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
 }
 
 export interface ReplConfig {
   provider: Provider;
   providerName: string;
+  /** Provider family name ("scripted" | "deepseek") for pricing/tokenization/telemetry. */
+  providerKind?: "scripted" | "deepseek";
+  /** Explicit model identifier for pricing/telemetry. */
+  model?: string;
   toolsPath?: string;
   permsPath?: string;
   workspaceRoot?: string;
@@ -75,6 +98,14 @@ export interface ReplConfig {
   compactionKeepTurns: number;
   tokenBudgetMax?: number;
   maxTurns: number;
+  /** Enable spawn_subagent tool (--subagent). */
+  subagent?: boolean;
+  /** Max nesting depth for subagents (--subagent-max-depth). */
+  subagentMaxDepth?: number;
+  /** Disable built-in bash tool (--no-bash). */
+  noBash?: boolean;
+  /** Theme preset (--theme). */
+  themePreset?: ThemePreset;
   systemPrompt?: string | null;
   /** Path to a custom prompt template file. */
   promptFile?: string;
@@ -131,7 +162,9 @@ interface PermRule {
 
 // ── Constants ──────────────────────────────────────────────────────────────
 
-const HELM_HISTORY_FILE = `${process.env.HOME || "~"}/.helm_history`;
+const HELM_HISTORY_FILE = join(homedir(), ".helm_history");
+const VALID_RISK_LEVELS = new Set<string>(["LOW", "MEDIUM", "HIGH", "CRITICAL"]);
+const READ_ONLY_BUILTINS = new Set<string>(["read", "ls", "glob", "grep"]);
 
 const SPIN_FRAMES = ["✶", "✷", "✸", "✹", "✺", "✹", "✸", "✷"];
 const SPIN_VERBS = [
@@ -139,7 +172,49 @@ const SPIN_VERBS = [
   "Noodling", "Tinkering", "Finagling", "Cogitating",
 ];
 
+const EXTRA_DIRECT_COMMANDS: Array<{ name: string; description: string }> = [
+  { name: "/mode", description: "Switch permission mode (interactive|auto-approve|auto-deny|risk-threshold)" },
+  { name: "/theme", description: "Switch UI theme (dark|light|high-contrast|no-color)" },
+  { name: "/compact", description: "Compact conversation history ([truncate|summarize])" },
+  { name: "/expand", description: "Show full text of last collapsed tool output" },
+  { name: "/rewind", description: "List or restore checkpoints (/rewind <id> <1-6|action>)" },
+  { name: "/checkpoint", description: "Manage checkpoints (list|restore|git|clean)" },
+  { name: "/quit", description: "Alias for /exit" },
+  { name: "/q", description: "Alias for /exit" },
+];
+
 // ── Helpers ────────────────────────────────────────────────────────────────
+
+function parseRiskLevelName(level: string): RiskLevel | null {
+  if (!VALID_RISK_LEVELS.has(level)) return null;
+  return RiskLevel[level as keyof typeof RiskLevel];
+}
+
+function isThemePreset(s: string): s is ThemePreset {
+  return (VALID_THEME_PRESETS as readonly string[]).includes(s);
+}
+
+function toMcpServerConfig(flag: McpServerFlag): AnyMcpServerConfig {
+  if (flag.transport === "sse" || flag.transport === "streamableHttp") {
+    return {
+      transport: flag.transport,
+      name: flag.name,
+      url: flag.url ?? "",
+      headers: flag.headers,
+      timeoutMs: flag.timeoutMs,
+      riskLevel: flag.riskLevel,
+    };
+  }
+  return {
+    transport: "stdio",
+    name: flag.name,
+    command: flag.command ?? "",
+    args: flag.args,
+    env: flag.env,
+    timeoutMs: flag.timeoutMs,
+    riskLevel: flag.riskLevel,
+  };
+}
 
 function visLen(s: string): number {
   return s.replace(/\x1b\[[0-9;]*m/g, "").length;
@@ -176,11 +251,42 @@ function helmVersion(): string {
   for (const rel of ["../../package.json", "../package.json"]) {
     try {
       const pkg = new URL(rel, import.meta.url);
-      const v = JSON.parse(readFileSync(pkg, "utf-8")).version;
+      const v = (JSON.parse(readFileSync(pkg, "utf-8")) as { version?: string }).version;
       if (v) return v;
     } catch { /* try next */ }
   }
   return "0.0.0";
+}
+
+function summarizeToolOutput(cleaned: string): string {
+  try {
+    const parsed = JSON.parse(cleaned) as Record<string, unknown>;
+    if (typeof parsed.replaced === "boolean") {
+      return String(parsed.path ?? "");
+    }
+    if (typeof parsed.bytesWritten === "number") {
+      return `${parsed.path ?? ""} (${parsed.bytesWritten} bytes)`;
+    }
+    if (typeof parsed.content === "string") {
+      const firstContent = parsed.content.split("\n")[0]?.trim() ?? "";
+      return firstContent.length > 80 ? firstContent.slice(0, 79) + "…" : firstContent;
+    }
+    if (Array.isArray(parsed.entries)) {
+      return `${parsed.entries.length} entries`;
+    }
+    if (Array.isArray(parsed.matches)) {
+      return `${parsed.matches.length} matches`;
+    }
+  } catch {
+    // Fall through to plain-text summary
+  }
+  const firstLine = cleaned.split("\n")[0]?.trim() ?? "";
+  return firstLine.length > 80 ? firstLine.slice(0, 79) + "…" : firstLine;
+}
+
+function formatRiskLabel(level?: RiskLevel): string {
+  if (level === undefined) return "MEDIUM";
+  return String(level);
 }
 
 // ── Welcome Box ────────────────────────────────────────────────────────────
@@ -259,7 +365,10 @@ class Spinner {
     if (!process.stdout.isTTY) return;
     this.startMs = Date.now();
     this.render();
-    this.timer = setInterval(() => { this.frame = (this.frame + 1) % SPIN_FRAMES.length; this.redraw(); }, 120);
+    this.timer = setInterval(() => {
+      this.frame = (this.frame + 1) % SPIN_FRAMES.length;
+      this.redraw();
+    }, 120);
     this.timer.unref?.();
   }
 
@@ -271,7 +380,8 @@ class Spinner {
   private render(): void {
     const elapsed = this.elapsed();
     const suffix = elapsed ? theme.dim(` (${elapsed})`) : "";
-    process.stdout.write(theme.accent("· " + this.verb + "…") + suffix + "\n");
+    const glyph = SPIN_FRAMES[this.frame] ?? "✶";
+    process.stdout.write(theme.accent(`${glyph} ${this.verb}…`) + suffix + "\n");
     this.drawn = true;
   }
 
@@ -287,8 +397,13 @@ class Spinner {
   }
 
   printAbove(line: string): void {
-    if (this.drawn && process.stdout.isTTY) { process.stdout.write("\x1b[1A\x1b[0J"); console.log(line); this.render(); }
-    else console.log(line);
+    if (this.drawn && process.stdout.isTTY) {
+      process.stdout.write("\x1b[1A\x1b[0J");
+      console.log(line);
+      this.render();
+    } else {
+      console.log(line);
+    }
   }
 }
 
@@ -312,7 +427,7 @@ interface StatusState {
   turnStart: number;
 }
 
-let statusState: StatusState = {
+const statusState: StatusState = {
   model: "", mode: "interactive", contextPct: 0,
   cost: null, durationMs: 0, currentTool: null, bgTasks: 0, turnStart: 0,
 };
@@ -336,648 +451,266 @@ function paintStatusBar(): void { /* intentionally empty — bar is printed in r
 function startStatusTimer(): void {
   // No-op: in scrolling-REPL mode the status bar is re-printed on each reprompt,
   // so a 1-second timer that tries to overwrite it would corrupt the scrollback.
-  // Keep the function so call sites don't break.
 }
 
 function stopStatusTimer(): void {
   if (statusTimer) { clearInterval(statusTimer); statusTimer = null; }
 }
 
+// ── Token counter helper ──────────────────────────────────────────────────
+
+async function createTokenCounter(
+  providerKind?: "scripted" | "deepseek",
+): Promise<TokenCounter> {
+  if (providerKind === "deepseek") {
+    try {
+      const mod = await import("@helm/provider-deepseek");
+      return new mod.OpenAITokenCounter();
+    } catch {
+      // Fallback to CharTokenCounter when tokenizer package unavailable
+    }
+  }
+  return new CharTokenCounter();
+}
+
 // ── REPL ───────────────────────────────────────────────────────────────────
 
 export async function startRepl(config: ReplConfig): Promise<void> {
+  Object.assign(statusState, {
+    model: "",
+    mode: "interactive",
+    contextPct: 0,
+    cost: null,
+    durationMs: 0,
+    currentTool: null,
+    bgTasks: 0,
+    turnStart: 0,
+  });
+
+  if (config.themePreset) {
+    setActiveTheme(config.themePreset);
+  }
+
+  const isTTY = Boolean(process.stdin.isTTY && process.stdout.isTTY);
   const runId = `repl-${Date.now()}`;
-  const journalPath = `/tmp/helm-${runId}.jsonl`;
+  const journalPath = join(tmpdir(), `helm-${runId}.jsonl`);
+  const workspaceRoot = resolve(config.workspaceRoot ?? process.cwd());
+  const providerKind = config.providerKind ?? (config.providerName.includes("deepseek") ? "deepseek" : "scripted");
+  const modelName = config.model ?? config.providerName;
+
   const journal = new JsonlJournal(journalPath);
   await journal.open();
 
-  loadKeybindings(); // load user keybindings (currently unused in keypress handler below, but warms the registry)
-  const sm = new TurnStateMachine();
-
-  // ── Permissions ──────────────────────────────────────────────────────
-  const permissionRuntime = new PermissionRuntime();
-  let permissionPolicy: PermissionPolicy | undefined;
-  if (config.permsPath) {
-    const permRules = loadJson<PermRule[]>(config.permsPath);
-    for (const rule of permRules) {
-      if (rule.action === "deny") {
-        permissionRuntime.deny({ pattern: rule.pattern, riskLevel: RiskLevel[rule.riskLevel], description: rule.description });
-      } else {
-        permissionRuntime.allow({ pattern: rule.pattern, riskLevel: RiskLevel[rule.riskLevel], description: rule.description });
-      }
-    }
-  }
-  if (config.nonInteractive) {
-    permissionPolicy = { strategy: config.nonInteractive, riskThreshold: config.riskThreshold };
-  }
-
-  // ── Tools ─────────────────────────────────────────────────────────────
-  const toolRuntime = new ToolRuntime(permissionRuntime, permissionPolicy);
-  const workspaceRoot = config.workspaceRoot ?? process.cwd();
-  if (config.toolsPath) {
-    interface ToolDef { name: string; description: string; parameters: Record<string, unknown>; riskLevel?: "LOW"|"MEDIUM"|"HIGH"|"CRITICAL"; }
-    const toolDefs = loadJson<ToolDef[]>(config.toolsPath);
-    for (const td of toolDefs) {
-      toolRuntime.register({
-        name: td.name, description: td.description, parameters: td.parameters,
-        riskLevel: td.riskLevel ? RiskLevel[td.riskLevel] : undefined,
-        async execute(args) { return JSON.stringify(Object.entries(args).map(([k, v]) => `${k}=${v}`)); },
-      });
-    }
-  } else {
-    registerFileTools(toolRuntime, workspaceRoot);
-    for (const tool of toolRuntime.list()) {
-      permissionRuntime.allow({ pattern: tool.name, riskLevel: tool.riskLevel ?? RiskLevel.LOW, description: `Built-in tool: ${tool.name}` });
-    }
-  }
-
-  // ── MCP Servers ───────────────────────────────────────────────────────
   const mcpRegistry = new McpRegistry(journal, runId);
-  if (config.mcpServers && config.mcpServers.length > 0) {
-    const results = await mcpRegistry.connect(
-      config.mcpServers.map((s) => ({
-        name: s.name,
-        command: s.command,
-        args: s.args,
-        env: s.env,
-        riskLevel: s.riskLevel as "LOW" | "MEDIUM" | "HIGH" | "CRITICAL" | undefined,
-      })),
-    );
-    for (const r of results) {
-      if (r.status === "failed") {
-        emit(renderSystemNotice(`MCP server "${r.serverName}" failed: ${r.error}`, theme));
-      } else {
-        emit(renderSystemNotice(`MCP server "${r.serverName}" connected`, theme));
-      }
-    }
-    // Register MCP tools into ToolRuntime.
-    for (const tool of mcpRegistry.tools()) {
-      toolRuntime.register(tool);
-      permissionRuntime.allow({
-        pattern: tool.name,
-        riskLevel: tool.riskLevel ?? RiskLevel.MEDIUM,
-        description: `MCP tool: ${tool.name}`,
-      });
-    }
-  }
-
-  // ── Plugins ───────────────────────────────────────────────────────────
   const pluginLoader = new PluginLoader({ journal, runId });
-  const pluginResults = await pluginLoader.loadAll();
-  for (const r of pluginResults) {
-    if (r.status === "failed") {
-      emit(renderSystemNotice(`Plugin "${r.pluginName}" failed: ${r.error}`, theme));
-    }
-  }
-  // Register plugin tools into ToolRuntime.
-  for (const tool of pluginLoader.getTools()) {
-    toolRuntime.register(tool);
-    permissionRuntime.allow({
-      pattern: tool.name,
-      riskLevel: tool.riskLevel ?? RiskLevel.LOW,
-      description: `Plugin tool: ${tool.name}`,
-    });
-  }
-
-  // ── Skills ────────────────────────────────────────────────────────────
-  const skillRegistry = new SkillRegistry({ journal, runId });
-
-  // Built-in skills (registered first — highest priority)
-  let replClosing = false;
-  // Lazy ref — set after HookRuntime is created below
-  let hookRuntimeRef: InstanceType<typeof HookRuntime> | null = null;
-
-  const builtinSkills = createBuiltinSkills({
-    getToolNames: () => toolRuntime.getToolNames(),
-    getMessageCount: () => messageHistory.length,
-    getTurnCount: () => turnCount,
-    providerName: config.providerName,
-    journalPath,
-    getPlugins: () => pluginLoader.getLoadedPlugins().map((p) => ({
-      name: p.name, version: p.version, toolCount: p.tools.length,
-    })),
-    getHooks: () => {
-      if (!hookRuntimeRef) return { rules: [], bypassTrust: false, disabled: true };
-      const hookConfig = hookRuntimeRef.getConfig();
-      const rules: Array<{ event: string; matcher: string; command: string }> = [];
-      for (const [event, eventRules] of Object.entries(hookConfig.hooks)) {
-        if (!eventRules) continue;
-        for (const rule of eventRules) {
-          for (const handler of rule.handlers) {
-            rules.push({ event, matcher: rule.matcher ?? "*", command: handler.command });
-          }
-        }
-      }
-      return { rules, bypassTrust: config.bypassHookTrust ?? false, disabled: config.noHooks ?? false };
-    },
-    getUsageStatus: () => ({
-      session: usageTracker.formatSessionStatus(),
-      daily: usageTracker.formatDailyStatus(),
-    }),
-    getMemoryStore: () => memoryStore,
-    clearMessages: () => {
-      const count = messageHistory.length;
-      messageHistory = SYSTEM_MESSAGE ? [{ ...SYSTEM_MESSAGE }] : [];
-      turnCount = 0;
-      return count - (SYSTEM_MESSAGE ? 1 : 0);
-    },
-    close: () => { replClosing = true; },
-    registry: skillRegistry,
-    getStreamingBus: () => streamingBus,
-  });
-  for (const skill of builtinSkills) skillRegistry.register(skill);
-
-  // Plugin skills (from plugin module implementations)
-  for (const plugin of pluginLoader.getLoadedPlugins()) {
-    if (plugin.module?.skills) {
-      for (const ps of plugin.module.skills) {
-        skillRegistry.register({
-          name: ps.name,
-          description: ps.description ?? `Plugin skill: ${ps.name}`,
-          handler: async (input: string) => {
-            return ps.handler({ input, config: {} });
-          },
-        });
-      }
-    }
-  }
-
-  // User skill files (~/.helm/skills/)
-  const userSkillEntries = await loadUserSkills();
-  for (const entry of userSkillEntries) {
-    if (entry.skill) {
-      skillRegistry.register(entry.skill);
-    } else if (entry.result.status === "failed") {
-      emit(renderSystemNotice(`Skill file "${entry.result.skillName}" failed: ${entry.result.error}`, theme));
-    }
-  }
-
-  // ── Compaction ────────────────────────────────────────────────────────
-  let tokenBudget: TokenBudget | undefined;
-  let compaction: Compaction | undefined;
-  let contextBuilder: ContextBuilder | undefined;
-  if (config.compaction) {
-    const tokenCounter = new CharTokenCounter();
-    contextBuilder = new ContextBuilder(tokenCounter);
-    tokenBudget = new TokenBudget(config.tokenBudgetMax ?? 4096);
-    compaction = new Compaction({ strategy: config.compaction, tokenCounter, keepRecentTurns: config.compactionKeepTurns });
-  }
-
-  // ── Status bar initial state ──────────────────────────────────────────
-  statusState.model = config.providerName;
-  statusState.mode = config.nonInteractive ?? "interactive";
-
-  // ── Journal interceptor ───────────────────────────────────────────────
-  // Buffer pending call info so we can pair each call with its result and
-  // print a single completed line instead of two separate call/result lines.
-  const pendingCalls = new Map<string, { name: string; args: Record<string, unknown>; startMs: number }>();
-
-  const originalAppend = journal.append.bind(journal);
-  journal.append = async function(event) {
-    const e = event as Record<string, unknown>;
-    switch (e.type) {
-      case "assistant:text": {
-        // Model reasoning text before tool calls — bright bullet, full text color.
-        // Skip if streaming already printed the text in real-time.
-        if (streamedTextThisTurn) break;
-        const text = String(e.content ?? "").trim();
-        if (text) emit(theme.bold("● ") + text);
-        break;
-      }
-      case "tool:call": {
-        const toolName = String(e.toolName ?? "");
-        const args = (e.args as Record<string, unknown>) ?? {};
-        // Use runId+toolName as key; if multiple concurrent calls use same tool
-        // the last call wins (acceptable approximation for sequential tools).
-        const callKey = `${String(e.runId ?? "")}_${toolName}`;
-        pendingCalls.set(callKey, {
-          name: toolName,
-          args,
-          startMs: Date.now(),
-        });
-
-        // Pre-edit snapshot for checkpoint
-        if (toolName === "write" || toolName === "edit") {
-          const filePath = String(args.filePath ?? "");
-          if (filePath) {
-            try {
-              const { readFileSync: rf } = await import("node:fs");
-              const content = rf(resolve(filePath), "utf-8");
-              preEditSnapshots.set(callKey, { files: [resolve(filePath)], content: [content] });
-            } catch {
-              // File may not exist yet (write tool) — snapshot with empty
-              preEditSnapshots.set(callKey, { files: [resolve(filePath)], content: [""] });
-            }
-          }
-        }
-
-        statusState.currentTool = toolName;
-        paintStatusBar();
-        break;
-      }
-      case "tool:result": {
-        const toolName = String(e.toolName ?? "");
-        const callKey = `${String(e.runId ?? "")}_${toolName}`;
-        const pending = pendingCalls.get(callKey);
-        pendingCalls.delete(callKey);
-
-        // Create checkpoint after successful file edit
-        if ((toolName === "write" || toolName === "edit") && !String(e.output ?? "").startsWith("Error:")) {
-          const snapshot = preEditSnapshots.get(callKey);
-          preEditSnapshots.delete(callKey);
-          if (snapshot && snapshot.files.length > 0) {
-            const cp = checkpointMgr.createFromFileEdit(
-              snapshot.files,
-              messageHistory.length,
-              pending?.args ? String((pending.args as Record<string, unknown>).filePath ?? "file edit") : "file edit",
-            );
-            if (cp) {
-              await originalAppend({
-                type: "checkpoint:create",
-                runId,
-                checkpointId: cp.id,
-                checkpointType: "file_edit",
-                files: snapshot.files,
-                conversationIndex: messageHistory.length,
-                timestamp: Date.now(),
-              });
-            }
-          }
-        } else {
-          preEditSnapshots.delete(callKey);
-        }
-
-        const raw = String(e.output ?? "");
-        const success = !raw.startsWith("Error:");
-        const collapsed = isBinary(Buffer.from(raw)) ? "[Binary output]" : collapseOutput(raw).text;
-        const cleaned = sanitize(collapsed);
-
-        // Try to extract a human-readable summary from the JSON output.
-        // Tool results are usually JSON objects; pick the most meaningful field.
-        let summary: string;
-        try {
-          const parsed = JSON.parse(cleaned) as Record<string, unknown>;
-          if (typeof parsed.replaced === "boolean") {
-            // edit result: show path
-            summary = String(parsed.path ?? "");
-          } else if (typeof parsed.bytesWritten === "number") {
-            // write result: show path + bytes
-            summary = `${parsed.path ?? ""} (${parsed.bytesWritten} bytes)`;
-          } else if (typeof parsed.content === "string") {
-            // read result: show first line of file content
-            const firstContent = parsed.content.split("\n")[0]?.trim() ?? "";
-            summary = firstContent.length > 80 ? firstContent.slice(0, 79) + "…" : firstContent;
-          } else if (Array.isArray(parsed.entries)) {
-            // ls result: show count
-            summary = `${(parsed.entries as unknown[]).length} entries`;
-          } else if (Array.isArray(parsed.matches)) {
-            // glob result: show count
-            summary = `${(parsed.matches as unknown[]).length} matches`;
-          } else {
-            const firstLine = cleaned.split("\n")[0]?.trim() ?? "";
-            summary = firstLine.length > 80 ? firstLine.slice(0, 79) + "…" : firstLine;
-          }
-        } catch {
-          // Not JSON — show first line as-is
-          const firstLine = cleaned.split("\n")[0]?.trim() ?? "";
-          summary = firstLine.length > 80 ? firstLine.slice(0, 79) + "…" : firstLine;
-        }
-
-        const durationMs = pending ? Date.now() - pending.startMs : 0;
-        emit(renderToolCard({
-          name: toolName,
-          args: pending?.args,
-          success,
-          durationMs,
-          summary: summary || undefined,
-        }, theme));
-        statusState.currentTool = null;
-        paintStatusBar();
-        break;
-      }
-      case "compaction":
-        emit(renderSystemNotice(`Compaction: msgs ${e.messageCountBefore}→${e.messageCountAfter}`, theme));
-        break;
-      case "error":
-        emit(renderErrorCard(String(e.message), theme));
-        break;
-      case "run:cancelled":
-        emit(theme.dim(`⏹ Cancelled: ${e.reason}`));
-        break;
-      case "plugin:load":
-        emit(renderSystemNotice(`Plugin "${e.pluginName}" v${e.pluginVersion} loaded (${e.toolCount} tools)`, theme));
-        break;
-      case "plugin:error":
-        emit(renderSystemNotice(`Plugin "${e.pluginName}" error: ${e.message}`, theme));
-        break;
-      case "skill:call":
-        // Skill calls are silent — the skill handler produces its own output
-        break;
-      case "skill:error":
-        emit(renderSystemNotice(`Skill "/${e.skillName}" error: ${e.message}`, theme));
-        break;
-      case "memory:load":
-        // Silent — memory loading is background
-        break;
-      case "memory:write":
-        emit(renderSystemNotice(`Memory written (${e.memoryType}${e.trigger ? `, trigger=${e.trigger}` : ""})`, theme));
-        break;
-      case "memory:clear":
-        emit(renderSystemNotice(`Memory cleared (scope=${e.scope})`, theme));
-        break;
-      case "checkpoint:create":
-        emit(renderSystemNotice(`Checkpoint ${e.checkpointId} (${e.checkpointType})`, theme));
-        break;
-      case "checkpoint:restore":
-        emit(renderSystemNotice(`Restored to ${e.checkpointId} (${e.action})`, theme));
-        break;
-    }
-    await originalAppend(event);
-  };
-
-  // ── History ───────────────────────────────────────────────────────────
-  const historyLines: string[] = [];
-  try {
-    if (existsSync(HELM_HISTORY_FILE)) {
-      historyLines.push(...readFileSync(HELM_HISTORY_FILE, "utf-8").split("\n").filter((l) => l.trim()));
-    }
-  } catch { /* non-fatal */ }
-
-  // ── Readline + frame ──────────────────────────────────────────────────
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
-  const frame = new InputFrame(theme);
-  frame.attach();
-  rl.setPrompt(theme.bold(theme.accent("› ")));
-
-  const reprompt = (): void => {
-    if (replClosing) return;
-    try {
-      printStatusBar();
-      frame.open(() => rl.prompt());
-    } catch {
-      // readline may have been closed between the guard and the call
-    }
-  };
-
-  // ── Ctrl+X Ctrl+E chord state ─────────────────────────────────────────
-  let ctrlXPending = false;
-
-  // ── Bracketed paste ───────────────────────────────────────────────────
-  const paste = new PasteBuffer();
-  const pastedBlocks = new Map<string, string>();
-  const isTTY = process.stdout.isTTY === true;
-  if (isTTY) process.stdout.write(BRACKETED_PASTE_ON);
-
-  // ── Completion menu state ──────────────────────────────────────────────
-  interface MenuEntry { name: string; description: string }
-  const menuState = { active: false, entries: [] as MenuEntry[], selected: 0, lineCount: 0 };
-
-  function buildMenuEntries(): MenuEntry[] {
-    const entries: MenuEntry[] = [];
-    for (const s of skillRegistry.list()) {
-      entries.push({ name: `/${s.name}`, description: s.description });
-    }
-    entries.push({ name: "/mode", description: "Switch permission strategy" });
-    entries.push({ name: "/theme", description: "Switch theme" });
-    entries.push({ name: "/compact", description: "Trigger compaction" });
-    entries.push({ name: "/quit", description: "Alias for /exit" });
-    entries.push({ name: "/q", description: "Alias for /exit" });
-    return entries;
-  }
-
-  function renderCompletionMenu(): void {
-    const entries = menuState.entries;
-    const maxNameLen = Math.max(...entries.map((e) => e.name.length));
-    const cols = Math.min(80, process.stdout.columns || 80);
-    const lines: string[] = [];
-    for (let i = 0; i < entries.length; i++) {
-      const e = entries[i]!;
-      const name = `${e.name.padEnd(maxNameLen)}`;
-      if (i === menuState.selected) {
-        lines.push(theme.accent("▸ ") + theme.bold(name) + "  " + e.description);
-      } else {
-        lines.push("  " + theme.dim(name) + "  " + theme.dim(e.description));
-      }
-    }
-    lines.push(theme.dim("─".repeat(cols)));
-    menuState.lineCount = lines.length;
-    process.stdout.write("\n" + lines.join("\n"));
-    // Move cursor back up to the input line
-    process.stdout.write(`\x1b[${lines.length}A`);
-  }
-
-  function eraseCompletionMenu(): void {
-    if (menuState.lineCount > 0) {
-      // Move down past the menu, then erase upward
-      process.stdout.write(`\x1b[${menuState.lineCount}B`);
-      process.stdout.write(`\x1b[${menuState.lineCount}A\x1b[0J`);
-      menuState.lineCount = 0;
-    }
-  }
-
-  function activateMenu(): void {
-    menuState.active = true;
-    menuState.entries = buildMenuEntries();
-    menuState.selected = 0;
-    renderCompletionMenu();
-  }
-
-  function deactivateMenu(): void {
-    menuState.active = false;
-    eraseCompletionMenu();
-  }
-
-  process.stdin.on("keypress", (_chunk, key?: { name?: string; ctrl?: boolean; shift?: boolean }) => {
-    if (!key) return;
-
-    // ── Completion menu navigation ──────────────────────────────────────
-    if (menuState.active) {
-      if (key.name === "up") {
-        menuState.selected = (menuState.selected - 1 + menuState.entries.length) % menuState.entries.length;
-        eraseCompletionMenu();
-        renderCompletionMenu();
-        return;
-      }
-      if (key.name === "down") {
-        menuState.selected = (menuState.selected + 1) % menuState.entries.length;
-        eraseCompletionMenu();
-        renderCompletionMenu();
-        return;
-      }
-      if (key.name === "return") {
-        const selected = menuState.entries[menuState.selected]!;
-        deactivateMenu();
-        // Clear readline buffer so it doesn't emit a duplicate line event
-        const rlI = rl as unknown as { line: string; cursor: number; _refreshLine: () => void };
-        rlI.line = "";
-        rlI.cursor = 0;
-        rlI._refreshLine();
-        // Manually process the selected command
-        processInput(selected.name);
-        return;
-      }
-      if (key.name === "escape") {
-        deactivateMenu();
-        return;
-      }
-      // Any other key — deactivate menu and let normal processing happen
-      deactivateMenu();
-    }
-
-    // Show completion menu when "/" is the only character on the line
-    if (!key.ctrl) {
-      const rlI = rl as unknown as { line: string };
-      if (rlI.line === "/" && !menuState.active) {
-        setImmediate(() => activateMenu());
-      }
-    }
-
-    if (key.name === "paste-start") { paste.start(); return; }
-    if (key.name === "paste-end") {
-      const { block, echoedRows } = paste.end(rl.line);
-      // Single-line paste (no inner newlines): leave readline buffer untouched.
-      if (echoedRows === 0) return;
-      const placeholder = pastePlaceholder(block);
-      pastedBlocks.set(placeholder, block);
-      const rlI = rl as unknown as { line: string; cursor: number; _refreshLine: () => void };
-      rlI.line = placeholder; rlI.cursor = placeholder.length;
-      if (isTTY) {
-        // Layout when paste ends (cursor on tail row):
-        //   [status bar]          ← row -(echoedRows+3) from cursor
-        //   [top rule]            ← row -(echoedRows+2)
-        //   [prompt + line1]      ← row -(echoedRows+1)
-        //   line2 .. lineN        ← echoedRows-1 rows
-        //   [tail]                ← cursor here (row 0)
-        //
-        // Move up (echoedRows+2) to land on the top rule row, then
-        // erase to end-of-screen. The status bar row above is left intact so
-        // we don't accidentally eat into transcript or welcome-box content.
-        // Then redraw only the frame (top rule + prompt + bottom rule) without
-        // re-printing the status bar a second time.
-        frame.close();
-        process.stdout.write(`\r\x1b[${echoedRows + 2}A\x1b[0J`);
-        frame.open(() => rl.prompt());
-        rlI.line = placeholder; rlI.cursor = placeholder.length;
-        rlI._refreshLine();
-        frame.repaint();
-      } else {
-        rlI._refreshLine();
-      }
-      return;
-    }
-
-    // Ctrl+X Ctrl+E chord
-    if (key.ctrl && key.name === "x") { ctrlXPending = true; return; }
-    if (ctrlXPending) {
-      ctrlXPending = false;
-      if (key.ctrl && key.name === "e") {
-        const rlI = rl as unknown as { line: string; cursor: number; _refreshLine: () => void };
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        openExternalEditor({
-          rl: rlI as any,
-          frame,
-          onStatusPause: () => { statusPaused = true; stopStatusTimer(); },
-          onStatusResume: () => { statusPaused = false; startStatusTimer(); paintStatusBar(); },
-        });
-        return;
-      }
-    }
-
-    // Tab completion for slash commands
-    if (key.name === "tab") {
-      const rlI = rl as unknown as { line: string; cursor: number; _refreshLine: () => void };
-      if (rlI.line.startsWith("/")) {
-        const matches = COMMANDS.filter((c) => c.startsWith(rlI.line));
-        if (matches.length === 1) {
-          rlI.line = matches[0]!; rlI.cursor = matches[0]!.length; rlI._refreshLine();
-        } else if (matches.length > 1) {
-          emit(theme.dim(matches.join("  ")));
-        }
-      }
-    }
-  });
-
-  // ── REPL state ────────────────────────────────────────────────────────
-  // Build system prompt using PromptBuilder.
-  const mcpInstructions = mcpRegistry.instructions();
-  const promptBuilder = PromptBuilder.create()
-    .registerBuiltins({
-      agentName: "Helm",
-      providerName: config.providerName,
-      toolCount: toolRuntime.getToolNames().length,
-      mcpInstructions: mcpInstructions || undefined,
-    })
-    .loadVarsFiles();
-
-  // --prompt-file: load custom template
-  if (config.promptFile) {
-    promptBuilder.useTemplate(config.promptFile);
-  }
-
-  // --prompt-var: inject CLI variables
-  if (config.promptVars && Object.keys(config.promptVars).length > 0) {
-    promptBuilder.setVariables(config.promptVars);
-  }
-
-  // --output-style: apply output style
-  if (config.outputStyle) {
-    promptBuilder.applyOutputStyle(config.outputStyle);
-  }
-
-  // --append-prompt: append user text
-  if (config.appendPrompt) {
-    promptBuilder.append(config.appendPrompt);
-  }
-
-  // --system-prompt: direct override (null = no prompt, string = custom)
-  if (config.systemPrompt !== undefined) {
-    promptBuilder.setSystemPromptOverride(config.systemPrompt);
-  }
-
-  const builtPrompt = promptBuilder.build();
-  const SYSTEM_MESSAGE: MessageRecord | null =
-    builtPrompt.content ? { role: "system", content: builtPrompt.content } : null;
-
-  let messageHistory: MessageRecord[] = SYSTEM_MESSAGE ? [SYSTEM_MESSAGE] : [];
-  let turnCount = 0;
-
-  // ── Streaming integration ───────────────────────────────────────────────
-  const streamingBus = config.streamingBus;
-  let streamedTextThisTurn = false;
-
-  if (streamingBus) {
-    streamingBus.on((event) => {
-      if (event.type === "text_delta") {
-        streamedTextThisTurn = true;
-        process.stdout.write(event.text);
-      }
-    });
-  }
-
-  // ── Hook runtime ───────────────────────────────────────────────────────────
-  const hookRuntime = new HookRuntime({
-    projectRoot: process.cwd(),
-    sessionId: `repl_${Date.now()}`,
-    cwd: process.cwd(),
-    bypassTrust: config.bypassHookTrust ?? false,
-    disabledEvents: new Set((config.disableHook ?? []) as HookEvent[]),
-    disabled: config.noHooks ?? false,
-  });
-  hookRuntimeRef = hookRuntime;
-
-  // ── Telemetry ──────────────────────────────────────────────────────────────
   const telemetryConfig = loadTelemetryConfig();
   if (config.noTelemetry) telemetryConfig.enabled = false;
   if (config.telemetryVerbose) telemetryConfig.verbose = true;
   const telemetry = new TelemetryManager(telemetryConfig);
-  const sessionId = `repl-${Date.now()}`;
-  telemetry.startSession(sessionId, config.providerName, config.providerName);
 
-  // ── Usage Tracker ──────────────────────────────────────────────────────────
-  const usageTracker = new UsageTracker(
-    config.providerName,
-    config.providerName,
-    {
+  let journalClosed = false;
+  const closeJournalSafely = async (): Promise<void> => {
+    if (journalClosed) return;
+    journalClosed = true;
+    await journal.close().catch(() => {});
+  };
+
+  let rl!: readline.Interface;
+  let frame!: InputFrame;
+  let mcpConnected = false;
+  let pluginsLoaded = false;
+
+  try {
+    const keybindings = loadKeybindings();
+    const sm = new TurnStateMachine();
+
+    // ── Permissions ──────────────────────────────────────────────────────
+    const permissionRuntime = new PermissionRuntime();
+    let permissionPolicy: PermissionPolicy | undefined;
+    if (config.permsPath) {
+      const permRules = loadJson<PermRule[]>(config.permsPath);
+      for (const rule of permRules) {
+        const parsedRisk = parseRiskLevelName(rule.riskLevel);
+        if (parsedRisk === null) {
+          throw new Error(`Invalid permission rule riskLevel "${rule.riskLevel}" for pattern "${rule.pattern}"`);
+        }
+        if (rule.action === "deny") {
+          permissionRuntime.deny({ pattern: rule.pattern, riskLevel: parsedRisk, description: rule.description });
+        } else {
+          permissionRuntime.allow({ pattern: rule.pattern, riskLevel: parsedRisk, description: rule.description });
+        }
+      }
+    }
+    if (config.nonInteractive) {
+      permissionPolicy = { strategy: config.nonInteractive, riskThreshold: config.riskThreshold };
+    }
+
+    // ── Tools ─────────────────────────────────────────────────────────────
+    const toolRuntime = new ToolRuntime(permissionRuntime, permissionPolicy);
+    if (config.toolsPath) {
+      interface ToolDef { name: string; description: string; parameters: Record<string, unknown>; riskLevel?: "LOW"|"MEDIUM"|"HIGH"|"CRITICAL"; }
+      const toolDefs = loadJson<ToolDef[]>(config.toolsPath);
+      for (const td of toolDefs) {
+        const toolRisk = td.riskLevel ? parseRiskLevelName(td.riskLevel) : undefined;
+        if (td.riskLevel && toolRisk === null) {
+          throw new Error(`Invalid tool riskLevel "${td.riskLevel}" for tool "${td.name}"`);
+        }
+        toolRuntime.register({
+          name: td.name,
+          description: td.description,
+          parameters: td.parameters,
+          riskLevel: toolRisk ?? undefined,
+          async execute(args) { return JSON.stringify(Object.entries(args).map(([k, v]) => `${k}=${v}`)); },
+        });
+      }
+    } else {
+      registerFileTools(toolRuntime, workspaceRoot);
+      if (!config.noBash) {
+        registerBashTool(toolRuntime, workspaceRoot);
+      }
+      // Only auto-allow read-only built-in tools when no explicit --perms file was supplied.
+      // Mutating tools (write, edit, bash) go through policy or interactive approval.
+      if (!config.permsPath) {
+        for (const tool of toolRuntime.list()) {
+          if (READ_ONLY_BUILTINS.has(tool.name)) {
+            permissionRuntime.allow({
+              pattern: tool.name,
+              riskLevel: tool.riskLevel ?? RiskLevel.LOW,
+              description: `Read-only built-in tool: ${tool.name}`,
+            });
+          }
+        }
+      }
+    }
+
+    if (config.subagent) {
+      const subagentRuntime = new SubagentRuntime({
+        provider: config.provider,
+        journalPath,
+        toolRuntime,
+        permissionRuntime,
+        permissionPolicy,
+        maxDepth: config.subagentMaxDepth ?? 3,
+      });
+      toolRuntime.register(createSubagentTool(subagentRuntime, runId, 0));
+    }
+
+    // ── MCP Servers ───────────────────────────────────────────────────────
+    if (config.mcpServers && config.mcpServers.length > 0) {
+      mcpConnected = true;
+      const results = await mcpRegistry.connect(config.mcpServers.map(toMcpServerConfig));
+      for (const r of results) {
+        if (r.status === "failed") {
+          emit(renderSystemNotice(`MCP server "${r.serverName}" failed: ${r.error}`, theme));
+        } else {
+          emit(renderSystemNotice(`MCP server "${r.serverName}" connected`, theme));
+        }
+      }
+      // Register MCP tools without blindly allow-listing them.
+      for (const tool of mcpRegistry.tools()) {
+        toolRuntime.replace(tool);
+      }
+    }
+
+    // ── Plugins ───────────────────────────────────────────────────────────
+    pluginsLoaded = true;
+    const pluginResults = await pluginLoader.loadAll();
+    for (const r of pluginResults) {
+      if (r.status === "failed") {
+        emit(renderSystemNotice(`Plugin "${r.pluginName}" failed: ${r.error}`, theme));
+      }
+    }
+    // Register plugin tools without blindly allow-listing them.
+    for (const tool of pluginLoader.getTools()) {
+      toolRuntime.replace(tool);
+    }
+
+    // ── Runtime State (declared early for closures) ───────────────────────
+    let replClosing = false;
+    let messageHistory: MessageRecord[] = [];
+    let turnCount = 0;
+    let hookRuntimeRef: HookRuntime | null = null;
+    let lastCollapsedToolOutput: { toolName: string; output: string } | null = null;
+    let activeTurnController: AbortController | null = null;
+    let activeTurnPromise: Promise<void> | null = null;
+    let pendingApproval: { toolName: string; resolve: (answer: string) => void } | null = null;
+    const preEditSnapshots = new Map<string, FileSnapshot>();
+    const activeToolSpans = new Map<string, string>();
+    const seenRuleSources = new Set<string>();
+
+    // Interactive approval handler wired only in TTY interactive mode
+    const approvalHandler = async (info: {
+      toolName: string;
+      args: Record<string, unknown>;
+      riskLevel?: RiskLevel;
+      reason: string;
+    }): Promise<boolean> => {
+      if (!isTTY || replClosing) return false;
+      activeSpinner?.stop();
+      if (sm.canSend("waiting_approval")) sm.send("waiting_approval");
+
+      const argsPreview = JSON.stringify(info.args);
+      const shortArgs = argsPreview.length > 160 ? argsPreview.slice(0, 159) + "…" : argsPreview;
+      console.log("");
+      console.log(theme.warning(`⚠ Permission required: ${theme.bold(info.toolName)} [risk: ${formatRiskLabel(info.riskLevel)}]`));
+      console.log(theme.dim(`  Args: ${shortArgs}`));
+      console.log(theme.dim(`  Reason: ${info.reason}`));
+      process.stdout.write(theme.bold("  Approve? [y/N/a(lways)]: "));
+
+      const answer = await new Promise<string>((resolveAnswer) => {
+        const onAbort = () => {
+          pendingApproval = null;
+          resolveAnswer("n");
+        };
+        if (activeTurnController?.signal.aborted) {
+          onAbort();
+          return;
+        }
+        activeTurnController?.signal.addEventListener("abort", onAbort, { once: true });
+        pendingApproval = {
+          toolName: info.toolName,
+          resolve: (val: string) => {
+            activeTurnController?.signal.removeEventListener("abort", onAbort);
+            pendingApproval = null;
+            resolveAnswer(val);
+          },
+        };
+      });
+
+      if (sm.canSend("running")) sm.send("running");
+      const normalized = answer.trim().toLowerCase();
+      if (normalized === "a" || normalized === "always") {
+        permissionRuntime.allow({
+          pattern: info.toolName,
+          riskLevel: info.riskLevel ?? RiskLevel.MEDIUM,
+          description: `Approved for session via prompt`,
+        });
+        console.log(theme.success(`  ✓ Allowed "${info.toolName}" for this session.`));
+        return true;
+      }
+      if (normalized === "y" || normalized === "yes") {
+        console.log(theme.success(`  ✓ Allowed "${info.toolName}" once.`));
+        return true;
+      }
+      console.log(theme.dim(`  ⊘ Denied "${info.toolName}".`));
+      return false;
+    };
+
+    const syncApprovalMode = (): void => {
+      toolRuntime.setPermissionPolicy(permissionPolicy);
+      if (!permissionPolicy && isTTY) {
+        toolRuntime.setApprovalHandler(approvalHandler);
+      } else {
+        toolRuntime.setApprovalHandler(undefined);
+      }
+      statusState.mode = permissionPolicy?.strategy ?? "interactive";
+    };
+    syncApprovalMode();
+
+    // ── Telemetry & Usage Tracker ─────────────────────────────────────────
+    telemetry.startSession(runId, modelName, providerKind);
+
+    const usageTracker = new UsageTracker(providerKind, modelName, {
       enabled: !config.noBudget,
       budgetConfig: {
         session_limit: config.budgetSession,
@@ -985,469 +718,1427 @@ export async function startRepl(config: ReplConfig): Promise<void> {
         monthly_limit: config.budgetMonthly,
         warning_threshold: config.budgetWarning ?? 0.8,
       },
-    },
-  );
+    });
 
-  // ── Memory Store ─────────────────────────────────────────────────────────────
-  const memoryStore = config.noMemory ? undefined : new MemoryStore();
+    // ── Skills ────────────────────────────────────────────────────────────
+    const skillRegistry = new SkillRegistry({ journal, runId });
 
-  // Load memory and inject into system prompt
-  if (memoryStore && SYSTEM_MESSAGE) {
-    const memResult = memoryStore.load();
-
-    // Emit journal events for loaded files
-    for (const entry of memResult.instructions) {
-      await journal.append({
-        type: "memory:load",
-        runId,
-        source: entry.source,
-        scope: entry.scope === "session" ? "project" : entry.scope,
-        lines: entry.content.split("\n").length,
-        timestamp: Date.now(),
-      });
-    }
-    for (const entry of memResult.auto) {
-      await journal.append({
-        type: "memory:load",
-        runId,
-        source: entry.source,
-        scope: "project",
-        lines: entry.content.split("\n").length,
-        timestamp: Date.now(),
-      });
-    }
-
-    // Inject memory into system prompt
-    const instructionText = memoryStore.getInstructionText();
-    const autoText = memoryStore.getAutoText();
-    const memoryParts: string[] = [];
-    if (instructionText) memoryParts.push(instructionText);
-    if (autoText) memoryParts.push("## Auto Memory\n\n" + autoText);
-    if (memoryParts.length > 0) {
-      SYSTEM_MESSAGE.content += "\n\n" + memoryParts.join("\n\n");
-    }
-  }
-
-  // ── Checkpoint Manager ────────────────────────────────────────────────────
-  const checkpointMgr = new CheckpointManager({
-    sessionId: runId,
-    checkpointDir: config.checkpointDir,
-    retentionDays: config.checkpointRetention,
-    enabled: !config.noCheckpoint,
-  });
-
-  // Create session-start checkpoint
-  checkpointMgr.createSessionStart(0);
-  await journal.append({
-    type: "checkpoint:create",
-    runId,
-    checkpointId: "cp-001",
-    checkpointType: "session_start",
-    files: [],
-    conversationIndex: 0,
-    timestamp: Date.now(),
-  });
-
-  // Snapshot buffer: stores file snapshots before tool execution
-  // Keyed by tool call ID, so we can create checkpoint after successful edit
-  const preEditSnapshots = new Map<string, { files: string[]; content: string[] }>();
-
-  // ── Session start hook ─────────────────────────────────────────────────────
-  try {
-    const sessionResult = await hookRuntime.execute("session:start");
-    if (sessionResult) {
-      // Journal hook results
-      for (const hr of sessionResult.results) {
-        if (hr.error) {
-          await journal.append({
-            type: "hook:error",
-            runId: `repl-${Date.now()}`,
-            turnIndex: 0,
-            hookEvent: "session:start",
-            error: hr.error,
-            durationMs: hr.durationMs,
-            timestamp: Date.now(),
-          });
-        } else {
-          await journal.append({
-            type: "hook:execute",
-            runId: `repl-${Date.now()}`,
-            turnIndex: 0,
-            hookEvent: "session:start",
-            status: hr.timedOut ? "timeout" : "success",
-            durationMs: hr.durationMs,
-            timestamp: Date.now(),
-          });
+    const builtinSkills = createBuiltinSkills({
+      getToolNames: () => toolRuntime.getToolNames(),
+      getMessageCount: () => messageHistory.length,
+      getTurnCount: () => turnCount,
+      providerName: config.providerName,
+      journalPath,
+      getPlugins: () => pluginLoader.getLoadedPlugins().map((p) => ({
+        name: p.name, version: p.version, toolCount: p.tools.length,
+      })),
+      getHooks: () => {
+        if (!hookRuntimeRef) return { rules: [], bypassTrust: false, disabled: true };
+        const hookConfig = hookRuntimeRef.getConfig();
+        const rules: Array<{ event: string; matcher: string; command: string }> = [];
+        for (const [event, eventRules] of Object.entries(hookConfig.hooks)) {
+          if (!eventRules) continue;
+          for (const rule of eventRules) {
+            for (const handler of rule.handlers) {
+              rules.push({ event, matcher: rule.matcher ?? "*", command: handler.command });
+            }
+          }
         }
-      }
-
-      if (sessionResult.systemMessages.length > 0) {
-        const sessionMsg = sessionResult.systemMessages.join("\n");
-        if (SYSTEM_MESSAGE) {
-          SYSTEM_MESSAGE.content += "\n\n" + sessionMsg;
-        }
-      }
-    }
-  } catch {
-    // Non-fatal
-  }
-
-  // ── Welcome box ───────────────────────────────────────────────────────
-  const home = process.env.HOME ?? "";
-  const tilde = (p: string): string => home && p.startsWith(home) ? "~" + p.slice(home.length) : p;
-  const toolNames = toolRuntime.getToolNames();
-  const tips: string[] = [
-    `${theme.dim("Provider")}  ${config.providerName}`,
-    `${theme.dim("Tools")}     ${toolNames.length}`,
-  ];
-  if (pluginLoader.count > 0) tips.push(`${theme.dim("Plugins")}   ${pluginLoader.count}`);
-  if (config.configPath) tips.push(`${theme.dim("Config")}    ${tilde(config.configPath)}`);
-  tips.push(`${theme.dim("Journal")}   ${tilde(journalPath)}`);
-  const hookCount = Object.values(hookRuntime.getConfig().hooks).reduce((sum, rules) => sum + (rules?.length ?? 0), 0);
-  if (hookCount > 0) tips.push(`${theme.dim("Hooks")}     ${hookCount} rule(s)`);
-  if (memoryStore) {
-    const memSummary = memoryStore.summary();
-    const memTotal = memSummary.instructions + memSummary.auto + memSummary.rules;
-    if (memTotal > 0) tips.push(`${theme.dim("Memory")}   ${memTotal} entry/ies`);
-  }
-  tips.push("");
-  tips.push(theme.italic(theme.dim("/help for commands")));
-
-  const welcomeBoxOpts = { title: `Helm v${helmVersion()}`, greeting: "Welcome back!", cwd: tilde(process.cwd()), tips };
-
-  // Track how many lines the welcome block occupies so we can erase and
-  // redraw it when the terminal is resized before the first user turn.
-  let welcomeLineCount = 0;
-  let welcomeActive = true; // cleared on first submitted input
-
-  function printWelcome(): void {
-    const box = renderWelcomeBox(welcomeBoxOpts);
-    const lines = box.split("\n");
-    welcomeLineCount = lines.length + 2; // +1 leading blank line, +1 trailing blank line
-    process.stdout.write("\n" + box + "\n\n");
-  }
-
-  function redrawWelcome(): void {
-    if (!welcomeActive || !process.stdout.isTTY) return;
-    // Erase the welcome block + status bar + frame (frame=2 rules + 1 prompt row)
-    // by moving the cursor up welcomeLineCount+3 rows then clearing to end.
-    frame.close();
-    const eraseRows = welcomeLineCount + 3; // +status bar +top rule +prompt row
-    process.stdout.write(`\r\x1b[${eraseRows}A\x1b[0J`);
-    printWelcome();
-    reprompt();
-  }
-
-  printWelcome();
-  reprompt();
-
-  // Listen for resize while the welcome box is still on-screen.
-  process.stdout.on("resize", redrawWelcome);
-
-  // ── Slash command registry ────────────────────────────────────────────
-  // Build command list dynamically from registered skills + direct handlers
-  const DIRECT_COMMANDS = ["/mode", "/theme", "/compact", "/rewind", "/checkpoint"];
-  const COMMANDS = [...DIRECT_COMMANDS, ...skillRegistry.list().map((s: { name: string }) => `/${s.name}`), "/quit", "/q"];
-
-  function makeSkillContext() {
-    const tools = new Map<string, Tool>();
-    for (const t of toolRuntime.list()) tools.set(t.name, t);
-    return {
-      tools,
-      messages: messageHistory as unknown as Message[],
-      addMessage: (msg: Message) => {
-        messageHistory.push(msg as MessageRecord);
+        return { rules, bypassTrust: config.bypassHookTrust ?? false, disabled: config.noHooks ?? false };
       },
-      runId,
-    };
-  }
+      trustHook: (command: string) => {
+        hookRuntimeRef?.getTrust().trust(command, workspaceRoot);
+      },
+      untrustHook: (command: string) => {
+        return hookRuntimeRef?.getTrust().untrust(command, workspaceRoot) ?? false;
+      },
+      extraCommands: EXTRA_DIRECT_COMMANDS,
+      getUsageStatus: () => ({
+        session: usageTracker.formatSessionStatus(),
+        daily: usageTracker.formatDailyStatus(),
+      }),
+      getMemoryStore: () => memoryStore,
+      clearMessages: () => {
+        const count = messageHistory.length;
+        messageHistory = SYSTEM_MESSAGE ? [{ ...SYSTEM_MESSAGE }] : [];
+        turnCount = 0;
+        statusState.contextPct = 0;
+        return count - (SYSTEM_MESSAGE ? 1 : 0);
+      },
+      close: () => { replClosing = true; },
+      registry: skillRegistry,
+      getStreamingBus: () => streamingBus,
+    });
+    for (const skill of builtinSkills) skillRegistry.register(skill);
 
-  const processInput = async (input: string): Promise<void> => {
-    if (replClosing) return;
-    const trimmed = input.trim();
-    historyLines.push(trimmed);
-    if (welcomeActive) {
-      welcomeActive = false;
-      process.stdout.removeListener("resize", redrawWelcome);
-    }
-
-    if (trimmed.startsWith("/")) {
-      const parts = trimmed.split(/\s+/);
-      const cmd = parts[0]!.toLowerCase();
-
-      // Direct handlers for commands that interact with REPL internal state
-      switch (cmd) {
-        case "/quit": case "/q":
-          replClosing = true;
-          console.log(theme.bold("Goodbye."));
-          rl.close();
-          return;
-
-        case "/theme":
-          console.log(theme.dim("Theme: dark (only option in this version)"));
-          hr(); reprompt(); return;
-
-        case "/compact":
-          if (!compaction) { console.log(theme.dim("Compaction not configured.")); hr(); reprompt(); return; }
-          emit(renderSystemNotice("Manual compaction triggered", theme));
-          hr(); reprompt(); return;
-
-        case "/mode": {
-          const strategy = parts[1] as NonInteractiveStrategy | undefined;
-          if (strategy === "auto-approve" || strategy === "auto-deny" || strategy === "risk-threshold") {
-            config.nonInteractive = strategy;
-            permissionPolicy = { strategy, riskThreshold: config.riskThreshold ?? RiskLevel.MEDIUM };
-            statusState.mode = strategy;
-            paintStatusBar();
-            console.log(theme.dim(`Permission mode: ${strategy}`));
-          } else {
-            console.log("Usage: /mode <auto-approve|auto-deny|risk-threshold>");
-          }
-          hr(); reprompt(); return;
-        }
-
-        case "/rewind": {
-          const checkpoints = checkpointMgr.list();
-          if (checkpoints.length === 0) {
-            console.log(theme.dim("No checkpoints available."));
-            hr(); reprompt(); return;
-          }
-
-          // Show rewind menu
-          const W = 52;
-          const b = theme.accent;
-          const reset = theme.reset;
-          console.log(`${b}╭─ Rewind ${"─".repeat(W - 10)}╮${reset}`);
-          for (let i = checkpoints.length - 1; i >= 0; i--) {
-            const cp = checkpoints[i]!;
-            const marker = i === checkpoints.length - 1 ? ">" : " ";
-            const id = cp.id.padEnd(12);
-            const desc = cp.description.length > 32 ? cp.description.slice(0, 31) + "…" : cp.description.padEnd(32);
-            const time = new Date(cp.timestamp).toLocaleTimeString();
-            console.log(`${b}│${reset} ${marker} ${theme.bold(id)} ${desc} ${theme.dim(time)} ${b}│${reset}`);
-          }
-          console.log(`${b}╰${"─".repeat(W)}╯${reset}`);
-          console.log("");
-          console.log("Select action:");
-          console.log("  1. Restore code and conversation");
-          console.log("  2. Restore conversation only");
-          console.log("  3. Restore code only");
-          console.log("  4. Summarize from here");
-          console.log("  5. Summarize up to here");
-          console.log("  6. Cancel");
-          console.log("");
-          console.log(theme.dim("Usage: /rewind <checkpoint-id> <1-6>"));
-          hr(); reprompt(); return;
-        }
-
-        case "/checkpoint": {
-          const subcmd = parts[1];
-          if (subcmd === "list" || !subcmd) {
-            const checkpoints = checkpointMgr.list();
-            if (checkpoints.length === 0) {
-              console.log(theme.dim("No checkpoints."));
-            } else {
-              console.log(theme.bold(`Checkpoints (${checkpoints.length}):`));
-              for (const cp of checkpoints) {
-                const time = new Date(cp.timestamp).toLocaleTimeString();
-                console.log(`  ${theme.bold(cp.id)} [${cp.type}] ${cp.description} ${theme.dim(time)} (${cp.fileCount} files)`);
-              }
-            }
-          } else if (subcmd === "restore" && parts[2]) {
-            const cpId = parts[2];
-            const action = (parts[3] ?? "code+conversation") as "code+conversation" | "conversation" | "code";
-            const result = checkpointMgr.restore(cpId, action);
-            if (result) {
-              await journal.append({
-                type: "checkpoint:restore",
-                runId,
-                checkpointId: cpId,
-                action,
-                filesRestored: result.filesRestored,
-                timestamp: Date.now(),
-              });
-              console.log(theme.dim(`Restored ${result.filesRestored.length} files to ${cpId}`));
-            } else {
-              console.log(theme.dim(`Checkpoint "${cpId}" not found.`));
-            }
-          } else if (subcmd === "clean") {
-            const removed = checkpointMgr.clean();
-            await journal.append({
-              type: "checkpoint:clean",
-              runId,
-              removed,
-              timestamp: Date.now(),
-            });
-            console.log(theme.dim(`Cleaned ${removed} expired checkpoint(s).`));
-          } else {
-            console.log("Usage: /checkpoint [list|restore <id> [action]|clean]");
-          }
-          hr(); reprompt(); return;
+    // Plugin skills (from plugin module implementations)
+    for (const plugin of pluginLoader.getLoadedPlugins()) {
+      if (plugin.module?.skills) {
+        for (const ps of plugin.module.skills) {
+          skillRegistry.register({
+            name: ps.name,
+            description: ps.description ?? `Plugin skill: ${ps.name}`,
+            handler: async (input: string) => ps.handler({ input, config: {} }),
+          });
         }
       }
-
-      // Just "/" — activate interactive menu
-      if (trimmed === "/") {
-        activateMenu();
-        reprompt(); return;
-      }
-
-      // Skill dispatch — handles /help, /tools, /clear, /exit, /plugins, /stats, and user skills
-      const parsed = parseSkillInput(trimmed);
-      const skillInput = parsed.input;
-      const skillCtx = makeSkillContext();
-      const result = await skillRegistry.execute(parsed.name, skillInput, skillCtx);
-      if (result) console.log(result);
-      if (replClosing) {
-        console.log(theme.bold("Goodbye."));
-        rl.close();
-        return;
-      }
-      hr(); reprompt(); return;
     }
 
-    // ── Agent turn ─────────────────────────────────────────────────────
-    if (sm.state !== "idle") {
-      sm.enqueue(trimmed);
-      emit(theme.dim("⏳ Queued — waiting for current turn to finish"));
-      return;
+    // User skill files (~/.helm/skills/)
+    const userSkillEntries = await loadUserSkills();
+    for (const entry of userSkillEntries) {
+      if (entry.skill) {
+        skillRegistry.register(entry.skill);
+      } else if (entry.result.status === "failed") {
+        emit(renderSystemNotice(`Skill file "${entry.result.skillName}" failed: ${entry.result.error}`, theme));
+      }
     }
 
-    turnCount++;
-    sm.send("sending");
+    // ── Token Counter, ContextBuilder & Compaction ────────────────────────
+    const tokenCounter = await createTokenCounter(providerKind);
+    const contextBuilder = new ContextBuilder(tokenCounter);
+    const tokenBudget = new TokenBudget(config.tokenBudgetMax ?? 128_000);
+    let compaction: Compaction | undefined;
 
-    // Create prompt checkpoint
-    const promptCp = checkpointMgr.createFromPrompt(trimmed, messageHistory.length);
-    if (promptCp) {
+    // ── Memory Store ──────────────────────────────────────────────────────
+    const memoryStore = config.noMemory
+      ? undefined
+      : new MemoryStore({ projectDir: join(workspaceRoot, ".helm", "memory") });
+
+    // ── Build System Prompt ───────────────────────────────────────────────
+    const mcpInstructions = mcpRegistry.instructions();
+    const promptBuilder = PromptBuilder.create()
+      .withProvider(providerKind)
+      .registerBuiltins({
+        agentName: "Helm",
+        providerName: config.providerName,
+        modelName,
+        toolCount: toolRuntime.getToolNames().length,
+        mcpInstructions: mcpInstructions || undefined,
+      })
+      .loadVarsFiles();
+
+    if (config.promptFile) {
+      promptBuilder.useTemplateFile(config.promptFile);
+    }
+    if (config.promptVars && Object.keys(config.promptVars).length > 0) {
+      promptBuilder.setVariables(config.promptVars);
+    }
+    if (config.outputStyle) {
+      promptBuilder.applyOutputStyle(config.outputStyle);
+    }
+    if (config.appendPrompt) {
+      promptBuilder.append(config.appendPrompt);
+    }
+    if (config.systemPrompt !== undefined) {
+      promptBuilder.setSystemPromptOverride(config.systemPrompt);
+    }
+
+    const builtPrompt = promptBuilder.build();
+    const SYSTEM_MESSAGE: MessageRecord | null =
+      builtPrompt.content ? { role: "system", content: builtPrompt.content } : null;
+
+    if (config.compaction) {
+      compaction = new Compaction({
+        strategy: config.compaction,
+        provider: config.provider,
+        tokenCounter,
+        keepRecentTurns: config.compactionKeepTurns,
+        systemPrompt: SYSTEM_MESSAGE?.content ?? null,
+      });
+    }
+
+    // Load memory and inject into system prompt
+    if (memoryStore && SYSTEM_MESSAGE) {
+      const memResult = memoryStore.load();
+      for (const entry of memResult.instructions) {
+        await journal.append({
+          type: "memory:load",
+          runId,
+          source: entry.source,
+          scope: entry.scope === "session" ? "project" : entry.scope,
+          lines: entry.content.split("\n").length,
+          timestamp: Date.now(),
+        });
+      }
+      for (const entry of memResult.auto) {
+        await journal.append({
+          type: "memory:load",
+          runId,
+          source: entry.source,
+          scope: "project",
+          lines: entry.content.split("\n").length,
+          timestamp: Date.now(),
+        });
+      }
+
+      const instructionText = memoryStore.getInstructionText();
+      const autoText = memoryStore.getAutoText();
+      const memoryParts: string[] = [];
+      if (instructionText) memoryParts.push(instructionText);
+      if (autoText) memoryParts.push("## Auto Memory\n\n" + autoText);
+      if (memoryParts.length > 0) {
+        SYSTEM_MESSAGE.content += "\n\n" + memoryParts.join("\n\n");
+      }
+    }
+
+    messageHistory = SYSTEM_MESSAGE ? [{ ...SYSTEM_MESSAGE }] : [];
+
+    // ── Streaming integration ─────────────────────────────────────────────
+    const streamingBus = config.streamingBus;
+    let streamedTextThisTurn = false;
+    const unsubscribeStreaming = streamingBus?.on((event) => {
+      if (event.type === "thinking_delta") {
+        activeSpinner?.stop();
+      } else if (event.type === "text_delta") {
+        activeSpinner?.stop();
+        streamedTextThisTurn = true;
+        process.stdout.write(event.text);
+      }
+    });
+
+    // ── Hook runtime ──────────────────────────────────────────────────────
+    const hookRuntime = new HookRuntime({
+      projectRoot: workspaceRoot,
+      sessionId: runId,
+      cwd: workspaceRoot,
+      bypassTrust: config.bypassHookTrust ?? false,
+      disabledEvents: new Set((config.disableHook ?? []) as HookEvent[]),
+      disabled: config.noHooks ?? false,
+    });
+    hookRuntimeRef = hookRuntime;
+
+    // ── Checkpoint Manager ────────────────────────────────────────────────
+    const checkpointMgr = new CheckpointManager({
+      sessionId: runId,
+      checkpointDir: config.checkpointDir,
+      retentionDays: config.checkpointRetention,
+      enabled: !config.noCheckpoint,
+      workspaceRoot,
+    });
+
+    const sessionStartCp = checkpointMgr.createSessionStart(0);
+    if (sessionStartCp) {
       await journal.append({
         type: "checkpoint:create",
         runId,
-        checkpointId: promptCp.id,
-        checkpointType: "prompt",
+        checkpointId: sessionStartCp.id,
+        checkpointType: "session_start",
         files: [],
-        conversationIndex: messageHistory.length,
+        conversationIndex: 0,
         timestamp: Date.now(),
       });
     }
-    streamedTextThisTurn = false;
-    streamingBus?.emit({ type: "turn_start", turnIndex: turnCount });
+    if (config.gitCheckpoint) {
+      emit(renderSystemNotice("Git checkpoints enabled (use /checkpoint git [stash|commit] [msg])", theme));
+    }
 
-    const turnController = new AbortController();
-    const prevSigint = process.listeners("SIGINT") as ((...args: unknown[]) => void)[];
-    process.removeAllListeners("SIGINT");
-    process.once("SIGINT", () => {
-      activeSpinner?.stop();
-      console.log("\n" + theme.dim("Interrupted."));
-      sm.send("cancelling");
-      turnController.abort();
-    });
+    // ── Status bar initial state ──────────────────────────────────────────
+    statusState.model = modelName;
+    statusState.mode = permissionPolicy?.strategy ?? "interactive";
+    statusState.contextPct = 0;
+    statusState.cost = null;
 
-    statusState.turnStart = Date.now();
-    statusState.durationMs = 0;
-    paintStatusBar();
+    // ── Journal interceptor ───────────────────────────────────────────────
+    const pendingCalls = new Map<string, { name: string; args: Record<string, unknown>; startMs: number }>();
+    const originalAppend = journal.append.bind(journal);
+    journal.append = async function(event) {
+      const e = event as Record<string, unknown>;
+      switch (e.type) {
+        case "assistant:text": {
+          if (streamedTextThisTurn) break;
+          const text = String(e.content ?? "").trim();
+          if (text) emit(theme.bold("● ") + text);
+          break;
+        }
+        case "tool:call": {
+          const toolName = String(e.toolName ?? "");
+          const args = (e.args as Record<string, unknown>) ?? {};
+          const callKey = `${String(e.runId ?? "")}_${toolName}`;
+          pendingCalls.set(callKey, { name: toolName, args, startMs: Date.now() });
+          statusState.currentTool = toolName;
+          paintStatusBar();
+          break;
+        }
+        case "tool:result": {
+          const toolName = String(e.toolName ?? "");
+          const callKey = `${String(e.runId ?? "")}_${toolName}`;
+          const pending = pendingCalls.get(callKey);
+          pendingCalls.delete(callKey);
 
-    const verb = SPIN_VERBS[(turnCount - 1) % SPIN_VERBS.length]!;
-    const spinner = new Spinner(verb);
-    activeSpinner = spinner;
-    spinner.start();
+          const raw = String(e.output ?? "");
+          const success = !raw.startsWith("Error:");
+          const collapseRes = isBinary(Buffer.from(raw)) ? { text: "[Binary output]", collapsed: false } : collapseOutput(raw);
+          const cleaned = sanitize(collapseRes.text);
+          const summary = summarizeToolOutput(cleaned);
+          const durationMs = pending ? Date.now() - pending.startMs : 0;
 
+          emit(renderToolCard({
+            name: toolName,
+            args: pending?.args,
+            success,
+            durationMs,
+            summary: summary || undefined,
+          }, theme));
+          if (collapseRes.collapsed) {
+            emit(theme.dim("  (output collapsed — run /expand to view full output)"));
+          }
+          statusState.currentTool = null;
+          paintStatusBar();
+          break;
+        }
+        case "compaction":
+          emit(renderSystemNotice(`Compaction: msgs ${e.messageCountBefore}→${e.messageCountAfter}`, theme));
+          break;
+        case "error":
+          emit(renderErrorCard(String(e.message), theme));
+          break;
+        case "run:cancelled":
+          emit(theme.dim(`⏹ Cancelled: ${e.reason}`));
+          break;
+        case "plugin:load":
+          emit(renderSystemNotice(`Plugin "${e.pluginName}" v${e.pluginVersion} loaded (${e.toolCount} tools)`, theme));
+          break;
+        case "plugin:error":
+          emit(renderSystemNotice(`Plugin "${e.pluginName}" error: ${e.message}`, theme));
+          break;
+        case "skill:call":
+          break;
+        case "skill:error":
+          emit(renderSystemNotice(`Skill "/${e.skillName}" error: ${e.message}`, theme));
+          break;
+        case "memory:load":
+          break;
+        case "memory:write":
+          emit(renderSystemNotice(`Memory written (${e.memoryType}${e.trigger ? `, trigger=${e.trigger}` : ""})`, theme));
+          break;
+        case "memory:clear":
+          emit(renderSystemNotice(`Memory cleared (scope=${e.scope})`, theme));
+          break;
+        case "checkpoint:create":
+          emit(renderSystemNotice(`Checkpoint ${e.checkpointId} (${e.checkpointType})`, theme));
+          break;
+        case "checkpoint:restore":
+          emit(renderSystemNotice(`Restored to ${e.checkpointId} (${e.action})`, theme));
+          break;
+        case "checkpoint:summarize":
+          emit(renderSystemNotice(`Summarized (${e.direction}): msgs ${e.messageCountBefore}→${e.messageCountAfter}`, theme));
+          break;
+      }
+      if (!journalClosed) {
+        await originalAppend(event);
+      }
+    };
+
+    // ── Session start hook ────────────────────────────────────────────────
     try {
-      sm.send("running");
-      const loop = new AgentLoop(config.provider, toolRuntime, journal, {
-        maxTurns: config.maxTurns ?? 10,
-        signal: turnController.signal,
-        tokenBudget, contextBuilder, compaction,
-        hookRuntime,
+      const sessionResult = await hookRuntime.execute("session:start");
+      if (sessionResult) {
+        for (const hrRes of sessionResult.results) {
+          telemetry.recordHookExecute("session:start", hrRes.durationMs);
+          if (hrRes.error) {
+            await journal.append({
+              type: "hook:error",
+              runId,
+              turnIndex: 0,
+              hookEvent: "session:start",
+              error: hrRes.error,
+              durationMs: hrRes.durationMs,
+              timestamp: Date.now(),
+            });
+          } else {
+            await journal.append({
+              type: "hook:execute",
+              runId,
+              turnIndex: 0,
+              hookEvent: "session:start",
+              status: hrRes.timedOut ? "timeout" : "success",
+              durationMs: hrRes.durationMs,
+              timestamp: Date.now(),
+            });
+          }
+        }
+        if (sessionResult.systemMessages.length > 0 && SYSTEM_MESSAGE) {
+          SYSTEM_MESSAGE.content += "\n\n" + sessionResult.systemMessages.join("\n");
+          messageHistory[0] = { ...SYSTEM_MESSAGE };
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+
+    // ── History ───────────────────────────────────────────────────────────
+    const historyLines: string[] = [];
+    try {
+      if (existsSync(HELM_HISTORY_FILE)) {
+        historyLines.push(...readFileSync(HELM_HISTORY_FILE, "utf-8").split("\n").filter((l) => l.trim()));
+      }
+    } catch { /* non-fatal */ }
+
+    // ── Readline + frame ──────────────────────────────────────────────────
+    rl = readline.createInterface({
+      input: process.stdin,
+      output: process.stdout,
+      terminal: isTTY,
+      history: [...historyLines].reverse(),
+      historySize: 500,
+      escapeCodeTimeout: 50,
+    });
+    frame = new InputFrame(theme);
+    frame.attach();
+    rl.setPrompt(theme.bold(theme.accent("› ")));
+
+    const reprompt = (): void => {
+      if (replClosing) return;
+      try {
+        printStatusBar();
+        frame.open(() => rl.prompt());
+      } catch {
+        // readline may have been closed between the guard and the call
+      }
+    };
+
+    const updateContextPct = (): void => {
+      const estimated = contextBuilder.build({
+        systemPrompt: null,
+        messages: messageHistory as unknown as Message[],
+        toolDefs: toolRuntime.list().map((t) => ({
+          name: t.name,
+          description: t.description,
+          parameters: t.parameters,
+        })),
+      }).estimatedTokens;
+      statusState.contextPct = Math.min(100, Math.round((estimated / tokenBudget.maxTokens) * 100));
+    };
+
+    // ── Ctrl+X Ctrl+E chord & bracketed paste state ───────────────────────
+    let ctrlXPending = false;
+    const paste = new PasteBuffer();
+    let pastePrefix = "";
+    let pasteSeq = 0;
+    const pastedBlocks = new Map<string, string>();
+    if (isTTY) process.stdout.write(BRACKETED_PASTE_ON);
+
+    // ── Completion menu state ─────────────────────────────────────────────
+    interface MenuEntry { name: string; description: string }
+    const menuState = { active: false, entries: [] as MenuEntry[], selected: 0, lineCount: 0 };
+
+    function buildMenuEntries(): MenuEntry[] {
+      const entries: MenuEntry[] = [];
+      for (const s of skillRegistry.list()) {
+        entries.push({ name: `/${s.name}`, description: s.description });
+      }
+      for (const extra of EXTRA_DIRECT_COMMANDS) {
+        if (!entries.some((e) => e.name === extra.name)) {
+          entries.push(extra);
+        }
+      }
+      return entries;
+    }
+
+    function renderCompletionMenu(): void {
+      if (!isTTY) return;
+      const entries = menuState.entries;
+      if (entries.length === 0) return;
+      const maxRows = Math.min(entries.length, Math.max(5, Math.min(10, (process.stdout.rows || 24) - 6)));
+      let start = 0;
+      if (entries.length > maxRows) {
+        start = Math.max(0, Math.min(entries.length - maxRows, menuState.selected - Math.floor(maxRows / 2)));
+      }
+      const visible = entries.slice(start, start + maxRows);
+      const maxNameLen = Math.max(...entries.map((e) => e.name.length));
+      const cols = Math.min(80, Math.max(20, (process.stdout.columns || 80) - 1));
+      const lines: string[] = [];
+      for (let i = 0; i < visible.length; i++) {
+        const entryIdx = start + i;
+        const e = visible[i]!;
+        const name = e.name.padEnd(maxNameLen);
+        const line = entryIdx === menuState.selected
+          ? theme.accent("▸ ") + theme.bold(name) + "  " + e.description
+          : "  " + theme.dim(name) + "  " + theme.dim(e.description);
+        lines.push(truncVis(line, cols));
+      }
+      if (entries.length > maxRows) {
+        const counter = ` (${menuState.selected + 1}/${entries.length}) `;
+        const dashes = Math.max(0, cols - counter.length);
+        lines.push(theme.dim("─".repeat(dashes) + counter));
+      } else {
+        lines.push(theme.dim("─".repeat(cols)));
+      }
+      menuState.lineCount = lines.length;
+      process.stdout.write("\n" + lines.map((l) => `\x1b[2K${l}`).join("\n"));
+      const col = visLen(rl.getPrompt()) + rl.line.length;
+      process.stdout.write(`\x1b[${lines.length}A\r` + (col > 0 ? `\x1b[${col}C` : ""));
+    }
+
+    function eraseCompletionMenu(alreadyNewlined = false): void {
+      if (!isTTY || menuState.lineCount <= 0) {
+        menuState.lineCount = 0;
+        return;
+      }
+      if (alreadyNewlined) {
+        process.stdout.write("\r\x1b[0J");
+      } else {
+        process.stdout.write("\r\x1b[1B\x1b[0J\x1b[1A");
+      }
+      menuState.lineCount = 0;
+    }
+
+    function activateMenu(): void {
+      if (!isTTY) return;
+      frame.close();
+      menuState.active = true;
+      menuState.entries = buildMenuEntries();
+      menuState.selected = 0;
+      renderCompletionMenu();
+    }
+
+    function deactivateMenu(restoreFrame = true, alreadyNewlined = false): void {
+      menuState.active = false;
+      eraseCompletionMenu(alreadyNewlined);
+      const rlI = rl as unknown as { _refreshLine: () => void };
+      if (restoreFrame && !replClosing) {
+        rlI._refreshLine();
+        frame.resume();
+      }
+    }
+
+    const DIRECT_COMMANDS = EXTRA_DIRECT_COMMANDS.map((c) => c.name);
+    const COMMANDS = Array.from(new Set([
+      ...DIRECT_COMMANDS,
+      ...skillRegistry.list().map((s) => `/${s.name}`),
+    ]));
+
+    const openEditor = () => {
+      const rlI = rl as unknown as readline.Interface & { line: string; cursor: number; _refreshLine: () => void };
+      openExternalEditor({
+        rl: rlI,
+        frame,
+        onStatusPause: () => { statusPaused = true; stopStatusTimer(); },
+        onStatusResume: () => { statusPaused = false; startStatusTimer(); paintStatusBar(); },
       });
+    };
 
-      const result = await loop.run(`${runId}-t${turnCount}`, trimmed, messageHistory);
-      spinner.stop(); activeSpinner = null;
-      const stateAfterRun = sm.state as TurnState;
-      if (stateAfterRun === "running") sm.send("completed");
+    const onKeypress = (_chunk: unknown, key?: { name?: string; ctrl?: boolean; shift?: boolean; sequence?: string }) => {
+      if (!key || pendingApproval) return;
 
-      if (result.cancelled) {
-        emit(theme.dim(`(Turn cancelled: ${result.cancelled.reason})`));
+      // ── Completion menu navigation ────────────────────────────────────
+      if (menuState.active) {
+        const rlI = rl as unknown as { line: string; cursor: number; historyIndex?: number; _refreshLine: () => void };
+        if (key.name === "up" || key.name === "down") {
+          const delta = key.name === "up" ? -1 : 1;
+          menuState.selected = (menuState.selected + delta + menuState.entries.length) % menuState.entries.length;
+          // Restore "/" after readline's own history navigation runs
+          setImmediate(() => {
+            if (!menuState.active) return;
+            rlI.historyIndex = -1;
+            rlI.line = "/";
+            rlI.cursor = 1;
+            eraseCompletionMenu();
+            rlI._refreshLine();
+            renderCompletionMenu();
+          });
+          return;
+        }
+        if (key.name === "return") {
+          // Handled inside rl.on("line") so readline never emits a duplicate line event.
+          return;
+        }
+        if (key.name === "escape" || matchesBinding(key, keybindings.get("escape") ?? [])) {
+          deactivateMenu();
+          return;
+        }
+        deactivateMenu();
       }
 
-      const lastMessage = result.messages[result.messages.length - 1];
-      if (lastMessage?.role === "assistant" && lastMessage.content) {
-        if (streamedTextThisTurn) {
-          // Streaming already printed the text in real-time.
-          // Just print a newline separator and duration.
-          const durationMs = Date.now() - statusState.turnStart;
-          const stats = streamingBus?.stats;
-          const statsLine = stats
-            ? theme.dim(`  ↳ ${stats.textTokens} tokens, ${stats.toolCallDeltaCount} tool calls, ${(durationMs / 1000).toFixed(1)}s`)
-            : theme.dim(`  ↳ ${(durationMs / 1000).toFixed(1)}s`);
-          console.log("\n" + statsLine);
+      // Show completion menu when "/" is the only character on the line
+      if (!key.ctrl && isTTY) {
+        const rlI = rl as unknown as { line: string };
+        setImmediate(() => {
+          if (rlI.line === "/" && !menuState.active && !pendingApproval && !replClosing) {
+            activateMenu();
+          }
+        });
+      }
+
+      if (key.name === "paste-start") {
+        pastePrefix = rl.line;
+        paste.start();
+        return;
+      }
+      if (key.name === "paste-end") {
+        const { block: rawBlock, echoedRows } = paste.end(rl.line);
+        // Single-line paste (no inner newlines): leave readline buffer untouched.
+        if (echoedRows === 0) {
+          pastePrefix = "";
+          return;
+        }
+        const prefix = pastePrefix;
+        pastePrefix = "";
+        const block = prefix && rawBlock.startsWith(prefix) ? rawBlock.slice(prefix.length) : rawBlock;
+        const placeholder = pastePlaceholder(block, ++pasteSeq);
+        pastedBlocks.set(placeholder, block);
+        const nextLine = prefix + placeholder;
+        const rlI = rl as unknown as { line: string; cursor: number; _refreshLine: () => void };
+        rlI.line = nextLine;
+        rlI.cursor = nextLine.length;
+        if (isTTY) {
+          // Layout when paste ends (cursor on tail row):
+          //   [status bar]          ← row -(echoedRows+3) from cursor
+          //   [top rule]            ← row -(echoedRows+2)
+          //   [prompt + line1]      ← row -(echoedRows+1)
+          //   line2 .. lineN        ← echoedRows-1 rows
+          //   [tail]                ← cursor here (row 0)
+          //
+          // Move up (echoedRows+2) to land on the top rule row, then
+          // erase to end-of-screen so status bar stays intact.
+          frame.close();
+          process.stdout.write(`\r\x1b[${echoedRows + 2}A\x1b[0J`);
+          frame.open(() => rl.prompt());
+          rlI.line = nextLine;
+          rlI.cursor = nextLine.length;
+          rlI._refreshLine();
+          frame.repaint();
         } else {
-          const durationMs = Date.now() - statusState.turnStart;
-          console.log("\n" + renderAssistantCard(lastMessage.content, durationMs, pickVerb(turnCount - 1), theme));
+          rlI._refreshLine();
+        }
+        return;
+      }
+
+      // Configured openEditor binding
+      const openEditorBindings = keybindings.get("openEditor") ?? [];
+      if (openEditorBindings.length > 0 && matchesBinding(key, openEditorBindings)) {
+        openEditor();
+        return;
+      }
+
+      // Ctrl+X Ctrl+E chord
+      if (key.ctrl && key.name === "x") { ctrlXPending = true; return; }
+      if (ctrlXPending) {
+        ctrlXPending = false;
+        if (key.ctrl && key.name === "e") {
+          openEditor();
+          return;
         }
       }
 
-      messageHistory = result.messages;
-      statusState.durationMs = Date.now() - statusState.turnStart;
-      statusState.currentTool = null;
-      statusState.turnStart = 0;
-      streamingBus?.emit({ type: "turn_end", turnIndex: turnCount });
-    } catch (err) {
-      spinner.stop(); activeSpinner = null;
-      const stateOnError = sm.state as TurnState;
-      if (stateOnError === "running" || stateOnError === "sending") sm.send("failed");
-      emit(renderErrorCard(err instanceof Error ? err.message : String(err), theme));
-    } finally {
-      if (sm.state !== "idle") sm.send("idle");
-      process.removeAllListeners("SIGINT");
-      for (const listener of prevSigint) process.on("SIGINT", listener);
+      // Tab completion for slash commands
+      if (matchesBinding(key, keybindings.get("tabComplete") ?? [])) {
+        const rlI = rl as unknown as { line: string; cursor: number; _refreshLine: () => void };
+        if (rlI.line.startsWith("/")) {
+          const matches = COMMANDS.filter((c) => c.startsWith(rlI.line));
+          if (matches.length === 1) {
+            rlI.line = matches[0]!;
+            rlI.cursor = matches[0]!.length;
+            rlI._refreshLine();
+          } else if (matches.length > 1) {
+            emit(theme.dim(matches.join("  ")));
+          }
+        }
+      }
+    };
+    process.stdin.on("keypress", onKeypress);
+
+    // ── Ctrl-C handling (idle + active turn + approval + menu) ────────────
+    let lastIdleSigintMs = 0;
+    let lastSigintHandledMs = 0;
+    const onSigint = () => {
+      const now = Date.now();
+      if (now - lastSigintHandledMs < 50) return;
+      lastSigintHandledMs = now;
+
+      if (menuState.active) {
+        deactivateMenu();
+        const rlI = rl as unknown as { line: string; cursor: number; _refreshLine: () => void };
+        rlI.line = "";
+        rlI.cursor = 0;
+        rlI._refreshLine();
+        return;
+      }
+      if (pendingApproval) {
+        console.log("\n" + theme.dim("Approval cancelled."));
+        pendingApproval.resolve("n");
+        if (activeTurnController && !activeTurnController.signal.aborted) {
+          if (sm.canSend("cancelling")) sm.send("cancelling");
+          activeTurnController.abort();
+        }
+        return;
+      }
+      if (activeTurnController) {
+        activeSpinner?.stop();
+        console.log("\n" + theme.dim("Interrupted."));
+        if (sm.canSend("cancelling")) sm.send("cancelling");
+        activeTurnController.abort();
+        return;
+      }
+      if (rl.line.length > 0) {
+        rl.write(null as unknown as string, { ctrl: true, name: "u" });
+        lastIdleSigintMs = 0;
+        return;
+      }
+      if (now - lastIdleSigintMs < 1500) {
+        replClosing = true;
+        frame.close();
+        process.stdout.write((isTTY ? "\n\x1b[2K" : "\n") + theme.bold("Goodbye.") + "\n");
+        rl.close();
+      } else {
+        lastIdleSigintMs = now;
+        frame.close();
+        process.stdout.write((isTTY ? "\n\x1b[2K" : "\n") + theme.dim("Press Ctrl-C again to exit (or /exit).") + "\n");
+        reprompt();
+      }
+    };
+    process.on("SIGINT", onSigint);
+    rl.on("SIGINT", onSigint);
+
+    // ── Welcome box ───────────────────────────────────────────────────────
+    const home = homedir();
+    const tilde = (p: string): string => home && p.startsWith(home) ? "~" + p.slice(home.length) : p;
+    const toolNames = toolRuntime.getToolNames();
+    const tips: string[] = [
+      `${theme.dim("Provider")}  ${config.providerName}`,
+      `${theme.dim("Tools")}     ${toolNames.length}`,
+    ];
+    if (pluginLoader.count > 0) tips.push(`${theme.dim("Plugins")}   ${pluginLoader.count}`);
+    if (config.configPath) tips.push(`${theme.dim("Config")}    ${tilde(config.configPath)}`);
+    tips.push(`${theme.dim("Journal")}   ${tilde(journalPath)}`);
+    const hookCount = Object.values(hookRuntime.getConfig().hooks).reduce((sum, rules) => sum + (rules?.length ?? 0), 0);
+    if (hookCount > 0) tips.push(`${theme.dim("Hooks")}     ${hookCount} rule(s)`);
+    if (memoryStore) {
+      const memSummary = memoryStore.summary();
+      const memTotal = memSummary.instructions + memSummary.auto + memSummary.rules;
+      if (memTotal > 0) tips.push(`${theme.dim("Memory")}    ${memTotal} entry/ies`);
+    }
+    tips.push("");
+    tips.push(theme.italic(theme.dim("/help for commands")));
+
+    const welcomeBoxOpts = { title: `Helm v${helmVersion()}`, greeting: "Welcome back!", cwd: tilde(workspaceRoot), tips };
+
+    let welcomeLineCount = 0;
+    let welcomeActive = true;
+
+    function printWelcome(): void {
+      const box = renderWelcomeBox(welcomeBoxOpts);
+      const lines = box.split("\n");
+      welcomeLineCount = lines.length + 2; // +1 leading blank line, +1 trailing blank line
+      process.stdout.write("\n" + box + "\n\n");
     }
 
-    if (replClosing) return;
-
-    const queued = sm.dequeue();
-    if (queued) {
-      reprompt();
-      await processInput(queued);
-    } else {
+    function redrawWelcome(): void {
+      if (!welcomeActive || !process.stdout.isTTY) return;
+      frame.close();
+      const eraseRows = welcomeLineCount + 3; // +status bar +top rule +prompt row
+      process.stdout.write(`\r\x1b[${eraseRows}A\x1b[0J`);
+      printWelcome();
       reprompt();
     }
-  };
 
-  // ── Readline events ───────────────────────────────────────────────────
-  rl.on("line", (line) => {
-    if (replClosing) return;
-    if (paste.pasting) { paste.pushInner(line); return; }
-    frame.close();
+    printWelcome();
+    reprompt();
+    process.stdout.on("resize", redrawWelcome);
 
-    const expanded = pastedBlocks.size > 0 ? expandPastes(line, pastedBlocks) : line;
-    pastedBlocks.clear();
+    // ── Helpers for commands ──────────────────────────────────────────────
+    function makeSkillContext() {
+      const tools = new Map<string, Tool>();
+      for (const t of toolRuntime.list()) tools.set(t.name, t);
+      return {
+        tools,
+        messages: messageHistory as unknown as Message[],
+        addMessage: (msg: Message) => {
+          messageHistory.push(msg as MessageRecord);
+        },
+        runId,
+      };
+    }
 
-    if (!expanded.trim()) {
+    const runManualCompaction = async (strategyOverride?: CompactionStrategy): Promise<void> => {
+      const strategy = strategyOverride ?? config.compaction ?? "truncate";
+      try {
+        const compactor = new Compaction({
+          strategy,
+          provider: config.provider,
+          tokenCounter,
+          keepRecentTurns: config.compactionKeepTurns,
+          systemPrompt: SYSTEM_MESSAGE?.content ?? null,
+        });
+        const compacted = await compactor.compact(
+          messageHistory as unknown as Message[],
+          toolRuntime.list(),
+        );
+        if (!compacted.didCompact) {
+          emit(renderSystemNotice(`Nothing to compact (${compacted.messageCountBefore} messages).`, theme));
+          return;
+        }
+        messageHistory = compacted.messages as MessageRecord[];
+        updateContextPct();
+        await journal.append({
+          type: "compaction",
+          runId,
+          turnIndex: turnCount,
+          strategy: compacted.strategyUsed ?? strategy,
+          messageCountBefore: compacted.messageCountBefore,
+          messageCountAfter: compacted.messageCountAfter,
+          tokensEstimatedBefore: compacted.tokensEstimatedBefore,
+          tokensEstimatedAfter: compacted.tokensEstimatedAfter,
+          timestamp: Date.now(),
+        });
+      } catch (err) {
+        emit(renderErrorCard(`Compaction failed: ${err instanceof Error ? err.message : String(err)}`, theme));
+      }
+    };
+
+    const handleRewindAction = async (cpId: string, actionArg: string): Promise<void> => {
+      const actionMap: Record<string, "code+conversation" | "conversation" | "code" | "summarize_from" | "summarize_up_to" | "cancel"> = {
+        "1": "code+conversation",
+        "code+conversation": "code+conversation",
+        "2": "conversation",
+        "conversation": "conversation",
+        "3": "code",
+        "code": "code",
+        "4": "summarize_from",
+        "summarize_from": "summarize_from",
+        "5": "summarize_up_to",
+        "summarize_up_to": "summarize_up_to",
+        "6": "cancel",
+        "cancel": "cancel",
+      };
+      const action = actionMap[actionArg];
+      if (!action) {
+        console.log("Usage: /rewind <checkpoint-id> <1-6|code+conversation|conversation|code|summarize_from|summarize_up_to|cancel>");
+        return;
+      }
+      if (action === "cancel") {
+        console.log(theme.dim("Rewind cancelled."));
+        return;
+      }
+      const result = checkpointMgr.restore(cpId, action);
+      if (!result) {
+        console.log(theme.dim(`Checkpoint "${cpId}" not found.`));
+        return;
+      }
+
+      if (action === "summarize_from" || action === "summarize_up_to") {
+        const sysCount = SYSTEM_MESSAGE ? 1 : 0;
+        const boundary = Math.max(sysCount, Math.min(messageHistory.length, result.conversationIndex));
+        const beforeCount = messageHistory.length;
+        const compactor = new Compaction({
+          strategy: config.compaction ?? "truncate",
+          provider: config.provider,
+          tokenCounter,
+          keepRecentTurns: 1,
+          systemPrompt: null,
+        });
+        if (action === "summarize_from") {
+          const head = messageHistory.slice(0, boundary);
+          const tail = messageHistory.slice(boundary);
+          const compacted = await compactor.compact(tail as unknown as Message[], toolRuntime.list());
+          if (!compacted.didCompact) {
+            console.log(theme.dim(`Not enough turns to summarize from ${cpId} (${tail.length} messages).`));
+            return;
+          }
+          messageHistory = [...head, ...(compacted.messages as MessageRecord[])];
+        } else {
+          const sys = messageHistory.slice(0, sysCount);
+          const target = messageHistory.slice(sysCount, boundary);
+          const tail = messageHistory.slice(boundary);
+          const compacted = await compactor.compact(target as unknown as Message[], toolRuntime.list());
+          if (!compacted.didCompact) {
+            console.log(theme.dim(`Not enough turns to summarize up to ${cpId} (${target.length} messages).`));
+            return;
+          }
+          messageHistory = [...sys, ...(compacted.messages as MessageRecord[]), ...tail];
+        }
+        updateContextPct();
+        await journal.append({
+          type: "checkpoint:summarize",
+          runId,
+          checkpointId: cpId,
+          direction: action === "summarize_from" ? "from_here" : "up_to_here",
+          messageCountBefore: beforeCount,
+          messageCountAfter: messageHistory.length,
+          timestamp: Date.now(),
+        });
+        return;
+      }
+
+      if (action === "code+conversation" || action === "conversation") {
+        const minLen = SYSTEM_MESSAGE ? 1 : 0;
+        const targetLen = Math.max(minLen, Math.min(messageHistory.length, result.conversationIndex));
+        messageHistory = messageHistory.slice(0, targetLen);
+        updateContextPct();
+      }
+      await journal.append({
+        type: "checkpoint:restore",
+        runId,
+        checkpointId: cpId,
+        action,
+        filesRestored: result.filesRestored,
+        timestamp: Date.now(),
+      });
+      console.log(
+        theme.dim(
+          `Restored ${cpId} (${action}): ${result.filesRestored.length} restored` +
+            (result.filesRemoved?.length ? `, ${result.filesRemoved.length} removed` : "") +
+            (result.errors?.length ? `, ${result.errors.length} error(s)` : ""),
+        ),
+      );
+      if (result.errors?.length) {
+        for (const e of result.errors) {
+          emit(renderErrorCard(`Restore error for ${e.path}: ${e.error}`, theme));
+        }
+      }
+    };
+
+    // ── Input processing ──────────────────────────────────────────────────
+    const processInput = async (input: string): Promise<void> => {
       if (replClosing) return;
-      if (process.stdout.isTTY) process.stdout.write("\x1b[2A\x1b[0J");
-      reprompt(); return;
-    }
+      const trimmed = input.trim();
+      historyLines.push(trimmed);
+      if (welcomeActive) {
+        welcomeActive = false;
+        process.stdout.removeListener("resize", redrawWelcome);
+      }
 
-    if (process.stdout.isTTY) process.stdout.write("\n");
-    processInput(expanded).catch((err) => {
-      console.error(`REPL error: ${(err as Error).message}`);
-      if (!replClosing) { hr(); reprompt(); }
+      if (trimmed.startsWith("/")) {
+        const parts = trimmed.split(/\s+/);
+        const cmd = parts[0]!.toLowerCase();
+
+        switch (cmd) {
+          case "/quit": case "/q":
+            replClosing = true;
+            console.log(theme.bold("Goodbye."));
+            rl.close();
+            return;
+
+          case "/theme": {
+            const preset = parts[1];
+            if (!preset) {
+              console.log(theme.dim(`Theme: ${getActiveThemeName()} (options: ${VALID_THEME_PRESETS.join(", ")})`));
+            } else if (isThemePreset(preset)) {
+              const applied = setActiveTheme(preset);
+              console.log(theme.dim(`Theme switched to: ${applied}`));
+            } else {
+              console.log(`Usage: /theme [${VALID_THEME_PRESETS.join("|")}]`);
+            }
+            hr(); reprompt(); return;
+          }
+
+          case "/compact": {
+            const strat = parts[1];
+            if (strat && strat !== "truncate" && strat !== "summarize") {
+              console.log("Usage: /compact [truncate|summarize]");
+            } else {
+              await runManualCompaction(strat as CompactionStrategy | undefined);
+            }
+            hr(); reprompt(); return;
+          }
+
+          case "/expand": {
+            if (!lastCollapsedToolOutput) {
+              console.log(theme.dim("No collapsed tool output available."));
+            } else {
+              console.log(theme.bold(`── Full output: ${lastCollapsedToolOutput.toolName} ──`));
+              console.log(sanitize(lastCollapsedToolOutput.output));
+            }
+            hr(); reprompt(); return;
+          }
+
+          case "/mode": {
+            const strategy = parts[1];
+            if (strategy === "interactive") {
+              config.nonInteractive = undefined;
+              permissionPolicy = undefined;
+              syncApprovalMode();
+              paintStatusBar();
+              console.log(theme.dim("Permission mode: interactive"));
+            } else if (strategy === "auto-approve" || strategy === "auto-deny" || strategy === "risk-threshold") {
+              config.nonInteractive = strategy;
+              permissionPolicy = { strategy, riskThreshold: config.riskThreshold ?? RiskLevel.MEDIUM };
+              syncApprovalMode();
+              paintStatusBar();
+              console.log(theme.dim(`Permission mode: ${strategy}`));
+            } else {
+              console.log("Usage: /mode <interactive|auto-approve|auto-deny|risk-threshold>");
+            }
+            hr(); reprompt(); return;
+          }
+
+          case "/rewind": {
+            if (parts[1] && parts[2]) {
+              await handleRewindAction(parts[1], parts[2]);
+              hr(); reprompt(); return;
+            }
+            const checkpoints = checkpointMgr.list();
+            if (checkpoints.length === 0) {
+              console.log(theme.dim("No checkpoints available."));
+              hr(); reprompt(); return;
+            }
+            const W = 60;
+            console.log(theme.accent(`╭─ Rewind ${"─".repeat(W - 11)}╮`));
+            for (let i = checkpoints.length - 1; i >= 0; i--) {
+              const cp = checkpoints[i]!;
+              const marker = i === checkpoints.length - 1 ? ">" : " ";
+              const id = cp.id.padEnd(10);
+              const desc = cp.description.length > 30 ? cp.description.slice(0, 29) + "…" : cp.description.padEnd(30);
+              const time = new Date(cp.timestamp).toLocaleTimeString();
+              const rowBody = ` ${marker} ${theme.bold(id)} ${desc} ${theme.dim(time)} `;
+              console.log(theme.accent("│") + padVis(rowBody, W - 2) + theme.accent("│"));
+            }
+            console.log(theme.accent(`╰${"─".repeat(W - 2)}╯`));
+            console.log("");
+            console.log("Select action:");
+            console.log("  1. Restore code and conversation");
+            console.log("  2. Restore conversation only");
+            console.log("  3. Restore code only");
+            console.log("  4. Summarize from here");
+            console.log("  5. Summarize up to here");
+            console.log("  6. Cancel");
+            console.log("");
+            console.log(theme.dim("Usage: /rewind <checkpoint-id> <1-6>"));
+            hr(); reprompt(); return;
+          }
+
+          case "/checkpoint": {
+            const subcmd = parts[1];
+            if (subcmd === "list" || !subcmd) {
+              const checkpoints = checkpointMgr.list();
+              if (checkpoints.length === 0) {
+                console.log(theme.dim("No checkpoints."));
+              } else {
+                console.log(theme.bold(`Checkpoints (${checkpoints.length}):`));
+                for (const cp of checkpoints) {
+                  const time = new Date(cp.timestamp).toLocaleTimeString();
+                  console.log(`  ${theme.bold(cp.id)} [${cp.type}] ${cp.description} ${theme.dim(time)} (${cp.fileCount} files)`);
+                }
+              }
+            } else if (subcmd === "restore" && parts[2]) {
+              await handleRewindAction(parts[2], parts[3] ?? "code+conversation");
+            } else if (subcmd === "git") {
+              const gitAction = (parts[2] ?? "stash") as "stash" | "commit";
+              if (gitAction !== "stash" && gitAction !== "commit") {
+                console.log("Usage: /checkpoint git [stash|commit] [message]");
+              } else {
+                const msg = parts.slice(3).join(" ").trim() || undefined;
+                const gitRes = await checkpointMgr.gitCheckpoint(gitAction, msg);
+                if (gitRes.success) {
+                  console.log(theme.dim(`Git checkpoint (${gitAction}): ${gitRes.output || "ok"}`));
+                } else {
+                  emit(renderErrorCard(`Git checkpoint failed: ${gitRes.output}`, theme));
+                }
+              }
+            } else if (subcmd === "clean") {
+              const removed = checkpointMgr.clean();
+              await journal.append({
+                type: "checkpoint:clean",
+                runId,
+                removed,
+                timestamp: Date.now(),
+              });
+              console.log(theme.dim(`Cleaned ${removed} expired checkpoint(s).`));
+            } else {
+              console.log("Usage: /checkpoint [list|restore <id> [action]|git [stash|commit] [msg]|clean]");
+            }
+            hr(); reprompt(); return;
+          }
+        }
+
+        // Just "/" — activate interactive menu
+        if (trimmed === "/") {
+          activateMenu();
+          reprompt(); return;
+        }
+
+        // Skill dispatch — handles /help, /tools, /clear, /exit, /plugins, /hooks, /usage, /memory, and user skills
+        const parsed = parseSkillInput(trimmed);
+        const result = await skillRegistry.execute(parsed.name, parsed.input, makeSkillContext());
+        if (result) console.log(result);
+        if (replClosing) {
+          rl.close();
+          return;
+        }
+        hr(); reprompt(); return;
+      }
+
+      // ── Agent turn ───────────────────────────────────────────────────
+      if (sm.state !== "idle") {
+        sm.enqueue(trimmed);
+        emit(theme.dim("⏳ Queued — waiting for current turn to finish"));
+        return;
+      }
+
+      // Execute user:prompt hook before starting the turn
+      let promptToSend = trimmed;
+      try {
+        const promptHook = await hookRuntime.execute("user:prompt", { prompt: trimmed });
+        if (promptHook) {
+          for (const hrRes of promptHook.results) {
+            telemetry.recordHookExecute("user:prompt", hrRes.durationMs);
+            if (hrRes.error) {
+              await journal.append({
+                type: "hook:error",
+                runId,
+                turnIndex: turnCount + 1,
+                hookEvent: "user:prompt",
+                error: hrRes.error,
+                durationMs: hrRes.durationMs,
+                timestamp: Date.now(),
+              });
+            } else {
+              await journal.append({
+                type: "hook:execute",
+                runId,
+                turnIndex: turnCount + 1,
+                hookEvent: "user:prompt",
+                status: hrRes.timedOut ? "timeout" : "success",
+                durationMs: hrRes.durationMs,
+                timestamp: Date.now(),
+              });
+            }
+          }
+          if (promptHook.decision === "deny") {
+            await journal.append({
+              type: "hook:deny",
+              runId,
+              turnIndex: turnCount + 1,
+              hookEvent: "user:prompt",
+              reason: promptHook.reason ?? "Denied by user:prompt hook",
+              timestamp: Date.now(),
+            });
+            emit(renderErrorCard(`Prompt blocked by hook: ${promptHook.reason ?? "denied"}`, theme));
+            hr(); reprompt(); return;
+          }
+          if (promptHook.systemMessages.length > 0) {
+            promptToSend = `${trimmed}\n\n[Hook context]\n${promptHook.systemMessages.join("\n")}`;
+          }
+        }
+      } catch {
+        // Non-fatal
+      }
+
+      turnCount++;
+      sm.send("sending");
+
+      const promptCp = checkpointMgr.createFromPrompt(trimmed, messageHistory.length);
+      if (promptCp) {
+        await journal.append({
+          type: "checkpoint:create",
+          runId,
+          checkpointId: promptCp.id,
+          checkpointType: "prompt",
+          files: [],
+          conversationIndex: messageHistory.length,
+          timestamp: Date.now(),
+        });
+      }
+
+      streamedTextThisTurn = false;
+      streamingBus?.resetStats();
+      streamingBus?.emit({ type: "turn_start", turnIndex: turnCount });
+
+      const turnController = new AbortController();
+      activeTurnController = turnController;
+
+      statusState.turnStart = Date.now();
+      statusState.durationMs = 0;
+      paintStatusBar();
+
+      const verb = SPIN_VERBS[(turnCount - 1) % SPIN_VERBS.length]!;
+      const spinner = new Spinner(verb);
+      activeSpinner = spinner;
+      spinner.start();
+
+      const runTurn = async (): Promise<void> => {
+        try {
+          sm.send("running");
+          const loop = new AgentLoop(config.provider, toolRuntime, journal, {
+            maxTurns: config.maxTurns ?? 10,
+            signal: turnController.signal,
+            tokenBudget,
+            contextBuilder,
+            compaction,
+            hookRuntime,
+            streamingBus,
+            onProviderResponse: ({ turnIndex, message, durationMs }) => {
+              const usage = message.role === "assistant" ? message.usage : undefined;
+              telemetry.recordApiRequest(durationMs, usage?.inputTokens, usage?.outputTokens, modelName);
+              if (usage) {
+                usageTracker.recordTokens({
+                  input_tokens: usage.inputTokens,
+                  cached_tokens: usage.cachedTokens ?? 0,
+                  output_tokens: usage.outputTokens,
+                  reasoning_tokens: usage.reasoningTokens ?? 0,
+                });
+                const costUsd = usageTracker.getSessionCost().total_cost;
+                statusState.cost = costUsd;
+                void journal.append({
+                  type: "usage:record",
+                  runId,
+                  turnIndex,
+                  provider: providerKind,
+                  model: modelName,
+                  inputTokens: usage.inputTokens,
+                  outputTokens: usage.outputTokens,
+                  cachedTokens: usage.cachedTokens,
+                  reasoningTokens: usage.reasoningTokens,
+                  costUsd,
+                  timestamp: Date.now(),
+                }).catch(() => {});
+
+                if (!config.noBudget) {
+                  const budgetCheck = usageTracker.checkBudget();
+                  if (!budgetCheck.ok) {
+                    emit(renderErrorCard(`Budget exceeded: ${budgetCheck.message}`, theme));
+                    if (!turnController.signal.aborted) {
+                      if (sm.canSend("cancelling")) sm.send("cancelling");
+                      turnController.abort();
+                    }
+                  } else if (budgetCheck.warning) {
+                    emit(renderSystemNotice(`Budget warning: ${budgetCheck.message}`, theme));
+                  }
+                }
+              }
+            },
+            onToolStart: ({ toolName, args, toolCallId }) => {
+              const { spanId } = telemetry.traces.startSpan(`tool:${toolName}`, undefined, undefined, {
+                toolName,
+                toolCallId,
+              });
+              activeToolSpans.set(toolCallId, spanId);
+
+              const rawFilePath = typeof args.filePath === "string" ? args.filePath : "";
+              if ((toolName === "write" || toolName === "edit") && rawFilePath) {
+                const resolvedTarget = resolve(workspaceRoot, rawFilePath);
+                const snap = checkpointMgr.snapshotFile(resolvedTarget);
+                if (snap) preEditSnapshots.set(toolCallId, snap);
+              }
+              if (memoryStore && rawFilePath && (toolName === "read" || toolName === "edit" || toolName === "write")) {
+                const matchedRules = memoryStore.getRulesForFile(rawFilePath);
+                for (const rule of matchedRules) {
+                  if (!seenRuleSources.has(rule.source)) {
+                    seenRuleSources.add(rule.source);
+                    emit(renderSystemNotice(`Loaded rule: ${rule.description || rule.source}`, theme));
+                  }
+                }
+              }
+            },
+            onToolComplete: async ({ toolName, args, output, durationMs, isError, toolCallId }) => {
+              const spanId = activeToolSpans.get(toolCallId);
+              if (spanId) {
+                activeToolSpans.delete(toolCallId);
+                telemetry.traces.endSpan(spanId, isError ? "error" : "ok", isError ? output.slice(0, 200) : undefined);
+              }
+              telemetry.recordToolCall(toolName, durationMs, isError);
+
+              if (!isBinary(Buffer.from(output)) && collapseOutput(output).collapsed) {
+                lastCollapsedToolOutput = { toolName, output };
+              }
+
+              const snap = preEditSnapshots.get(toolCallId);
+              preEditSnapshots.delete(toolCallId);
+              if ((toolName === "write" || toolName === "edit") && !isError && snap) {
+                const desc = typeof args.filePath === "string" ? args.filePath : "file edit";
+                const cp = checkpointMgr.createFromFileEdit([snap.path], messageHistory.length, desc, [snap]);
+                if (cp) {
+                  await journal.append({
+                    type: "checkpoint:create",
+                    runId,
+                    checkpointId: cp.id,
+                    checkpointType: "file_edit",
+                    files: [snap.path],
+                    conversationIndex: messageHistory.length,
+                    timestamp: Date.now(),
+                  });
+                }
+              }
+            },
+          });
+
+          const result = await loop.run(`${runId}-t${turnCount}`, promptToSend, messageHistory);
+          spinner.stop();
+          activeSpinner = null;
+          if (sm.canSend("completed")) sm.send("completed");
+
+          if (result.cancelled) {
+            emit(theme.dim(`(Turn cancelled: ${result.cancelled.reason})`));
+          }
+
+          const lastMessage = result.messages[result.messages.length - 1];
+          if (lastMessage?.role === "assistant" && lastMessage.content) {
+            if (streamedTextThisTurn) {
+              const durationMs = Date.now() - statusState.turnStart;
+              const stats = streamingBus?.stats;
+              const statsLine = stats
+                ? theme.dim(`  ↳ ${stats.textTokens} chars, ${stats.toolCallDeltaCount} tool deltas, ${(durationMs / 1000).toFixed(1)}s`)
+                : theme.dim(`  ↳ ${(durationMs / 1000).toFixed(1)}s`);
+              console.log("\n" + statsLine);
+            } else {
+              const durationMs = Date.now() - statusState.turnStart;
+              console.log("\n" + renderAssistantCard(lastMessage.content, durationMs, pickVerb(turnCount - 1), theme));
+            }
+
+            if (memoryStore && !config.noAutoMemory && !result.cancelled) {
+              const trigger = detectAutoMemoryTriggers(trimmed, lastMessage.content);
+              if (trigger) {
+                memoryStore.writeAutoMemory(
+                  createAutoMemoryWrite(trigger, trimmed, lastMessage.content.slice(0, 200)),
+                );
+                await journal.append({
+                  type: "memory:write",
+                  runId,
+                  memoryType: "auto",
+                  trigger,
+                  timestamp: Date.now(),
+                });
+              }
+            }
+          }
+
+          messageHistory = result.messages;
+          updateContextPct();
+          statusState.durationMs = Date.now() - statusState.turnStart;
+          statusState.currentTool = null;
+          statusState.turnStart = 0;
+          streamingBus?.emit({ type: "turn_end", turnIndex: turnCount });
+        } catch (err) {
+          spinner.stop();
+          activeSpinner = null;
+          if (sm.canSend("failed")) sm.send("failed");
+          emit(renderErrorCard(err instanceof Error ? err.message : String(err), theme));
+        } finally {
+          activeTurnController = null;
+          for (const [, spanId] of activeToolSpans) {
+            telemetry.traces.endSpan(spanId, "error", "turn ended");
+          }
+          activeToolSpans.clear();
+          preEditSnapshots.clear();
+          if (sm.state !== "idle" && sm.canSend("idle")) sm.send("idle");
+        }
+      };
+
+      const turnPromise = runTurn();
+      activeTurnPromise = turnPromise;
+      await turnPromise;
+      activeTurnPromise = null;
+
+      if (replClosing) return;
+
+      const queued = sm.dequeue();
+      if (queued) {
+        reprompt();
+        await processInput(queued);
+      } else {
+        reprompt();
+      }
+    };
+
+    // ── Readline events ───────────────────────────────────────────────────
+    const handleLine = (line: string): Promise<void> | null => {
+      if (pendingApproval) {
+        const resolver = pendingApproval.resolve;
+        resolver(line);
+        return null;
+      }
+      if (replClosing) return null;
+      if (paste.pasting) { paste.pushInner(line); return null; }
+
+      if (menuState.active) {
+        const selected = menuState.entries[menuState.selected];
+        deactivateMenu(false, true);
+        if (selected && line.trim() === "/") {
+          frame.close();
+          return processInput(selected.name).catch((err) => {
+            console.error(`REPL error: ${(err as Error).message}`);
+            if (!replClosing) { hr(); reprompt(); }
+          });
+        }
+      }
+
+      frame.close();
+
+      const expanded = pastedBlocks.size > 0 ? expandPastes(line, pastedBlocks) : line;
+      pastedBlocks.clear();
+
+      if (!expanded.trim()) {
+        if (replClosing) return null;
+        if (isTTY) process.stdout.write("\x1b[3A\x1b[0J");
+        reprompt();
+        return null;
+      }
+
+      if (isTTY) process.stdout.write("\n");
+      return processInput(expanded).catch((err) => {
+        console.error(`REPL error: ${(err as Error).message}`);
+        if (!replClosing) { hr(); reprompt(); }
+      });
+    };
+
+    let pipedChain = Promise.resolve();
+    rl.on("line", (line) => {
+      if (isTTY || pendingApproval || paste.pasting) {
+        void handleLine(line);
+      } else {
+        pipedChain = pipedChain.then(async () => {
+          const p = handleLine(line);
+          if (p) await p;
+        });
+      }
     });
-  });
 
-  rl.on("close", () => {
-    frame.detach();
+    return await new Promise<void>((resolveRepl) => {
+      let shuttingDown = false;
+      const shutdown = async () => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        replClosing = true;
+        if (pendingApproval) pendingApproval.resolve("n");
+        if (activeTurnPromise) await activeTurnPromise.catch(() => {});
+        activeSpinner?.stop();
+        activeSpinner = null;
+        frame.detach();
+        stopStatusTimer();
+        process.stdin.off("keypress", onKeypress);
+        process.stdout.off("resize", redrawWelcome);
+        process.off("SIGINT", onSigint);
+        unsubscribeStreaming?.();
+        if (isTTY) process.stdout.write(BRACKETED_PASTE_OFF);
+        try {
+          writeFileSync(HELM_HISTORY_FILE, historyLines.slice(-500).join("\n"), "utf-8");
+        } catch { /* non-fatal */ }
+        try {
+          await hookRuntime.execute("session:end");
+        } catch { /* non-fatal */ }
+        try {
+          usageTracker.saveSession();
+        } catch { /* non-fatal */ }
+        await mcpRegistry.disconnect().catch(() => {});
+        await pluginLoader.destroyAll().catch(() => {});
+        telemetry.endSession();
+        telemetry.shutdown();
+        await closeJournalSafely();
+        console.log(theme.dim(`\nJournal → ${journalPath}`));
+        resolveRepl();
+      };
+      rl.on("close", () => {
+        const finish = async () => {
+          if (!isTTY) {
+            await pipedChain.catch(() => {});
+          }
+          await shutdown();
+        };
+        void finish();
+      });
+    });
+  } catch (err) {
+    activeSpinner?.stop();
+    activeSpinner = null;
+    if (frame) frame.detach();
     stopStatusTimer();
     if (isTTY) process.stdout.write(BRACKETED_PASTE_OFF);
-    try {
-      writeFileSync(`${process.env.HOME ?? "/tmp"}/.helm_history`, historyLines.slice(-500).join("\n"), "utf-8");
-    } catch { /* non-fatal */ }
-    pluginLoader.destroyAll().catch(() => {});
+    if (mcpConnected) await mcpRegistry.disconnect().catch(() => {});
+    if (pluginsLoaded) await pluginLoader.destroyAll().catch(() => {});
     telemetry.endSession();
     telemetry.shutdown();
-    journal.close().catch(() => {});
-    console.log(theme.dim(`\nJournal → ${journalPath}`));
-  });
-
-  return new Promise<void>((resolve) => { rl.on("close", resolve); });
+    await closeJournalSafely();
+    throw err;
+  }
 }

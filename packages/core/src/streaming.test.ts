@@ -137,4 +137,43 @@ describe("StreamingBus", () => {
 
     expect(order).toEqual(["before", "handler1", "handler2", "after"]);
   });
+
+  it("off() and clear() remove subscribers", () => {
+    const bus = new StreamingBus();
+    const received: string[] = [];
+    const h1 = (e: StreamingEvent) => { if (e.type === "text_delta") received.push(`1:${e.text}`); };
+    const h2 = (e: StreamingEvent) => { if (e.type === "text_delta") received.push(`2:${e.text}`); };
+
+    bus.on(h1);
+    bus.on(h2);
+    bus.off(h1);
+    bus.emit({ type: "text_delta", text: "a" });
+    expect(received).toEqual(["2:a"]);
+
+    bus.clear();
+    expect(bus.listenerCount).toBe(0);
+    bus.emit({ type: "text_delta", text: "b" });
+    expect(received).toEqual(["2:a"]);
+  });
+
+  it("isolates throwing subscriber errors", () => {
+    const bus = new StreamingBus();
+    const received: string[] = [];
+
+    bus.on(() => { throw new Error("boom"); });
+    bus.on((e) => { if (e.type === "text_delta") received.push(e.text); });
+
+    expect(() => bus.emit({ type: "text_delta", text: "ok" })).not.toThrow();
+    expect(received).toEqual(["ok"]);
+  });
+
+  it("stats getter returns a copy that cannot mutate internal state", () => {
+    const bus = new StreamingBus();
+    bus.emit({ type: "text_delta", text: "hello" });
+
+    const snap = bus.stats as StreamingStats;
+    snap.textTokens = 99999;
+
+    expect(bus.stats.textTokens).toBe(5);
+  });
 });

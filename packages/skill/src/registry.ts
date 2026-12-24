@@ -17,6 +17,12 @@ export interface SkillRegistryOptions {
  * Lookup is by name (case-insensitive, without leading slash).
  * First registration wins on name conflicts.
  */
+function normalizeSkillName(name: string): string {
+  const trimmed = name.trim();
+  const withoutSlash = trimmed.startsWith("/") ? trimmed.slice(1) : trimmed;
+  return withoutSlash.trim().toLowerCase();
+}
+
 export class SkillRegistry {
   private skills = new Map<string, Skill>();
   private journal?: JsonlJournal;
@@ -29,19 +35,26 @@ export class SkillRegistry {
 
   /** Register a skill. Silently skips if name already taken. */
   register(skill: Skill): void {
-    const key = skill.name.toLowerCase();
+    const key = normalizeSkillName(skill.name);
+    if (!key) {
+      throw new Error("Skill name must not be empty");
+    }
     if (this.skills.has(key)) return; // first wins
-    this.skills.set(key, skill);
+    this.skills.set(key, { ...skill, name: key });
   }
 
   /** Look up a skill by name (case-insensitive, without leading slash). */
   get(name: string): Skill | undefined {
-    return this.skills.get(name.toLowerCase());
+    const key = normalizeSkillName(name);
+    if (!key) return undefined;
+    return this.skills.get(key);
   }
 
   /** Check if a skill exists. */
   has(name: string): boolean {
-    return this.skills.has(name.toLowerCase());
+    const key = normalizeSkillName(name);
+    if (!key) return false;
+    return this.skills.has(key);
   }
 
   /** List all registered skills. */
@@ -51,21 +64,23 @@ export class SkillRegistry {
 
   /** Execute a skill by name. Returns the handler's text output. */
   async execute(name: string, input: string, ctx: SkillContext): Promise<string> {
-    const skill = this.get(name);
+    const key = normalizeSkillName(name);
+    const skill = key ? this.skills.get(key) : undefined;
     if (!skill) {
-      return `Unknown skill: /${name}. Type /help for available skills.`;
+      return `Unknown skill: /${key || name}. Type /help for available skills.`;
     }
 
     // Emit skill:call event
-    await this.emitCall(name, input);
+    await this.emitCall(key, input);
 
     try {
       const result = await skill.handler(input, ctx);
-      return result;
+      if (result === undefined || result === null) return "";
+      return typeof result === "string" ? result : String(result);
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : String(err);
-      await this.emitError(name, errorMsg);
-      return `Error in /${name}: ${errorMsg}`;
+      await this.emitError(key, errorMsg);
+      return `Error in /${key}: ${errorMsg}`;
     }
   }
 

@@ -1,7 +1,7 @@
 // packages/hooks/src/trust.test.ts
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { TrustRegistry, hashCommand } from "./trust.js";
@@ -87,7 +87,6 @@ describe("trust", () => {
 
     it("handles corrupted trust file gracefully", () => {
       const helmDir = join(tempDir, ".helm");
-      const { mkdirSync } = require("node:fs");
       mkdirSync(helmDir, { recursive: true });
       writeFileSync(join(helmDir, "trust.json"), "not json!!!");
 

@@ -1,35 +1,60 @@
 // packages/memory/src/rules.ts
 import type { MemoryRule } from "./types.js";
 
-/** Simple glob matching (supports **, *, ?). */
-export function matchGlob(filePath: string, pattern: string): boolean {
-  const normalizedPath = filePath.replace(/\\/g, "/");
-  const normalizedPattern = pattern.replace(/\\/g, "/");
+const MAX_GLOB_LENGTH = 512;
+const MAX_BRACE_EXPANSIONS = 16;
 
-  // Build regex from glob pattern character by character
+function expandBraces(pattern: string): string[] {
+  const match = pattern.match(/\{([^{}]+)\}/);
+  if (!match || match.index === undefined) return [pattern];
+  const prefix = pattern.slice(0, match.index);
+  const suffix = pattern.slice(match.index + match[0].length);
+  const options = match[1]!.split(",").slice(0, MAX_BRACE_EXPANSIONS);
+  const results: string[] = [];
+  for (const opt of options) {
+    for (const expanded of expandBraces(prefix + opt + suffix)) {
+      results.push(expanded);
+      if (results.length >= MAX_BRACE_EXPANSIONS) return results;
+    }
+  }
+  return results;
+}
+
+function globToRegExp(pattern: string): RegExp {
+  // Collapse redundant consecutive "**" segments to prevent catastrophic backtracking
+  const collapsed = pattern.replace(/(\*\*\/)+/g, "**/").replace(/\*{3,}/g, "**");
   let regexStr = "";
   let i = 0;
-  while (i < normalizedPattern.length) {
-    const c = normalizedPattern[i];
-    if (c === "*" && normalizedPattern[i + 1] === "*") {
-      // ** — match any number of path segments (including zero)
-      if (normalizedPattern[i + 2] === "/") {
-        regexStr += "(.*/)?";
+  while (i < collapsed.length) {
+    const c = collapsed[i]!;
+    if (c === "*" && collapsed[i + 1] === "*") {
+      if (collapsed[i + 2] === "/") {
+        regexStr += "(?:.*/)?";
         i += 3;
       } else {
         regexStr += ".*";
         i += 2;
       }
     } else if (c === "*") {
-      // * — match within a single segment (no slash)
       regexStr += "[^/]*";
       i++;
     } else if (c === "?") {
-      // ? — match a single non-slash character
       regexStr += "[^/]";
       i++;
-    } else if (".+^${}()|[]\\".includes(c)) {
-      // Escape regex special characters
+    } else if (c === "[") {
+      const closeIdx = collapsed.indexOf("]", i + 1);
+      if (closeIdx !== -1 && closeIdx > i + 1) {
+        let content = collapsed.slice(i + 1, closeIdx);
+        if (content.startsWith("!") || content.startsWith("^")) {
+          content = "^" + content.slice(1);
+        }
+        regexStr += `[${content.replace(/\\/g, "\\\\")}]`;
+        i = closeIdx + 1;
+      } else {
+        regexStr += "\\[";
+        i++;
+      }
+    } else if (".+^${}()|\\".includes(c)) {
       regexStr += "\\" + c;
       i++;
     } else {
@@ -37,9 +62,29 @@ export function matchGlob(filePath: string, pattern: string): boolean {
       i++;
     }
   }
+  return new RegExp(`^${regexStr}$`);
+}
 
-  const regex = new RegExp(`^${regexStr}$`);
-  return regex.test(normalizedPath);
+/** Glob matching (supports **, *, ?, [abc]/[!abc], and {a,b} braces). */
+export function matchGlob(filePath: string, pattern: string): boolean {
+  if (!pattern || pattern.length > MAX_GLOB_LENGTH) return false;
+  const normalizedPath = filePath.replace(/\\/g, "/");
+  const normalizedPattern = pattern.replace(/\\/g, "/");
+
+  for (const variant of expandBraces(normalizedPattern)) {
+    try {
+      const regex = globToRegExp(variant);
+      if (regex.test(normalizedPath)) return true;
+      // Match trailing relative path when an absolute path is tested against a relative glob
+      if (normalizedPath.startsWith("/") && !variant.startsWith("/") && !variant.startsWith("**/")) {
+        const anyPrefix = globToRegExp(`**/${variant}`);
+        if (anyPrefix.test(normalizedPath)) return true;
+      }
+    } catch {
+      if (normalizedPath === variant) return true;
+    }
+  }
+  return false;
 }
 
 /** Check if a file path matches any of the glob patterns. If no globs, matches all. */

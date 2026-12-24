@@ -34,9 +34,9 @@ export class VariableRegistry {
     return this.variables.has(name);
   }
 
-  /** Get all variables as a plain record (for template rendering). */
+  /** Get all variables as a plain null-prototype record (for template rendering). */
   toRecord(): Record<string, string> {
-    const result: Record<string, string> = {};
+    const result = Object.create(null) as Record<string, string>;
     for (const [key, entry] of this.variables) {
       result[key] = entry.value;
     }
@@ -119,8 +119,11 @@ export function loadVariablesFromFile(
 ): void {
   try {
     const content = readFileSync(filePath, "utf-8");
-    const vars = JSON.parse(content) as Record<string, unknown>;
-    for (const [key, value] of Object.entries(vars)) {
+    const parsed: unknown = JSON.parse(content);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return;
+    }
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
       if (typeof value === "string") {
         registry.set(key, value, source);
       }

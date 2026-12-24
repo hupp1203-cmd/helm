@@ -7,9 +7,10 @@
  *   {{variable}}         — variable substitution
  *   {{#if var}}...{{/if}} — conditional block
  *   {{! comment }}       — comment (stripped from output)
- *
- * No loops, no nesting of conditionals (keep it simple).
+ *   \{{literal}}         — escaped literal braces
  */
+
+const MAX_NESTING_DEPTH = 32;
 
 /** Parsed template node types. */
 type TemplateNode =
@@ -18,40 +19,79 @@ type TemplateNode =
   | { type: "conditional"; name: string; body: TemplateNode[] }
   | { type: "comment"; value: string };
 
-/** Tokenize template string into raw tokens. */
+/** Tokenize template string into raw tokens. Supports `\{{` escaping. */
 function tokenize(template: string): string[] {
   const tokens: string[] = [];
   let i = 0;
+  let textBuf = "";
+
+  const flushText = () => {
+    if (textBuf) {
+      tokens.push(textBuf);
+      textBuf = "";
+    }
+  };
+
   while (i < template.length) {
+    // Handle escaped braces: \{{ -> literal {{
+    if (template[i] === "\\" && template.startsWith("{{", i + 1)) {
+      textBuf += "{{";
+      i += 3;
+      continue;
+    }
+
     const openIdx = template.indexOf("{{", i);
     if (openIdx === -1) {
-      tokens.push(template.slice(i));
+      textBuf += template.slice(i);
       break;
     }
-    if (openIdx > i) {
-      tokens.push(template.slice(i, openIdx));
+
+    // Check if this "{{" is preceded by an escape backslash
+    if (openIdx > i && template[openIdx - 1] === "\\") {
+      textBuf += template.slice(i, openIdx - 1) + "{{";
+      i = openIdx + 2;
+      continue;
     }
+
+    if (openIdx > i) {
+      textBuf += template.slice(i, openIdx);
+    }
+
     const closeIdx = template.indexOf("}}", openIdx + 2);
     if (closeIdx === -1) {
-      // Unclosed brace — treat rest as text
+      // Unclosed brace — flush preceding text and emit remainder as literal text token
+      flushText();
       tokens.push(template.slice(openIdx));
       break;
     }
+
+    flushText();
     tokens.push(template.slice(openIdx, closeIdx + 2));
     i = closeIdx + 2;
   }
+
+  flushText();
   return tokens;
 }
 
+/** Check whether a token is a complete `{{...}}` tag. */
+function isTagToken(token: string): boolean {
+  return token.length >= 4 && token.startsWith("{{") && token.endsWith("}}");
+}
+
 /** Parse tokens into AST nodes. */
-function parse(tokens: string[]): TemplateNode[] {
+function parse(tokens: string[], depth = 0): TemplateNode[] {
+  if (depth > MAX_NESTING_DEPTH) {
+    return tokens.map((value) => ({ type: "text" as const, value }));
+  }
+
   const nodes: TemplateNode[] = [];
   let i = 0;
 
   while (i < tokens.length) {
     const token = tokens[i]!;
 
-    if (!token.startsWith("{{")) {
+    if (!isTagToken(token)) {
       nodes.push({ type: "text", value: token });
       i++;
       continue;
@@ -67,21 +107,22 @@ function parse(tokens: string[]): TemplateNode[] {
       continue;
     }
 
-    if (inner.startsWith("#if ")) {
+    const ifMatch = inner.match(/^#if\s+(.+)$/);
+    if (ifMatch) {
       // Conditional block — find matching {{/if}}
-      const varName = inner.slice(4).trim();
+      const varName = ifMatch[1]!.trim();
       const bodyTokens: string[] = [];
-      let depth = 1;
+      let nest = 1;
       i++;
-      while (i < tokens.length && depth > 0) {
+      while (i < tokens.length && nest > 0) {
         const t = tokens[i]!;
-        if (t.startsWith("{{")) {
+        if (isTagToken(t)) {
           const innerT = t.slice(2, -2).trim();
-          if (innerT === "#if " + varName || innerT.startsWith("#if ")) {
-            depth++;
+          if (/^#if\s+.+$/.test(innerT)) {
+            nest++;
           } else if (innerT === "/if") {
-            depth--;
-            if (depth === 0) {
+            nest--;
+            if (nest === 0) {
               i++;
               continue;
             }
@@ -93,7 +134,7 @@ function parse(tokens: string[]): TemplateNode[] {
       nodes.push({
         type: "conditional",
         name: varName,
-        body: parse(bodyTokens),
+        body: parse(bodyTokens, depth + 1),
       });
       continue;
     }
@@ -112,7 +153,7 @@ function parse(tokens: string[]): TemplateNode[] {
   return nodes;
 }
 
-/** Render AST nodes with variable values. */
+/** Render AST nodes with variable values (prototype-safe lookup). */
 function render(nodes: TemplateNode[], vars: Record<string, string>): string {
   const parts: string[] = [];
 
@@ -125,17 +166,21 @@ function render(nodes: TemplateNode[], vars: Record<string, string>): string {
         // Comments are stripped
         break;
       case "variable": {
-        const val = vars[node.name];
-        if (val !== undefined) {
-          parts.push(val);
+        if (Object.hasOwn(vars, node.name)) {
+          const val = vars[node.name];
+          if (val !== undefined) {
+            parts.push(val);
+          }
         }
         // If undefined, render empty string (silent omission)
         break;
       }
       case "conditional": {
-        const val = vars[node.name];
-        if (val !== undefined && val !== "" && val !== "false") {
-          parts.push(render(node.body, vars));
+        if (Object.hasOwn(vars, node.name)) {
+          const val = vars[node.name];
+          if (val !== undefined && val !== "" && val !== "false") {
+            parts.push(render(node.body, vars));
+          }
         }
         break;
       }
@@ -186,14 +231,14 @@ export function extractVariables(template: string): string[] {
 }
 
 /**
- * Compute a simple hash of a string for cache key generation.
- * Uses FNV-1a-like hash for speed, returns hex string.
+ * Compute a 32-bit FNV-1a hash of a string for cache key generation.
+ * Uses Math.imul to avoid IEEE-754 float53 precision loss.
  */
 export function hashContent(content: string): string {
   let hash = 0x811c9dc5;
   for (let i = 0; i < content.length; i++) {
     hash ^= content.charCodeAt(i);
-    hash = (hash * 0x01000193) >>> 0;
+    hash = Math.imul(hash, 0x01000193) >>> 0;
   }
   return hash.toString(16).padStart(8, "0");
 }

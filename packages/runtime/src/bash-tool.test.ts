@@ -224,4 +224,46 @@ describe("bash tool", () => {
       cleanup(dir);
     }
   });
+
+  it("filters host secret env vars from child process", async () => {
+    const { dir, guard, safety } = setupWorkspace();
+    const orig = process.env.MY_TEST_API_KEY;
+    process.env.MY_TEST_API_KEY = "super-secret-value";
+    try {
+      const tool = createBashTool({ guard, safety, workspaceRoot: dir });
+      const result = await tool.execute({ command: "echo ${MY_TEST_API_KEY:-UNSET}" });
+      const parsed = JSON.parse(result);
+      expect(parsed.exitCode).toBe(0);
+      expect(parsed.stdout.trim()).toBe("UNSET");
+    } finally {
+      if (orig === undefined) delete process.env.MY_TEST_API_KEY;
+      else process.env.MY_TEST_API_KEY = orig;
+      cleanup(dir);
+    }
+  });
+
+  it("rejects dangerous env overrides like NODE_OPTIONS and PATH", async () => {
+    const { dir, guard, safety } = setupWorkspace();
+    try {
+      const tool = createBashTool({ guard, safety, workspaceRoot: dir });
+      const r1 = await tool.execute({ command: "echo hi", env: { NODE_OPTIONS: "--require=x" } });
+      expect(r1).toContain("not allowed");
+      const r2 = await tool.execute({ command: "echo hi", env: { PATH: "." } });
+      expect(r2).toContain("not allowed");
+    } finally {
+      cleanup(dir);
+    }
+  });
+
+  it("validates timeout argument", async () => {
+    const { dir, guard, safety } = setupWorkspace();
+    try {
+      const tool = createBashTool({ guard, safety, workspaceRoot: dir });
+      expect(await tool.execute({ command: "echo hi", timeout: 0 })).toContain("positive number");
+      expect(await tool.execute({ command: "echo hi", timeout: -5 })).toContain("positive number");
+      expect(await tool.execute({ command: "echo hi", timeout: NaN })).toContain("positive number");
+    } finally {
+      cleanup(dir);
+    }
+  });
 });

@@ -44,30 +44,42 @@ export class FileExporter implements Exporter {
     }
   }
 
+  private safeSerialize(value: unknown): string | null {
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return null;
+    }
+  }
+
   exportMetrics(entries: MetricEntry[]): void {
     const filename = `metrics-${this.today()}.jsonl`;
     for (const entry of entries) {
-      this.appendFile(filename, JSON.stringify(entry));
+      const line = this.safeSerialize(entry);
+      if (line !== null) this.appendFile(filename, line);
     }
   }
 
   exportLogs(entries: LogEntry[]): void {
     const filename = `logs-${this.today()}.jsonl`;
     for (const entry of entries) {
-      this.appendFile(filename, JSON.stringify(entry));
+      const line = this.safeSerialize(entry);
+      if (line !== null) this.appendFile(filename, line);
     }
   }
 
   exportSpans(entries: SpanEntry[]): void {
     const filename = `traces-${this.today()}.jsonl`;
     for (const entry of entries) {
-      this.appendFile(filename, JSON.stringify(entry));
+      const line = this.safeSerialize(entry);
+      if (line !== null) this.appendFile(filename, line);
     }
   }
 
   /** Write a session usage summary entry. */
   exportUsage(entry: UsageEntry): void {
-    this.appendFile("usage.jsonl", JSON.stringify(entry));
+    const line = this.safeSerialize(entry);
+    if (line !== null) this.appendFile("usage.jsonl", line);
   }
 
   flush(): void {

@@ -23,6 +23,7 @@ export interface HookInput {
   tool_output?: string;
   cwd: string;
   timestamp: string;
+  prompt?: string;
   error?: string;
 }
 
@@ -94,4 +95,5 @@ export interface TrustEntry {
   hash: string;
   trusted: boolean;
   trustedAt?: string;
+  projectRoot?: string;
 }

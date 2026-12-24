@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
 import { readManifest, validateManifest } from "./manifest.js";
 import { PluginError } from "./types.js";
@@ -28,8 +29,6 @@ describe("readManifest", () => {
   });
 
   it("throws PluginError for invalid JSON", () => {
-    // Create a temp dir with invalid JSON
-    const { mkdirSync, writeFileSync, rmSync } = require("node:fs");
     const tmpDir = resolve(FIXTURES, ".tmp-invalid-json");
     mkdirSync(tmpDir, { recursive: true });
     writeFileSync(resolve(tmpDir, "plugin.json"), "not json {{{");
@@ -130,5 +129,27 @@ describe("validateManifest", () => {
     expect(result.config).toHaveLength(1);
     expect(result.config![0]!.key).toBe("apiKey");
     expect(result.config![0]!.required).toBe(true);
+  });
+
+  it("rejects arrays where objects are expected", () => {
+    expect(() => validateManifest([], "/tmp")).toThrow("must be a JSON object");
+    expect(() => validateManifest({
+      name: "test",
+      version: "1.0.0",
+      tools: [[]],
+    }, "/tmp")).toThrow("tools[0] must be an object");
+    expect(() => validateManifest({
+      name: "test",
+      version: "1.0.0",
+      tools: [{ name: "t", parameters: [] }],
+    }, "/tmp")).toThrow("tools[0].parameters must be an object");
+  });
+
+  it("rejects invalid riskLevel values", () => {
+    expect(() => validateManifest({
+      name: "test",
+      version: "1.0.0",
+      tools: [{ name: "t", riskLevel: "EXTREME" }],
+    }, "/tmp")).toThrow("riskLevel must be one of LOW, MEDIUM, HIGH, CRITICAL");
   });
 });

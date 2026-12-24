@@ -164,5 +164,22 @@ describe("PermissionRuntime", () => {
       expect(pr.check("unknown", {}).allowed).toBe(false);
       expect(pr.check("unknown", {}).reason).toContain("not in the allowlist");
     });
+
+    it("supports mid-string wildcards and management helpers", () => {
+      const pr = new PermissionRuntime();
+      pr.deny({ pattern: "mcp_*_delete", riskLevel: RiskLevel.CRITICAL, description: "no deletes" });
+      pr.allow({ pattern: "mcp_*", riskLevel: RiskLevel.LOW, description: "allow mcp" });
+      expect(pr.isExplicitlyDenied("mcp_fs_delete")).toBe(true);
+      expect(pr.check("mcp_fs_delete", {}).allowed).toBe(false);
+      expect(pr.check("mcp_fs_read", {}).allowed).toBe(true);
+
+      pr.removeDeny("mcp_*_delete");
+      expect(pr.isExplicitlyDenied("mcp_fs_delete")).toBe(false);
+      pr.removeAllow("mcp_*");
+      expect(pr.check("mcp_fs_read", {}).allowed).toBe(false);
+      pr.allow({ pattern: "a", riskLevel: RiskLevel.LOW, description: "a" });
+      pr.clear();
+      expect(pr.getAllowed()).toHaveLength(0);
+    });
   });
 });

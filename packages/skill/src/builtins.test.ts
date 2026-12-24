@@ -107,4 +107,50 @@ describe("builtin skills", () => {
     const result = await deps.registry.execute("plugins", "", makeCtx());
     expect(result).toContain("No plugins");
   });
+
+  it("/help includes extraCommands without duplicating registered skills", async () => {
+    const deps = makeDeps({
+      extraCommands: [
+        { name: "rewind", description: "Rewind to a checkpoint" },
+        { name: "help", description: "Duplicate should be skipped" },
+      ],
+    });
+    for (const s of createBuiltinSkills(deps)) deps.registry.register(s);
+    const result = await deps.registry.execute("help", "", makeCtx());
+    expect(result).toContain("/rewind");
+    expect(result.match(/\/help\b/g)?.length).toBe(1);
+  });
+
+  it("/hooks supports trust and untrust subcommands", async () => {
+    const trusted: string[] = [];
+    const deps = makeDeps({
+      trustHook: (cmd) => trusted.push(cmd),
+      untrustHook: (cmd) => {
+        const idx = trusted.indexOf(cmd);
+        if (idx === -1) return false;
+        trusted.splice(idx, 1);
+        return true;
+      },
+    });
+    for (const s of createBuiltinSkills(deps)) deps.registry.register(s);
+
+    expect(await deps.registry.execute("hooks", "trust ./safe.sh", makeCtx())).toContain("Trusted");
+    expect(trusted).toEqual(["./safe.sh"]);
+    expect(await deps.registry.execute("hooks", "untrust ./safe.sh", makeCtx())).toContain("Revoked");
+    expect(await deps.registry.execute("hooks", "untrust ./safe.sh", makeCtx())).toContain("not in trust");
+  });
+
+  it("/memory defaults to list and preserves multiline import", async () => {
+    let imported = "";
+    const fakeStore = {
+      summary: () => ({ instructions: 1, auto: 2, rules: 0, totalLines: 10, errors: 0 }),
+      importAll: (content: string) => { imported = content; },
+    };
+    const deps = makeDeps({ getMemoryStore: () => fakeStore as any });
+    for (const s of createBuiltinSkills(deps)) deps.registry.register(s);
+
+    expect(await deps.registry.execute("memory", "", makeCtx())).toContain("Memory summary:");
+    await deps.registry.execute("memory", "import line1\n\nline2", makeCtx());
+    expect(imported).toBe("line1\n\nline2");
+  });
 });

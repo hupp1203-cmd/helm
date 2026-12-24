@@ -21,7 +21,19 @@ function checkLimit(
   threshold: number,
   label: string,
 ): BudgetCheckResult | null {
-  if (limit === undefined) return null;
+  if (limit === undefined || !Number.isFinite(limit) || limit < 0) return null;
+
+  if (limit === 0) {
+    const exceeded = currentCost > 0;
+    return {
+      ok: !exceeded,
+      warning: false,
+      message: exceeded ? `${label} budget exceeded: $${currentCost.toFixed(4)} / $0.00` : "",
+      current_cost: currentCost,
+      limit: 0,
+      ratio: exceeded ? Infinity : 0,
+    };
+  }
 
   const ratio = currentCost / limit;
 
@@ -67,7 +79,10 @@ export function checkBudget(
   dailyCost: number,
   monthlyCost: number,
 ): BudgetCheckResult {
-  const threshold = config.warning_threshold;
+  const threshold =
+    Number.isFinite(config.warning_threshold) && config.warning_threshold > 0 && config.warning_threshold <= 1
+      ? config.warning_threshold
+      : 0.8;
 
   // Check monthly first (highest level)
   const monthly = checkLimit(monthlyCost, config.monthly_limit, threshold, "Monthly");
@@ -87,14 +102,21 @@ export function checkBudget(
   if (session?.warning) return session;
 
   // All OK
+  const limit = config.session_limit !== undefined && config.session_limit > 0 ? config.session_limit : 0;
   return {
     ok: true,
     warning: false,
     message: "",
     current_cost: sessionCost,
-    limit: config.session_limit ?? 0,
-    ratio: config.session_limit ? sessionCost / config.session_limit : 0,
+    limit,
+    ratio: limit > 0 ? sessionCost / limit : 0,
   };
+}
+
+function parseNonNegativeLimit(raw: string | undefined): number | undefined {
+  if (!raw) return undefined;
+  const n = Number(raw.trim());
+  return Number.isFinite(n) && n >= 0 ? n : undefined;
 }
 
 /**
@@ -102,23 +124,13 @@ export function checkBudget(
  */
 export function loadBudgetConfig(env?: Record<string, string | undefined>): BudgetConfig {
   const envVars = env ?? process.env;
-  const sessionLimit = envVars.HELM_BUDGET_SESSION
-    ? parseFloat(envVars.HELM_BUDGET_SESSION)
-    : undefined;
-  const dailyLimit = envVars.HELM_BUDGET_DAILY
-    ? parseFloat(envVars.HELM_BUDGET_DAILY)
-    : undefined;
-  const monthlyLimit = envVars.HELM_BUDGET_MONTHLY
-    ? parseFloat(envVars.HELM_BUDGET_MONTHLY)
-    : undefined;
-  const warningThreshold = envVars.HELM_BUDGET_WARNING
-    ? parseFloat(envVars.HELM_BUDGET_WARNING)
-    : 0.8;
+  const rawWarn = envVars.HELM_BUDGET_WARNING ? Number(envVars.HELM_BUDGET_WARNING.trim()) : NaN;
+  const warningThreshold = Number.isFinite(rawWarn) && rawWarn > 0 && rawWarn <= 1 ? rawWarn : 0.8;
 
   return {
-    session_limit: sessionLimit,
-    daily_limit: dailyLimit,
-    monthly_limit: monthlyLimit,
+    session_limit: parseNonNegativeLimit(envVars.HELM_BUDGET_SESSION),
+    daily_limit: parseNonNegativeLimit(envVars.HELM_BUDGET_DAILY),
+    monthly_limit: parseNonNegativeLimit(envVars.HELM_BUDGET_MONTHLY),
     warning_threshold: warningThreshold,
   };
 }

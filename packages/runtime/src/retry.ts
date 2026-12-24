@@ -31,14 +31,24 @@ export function computeDelay(
   attemptNumber: number,
 ): number {
   // attemptNumber is the NEXT attempt (2, 3, ...).
-  const retryIndex = attemptNumber - 2; // 0-indexed from first retry
+  const retryIndex = Math.max(0, attemptNumber - 2); // 0-indexed from first retry
   const raw =
     policy.baseDelayMs * Math.pow(policy.backoffMultiplier, retryIndex);
   const capped = Math.min(raw, policy.maxDelayMs);
   if (policy.jitter) {
-    return Math.random() * capped;
+    return Math.round(Math.random() * capped);
   }
   return capped;
+}
+
+function abortReasonMessage(reason: unknown): string {
+  if (typeof reason === "string" && reason.length > 0) {
+    return reason;
+  }
+  if (reason instanceof Error && reason.message.length > 0) {
+    return reason.message;
+  }
+  return "The operation was aborted";
 }
 
 /**
@@ -51,26 +61,21 @@ export function delayWithAbort(
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     if (signal.aborted) {
-      const reason =
-        typeof signal.reason === "string" && signal.reason.length > 0
-          ? signal.reason
-          : "The operation was aborted";
-      const err = new Error(reason);
+      const err = new Error(abortReasonMessage(signal.reason));
       err.name = "AbortError";
       reject(err);
       return;
     }
-    const timer = setTimeout(resolve, ms);
     const onAbort = () => {
       clearTimeout(timer);
-      const reason =
-        typeof signal.reason === "string" && signal.reason.length > 0
-          ? signal.reason
-          : "The operation was aborted";
-      const err = new Error(reason);
+      const err = new Error(abortReasonMessage(signal.reason));
       err.name = "AbortError";
       reject(err);
     };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
     signal.addEventListener("abort", onAbort, { once: true });
   });
 }

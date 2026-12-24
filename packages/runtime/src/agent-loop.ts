@@ -1,8 +1,15 @@
-import { type Provider, type JsonlJournal, type TokenBudget, classifyAgentError } from "@helm/core";
+import {
+  type Provider,
+  type JsonlJournal,
+  type TokenBudget,
+  type StreamingBus,
+  type TokenUsageSummary,
+  RiskLevel,
+  classifyAgentError,
+} from "@helm/core";
 import { type ToolRuntime } from "./tool-runtime.js";
 import {
   type RetryPolicy,
-  DEFAULT_RETRY_POLICY,
   computeDelay,
   delayWithAbort,
 } from "./retry.js";
@@ -19,7 +26,9 @@ export interface HookRuntimeLike {
       toolInput?: Record<string, unknown>;
       toolOutput?: string;
       error?: string;
+      turnIndex?: number;
     },
+    signal?: AbortSignal,
   ): Promise<{
     decision: string;
     reason?: string;
@@ -55,8 +64,7 @@ export interface AgentLoopOptions {
   tokenBudget?: TokenBudget;
   /**
    * Context builder used to estimate token counts for budget checks.
-   * Required when tokenBudget is set. Defaults to a CharTokenCounter
-   * with 4 chars/token if omitted but tokenBudget is provided.
+   * Defaults to a CharTokenCounter with 4 chars/token if omitted.
    */
   contextBuilder?: ContextBuilder;
   /**
@@ -66,15 +74,50 @@ export interface AgentLoopOptions {
    */
   compaction?: Compaction;
   /**
+   * Maximum number of compactions allowed per run (default: 1).
+   * Increase (e.g. 5 or Infinity) for very long runs.
+   */
+  maxCompactionsPerRun?: number;
+  /**
    * Parent runId for subagents. Top-level runs leave this undefined.
    * When set, the run:start event includes it for run tree reconstruction.
    */
   parentRunId?: string | null;
   /**
-   * Hook runtime for lifecycle hooks (pre:tool, post:tool, etc.).
+   * Hook runtime for lifecycle hooks (pre:tool, post:tool, turn:start, turn:end, error).
    * When omitted, no hooks are executed (backward-compatible).
    */
   hookRuntime?: HookRuntimeLike;
+  /** Optional StreamingBus for emitting turn lifecycle events. */
+  streamingBus?: StreamingBus;
+  /**
+   * When true, execute multiple RiskLevel.LOW tool calls within the same turn
+   * concurrently via Promise.all and commit results in original order.
+   */
+  parallelReadOnlyTools?: boolean;
+  /** Optional callback fired after each successful provider call. */
+  onProviderResponse?: (info: {
+    turnIndex: number;
+    message: MessageRecord;
+    durationMs: number;
+  }) => void;
+  /** Optional callback fired right before a tool begins executing. */
+  onToolStart?: (info: {
+    turnIndex: number;
+    toolName: string;
+    args: Record<string, unknown>;
+    toolCallId: string;
+  }) => void | Promise<void>;
+  /** Optional callback fired right after a tool finishes executing. */
+  onToolComplete?: (info: {
+    turnIndex: number;
+    toolName: string;
+    args: Record<string, unknown>;
+    output: string;
+    durationMs: number;
+    isError: boolean;
+    toolCallId: string;
+  }) => void | Promise<void>;
 }
 
 export interface AgentLoopResult {
@@ -82,6 +125,8 @@ export interface AgentLoopResult {
   cancelled?: { reason: "external" | "timeout" };
   /** True if any permission was denied during the run. */
   permissionDenied: boolean;
+  /** True if loop stopped because maxTurns was exhausted. */
+  maxTurnsReached?: boolean;
   /** Final message list from the run (for multi-turn continuation). */
   messages: MessageRecord[];
 }
@@ -92,12 +137,19 @@ export interface MessageRecord {
   content: string;
   toolCalls?: unknown;
   toolCallId?: string;
+  reasoningContent?: string;
+  usage?: TokenUsageSummary;
 }
 
 const EXIT_OK = 0;
 const EXIT_CANCELLED = 130; // SIGINT convention
 const EXIT_ERROR = 1;
-const EXIT_PERMISSION_DENIED = 2;
+
+interface ToolCallItem {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+}
 
 export class AgentLoop {
   constructor(
@@ -119,15 +171,20 @@ export class AgentLoop {
     // Combine external signal + timeout into a single internal controller.
     const controller = new AbortController();
     let cancelReason: "external" | "timeout" | null = null;
+    const setCancelReason = (reason: "external" | "timeout") => {
+      if (cancelReason === null) {
+        cancelReason = reason;
+      }
+    };
 
     const externalSignal = this.options.signal;
     const onExternalAbort = () => {
-      cancelReason = "external";
+      setCancelReason("external");
       controller.abort();
     };
     if (externalSignal) {
       if (externalSignal.aborted) {
-        cancelReason = "external";
+        setCancelReason("external");
         controller.abort();
       } else {
         externalSignal.addEventListener("abort", onExternalAbort, {
@@ -137,14 +194,16 @@ export class AgentLoop {
     }
 
     let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
-    if (
-      this.options.maxDurationMs !== undefined &&
-      !controller.signal.aborted
-    ) {
-      timeoutHandle = setTimeout(() => {
-        cancelReason = "timeout";
+    if (this.options.maxDurationMs !== undefined && !controller.signal.aborted) {
+      if (this.options.maxDurationMs <= 0) {
+        setCancelReason("timeout");
         controller.abort();
-      }, this.options.maxDurationMs);
+      } else {
+        timeoutHandle = setTimeout(() => {
+          setCancelReason("timeout");
+          controller.abort();
+        }, this.options.maxDurationMs);
+      }
     }
 
     const cleanup = () => {
@@ -158,46 +217,147 @@ export class AgentLoop {
     };
 
     const isAborted = () => controller.signal.aborted;
-
     const retryPolicy = this.options.retryPolicy;
     const maxAttempts = retryPolicy ? retryPolicy.maxAttempts : 1;
+    const fallbackContextBuilder = this.options.tokenBudget
+      ? (this.options.contextBuilder ?? new ContextBuilder(new CharTokenCounter()))
+      : null;
 
-    await this.journal.append({
-      type: "run:start",
-      runId,
-      parentRunId: this.options.parentRunId ?? null,
-      timestamp: Date.now(),
-    });
+    const journalHookResults = async (
+      hookEvent: string,
+      turnIndex: number,
+      results: Array<{
+        decision: string;
+        reason?: string;
+        error?: string;
+        timedOut?: boolean;
+        durationMs: number;
+      }>,
+      toolName?: string,
+    ) => {
+      for (const hr of results) {
+        if (hr.timedOut) {
+          await this.journal.append({
+            type: "hook:execute",
+            runId,
+            turnIndex,
+            hookEvent,
+            ...(toolName ? { toolName } : {}),
+            status: "timeout",
+            durationMs: hr.durationMs,
+            timestamp: Date.now(),
+          });
+        } else if (hr.error) {
+          await this.journal.append({
+            type: "hook:error",
+            runId,
+            turnIndex,
+            hookEvent,
+            ...(toolName ? { toolName } : {}),
+            error: hr.error,
+            durationMs: hr.durationMs,
+            timestamp: Date.now(),
+          });
+        } else {
+          await this.journal.append({
+            type: "hook:execute",
+            runId,
+            turnIndex,
+            hookEvent,
+            ...(toolName ? { toolName } : {}),
+            status: "success",
+            durationMs: hr.durationMs,
+            timestamp: Date.now(),
+          });
+        }
+      }
+    };
 
-    // Pre-loop cancellation check (e.g., signal already aborted before run started).
-    if (isAborted()) {
-      await this.journal.append({
-        type: "run:cancelled",
-        runId,
-        reason: cancelReason ?? "external",
-        timestamp: Date.now(),
-      });
+    const runLifecycleHook = async (
+      event: string,
+      context: {
+        toolName?: string;
+        toolInput?: Record<string, unknown>;
+        toolOutput?: string;
+        error?: string;
+        turnIndex?: number;
+      },
+      turnIndex: number,
+    ) => {
+      if (!this.options.hookRuntime) return null;
+      try {
+        return await this.options.hookRuntime.execute(
+          event,
+          context,
+          controller.signal,
+        );
+      } catch (err) {
+        await this.journal
+          .append({
+            type: "hook:error",
+            runId,
+            turnIndex,
+            hookEvent: event,
+            ...(context.toolName ? { toolName: context.toolName } : {}),
+            error: err instanceof Error ? err.message : String(err),
+            durationMs: 0,
+            timestamp: Date.now(),
+          })
+          .catch(() => {});
+        return null;
+      }
+    };
+
+    let exitCode = EXIT_OK;
+    let permissionDenied = false;
+    let maxTurnsReached = false;
+    let cancelled: { reason: "external" | "timeout" } | undefined;
+    let runEndEmitted = false;
+    let runStarted = false;
+
+    const emitRunEnd = async () => {
+      if (!runStarted || runEndEmitted) return;
+      runEndEmitted = true;
       await this.journal.append({
         type: "run:end",
         runId,
         timestamp: Date.now(),
-        exitCode: EXIT_CANCELLED,
+        exitCode,
       });
-      cleanup();
-      return {
-        exitCode: EXIT_CANCELLED,
-        cancelled: { reason: cancelReason ?? "external" },
-        permissionDenied: false,
-        messages: [...messages],
-      };
-    }
-
-    let exitCode = EXIT_OK;
-    let permissionDenied = false;
-    let wasCompacted = false;
-    let cancelled: { reason: "external" | "timeout" } | undefined;
+    };
 
     try {
+      await this.journal.append({
+        type: "run:start",
+        runId,
+        parentRunId: this.options.parentRunId ?? null,
+        timestamp: Date.now(),
+      });
+      runStarted = true;
+
+      // Pre-loop cancellation check (e.g., signal already aborted or maxDurationMs <= 0).
+      if (isAborted()) {
+        const reason = cancelReason ?? "external";
+        await this.journal.append({
+          type: "run:cancelled",
+          runId,
+          reason,
+          timestamp: Date.now(),
+        });
+        exitCode = EXIT_CANCELLED;
+        cancelled = { reason };
+        await emitRunEnd();
+        return {
+          exitCode,
+          cancelled,
+          permissionDenied: false,
+          messages: [...messages],
+        };
+      }
+
+      let finishedNormally = false;
+      let compactionCount = 0;
+
       for (
         let turnIndex = 0;
         turnIndex < this.options.maxTurns;
@@ -211,239 +371,289 @@ export class AgentLoop {
           turnIndex,
           timestamp: Date.now(),
         });
+        this.options.streamingBus?.emit({ type: "turn_start", turnIndex });
+        const startHook = await runLifecycleHook("turn:start", { turnIndex }, turnIndex);
+        if (startHook) {
+          await journalHookResults("turn:start", turnIndex, startHook.results);
+        }
 
-        // ── Token budget check ────────────────────────────────────────
-        if (this.options.tokenBudget) {
-          const cb =
-            this.options.contextBuilder ??
-            new ContextBuilder(new CharTokenCounter());
-          const toolDefs = toToolDefs(this.toolRuntime.list());
+        const finishTurn = async () => {
+          const endHook = await runLifecycleHook("turn:end", { turnIndex }, turnIndex);
+          if (endHook) {
+            await journalHookResults("turn:end", turnIndex, endHook.results);
+          }
+          this.options.streamingBus?.emit({ type: "turn_end", turnIndex });
+          await this.journal.append({
+            type: "turn:end",
+            runId,
+            turnIndex,
+            timestamp: Date.now(),
+          });
+        };
 
-          // ── Compaction trigger ────────────────────────────────────
-          // Compact when: budget is at warning level, compaction is
-          // configured, and we haven't already compacted in this run.
-          if (
-            this.options.compaction &&
-            this.options.tokenBudget.isWarning() &&
-            !wasCompacted
-          ) {
-            const windowBefore = cb.build({
+        try {
+          // ── Token budget & compaction check ─────────────────────────────
+          if (this.options.tokenBudget && fallbackContextBuilder) {
+            const toolDefs = toToolDefs(this.toolRuntime.list());
+            const budget = this.options.tokenBudget;
+            let window = fallbackContextBuilder.build({
               messages: messages as Parameters<ContextBuilder["build"]>[0]["messages"],
               toolDefs,
             });
 
-            const result = await this.options.compaction.compact(
-              messages as Parameters<Compaction["compact"]>[0],
-              this.toolRuntime.list(),
-              controller.signal,
-            );
+            const maxCompactions = this.options.maxCompactionsPerRun ?? 1;
+            const shouldCompact =
+              this.options.compaction !== undefined &&
+              compactionCount < maxCompactions &&
+              (budget.isWarning() ||
+                window.estimatedTokens > budget.remainingTokens ||
+                (compactionCount === 0 &&
+                  window.estimatedTokens >= budget.maxTokens * budget.warnThreshold));
 
-            if (result.didCompact) {
-              // Replace the message list with the compacted version
-              messages.length = 0;
-              messages.push(...(result.messages as typeof messages));
-
-              wasCompacted = true;
-
-              await this.journal.append({
-                type: "compaction",
-                runId,
-                turnIndex,
-                strategy: this.options.compaction!.strategy,
-                messageCountBefore: result.messageCountBefore,
-                messageCountAfter: result.messageCountAfter,
-                tokensEstimatedBefore: result.tokensEstimatedBefore,
-                tokensEstimatedAfter: result.tokensEstimatedAfter,
-                summaryText: result.summaryText,
-                timestamp: Date.now(),
-              });
-
-              // Reset budget to reflect the compacted state
-              this.options.tokenBudget.reset();
-            }
-          }
-
-          const window = cb.build({
-            messages: messages as Parameters<ContextBuilder["build"]>[0]["messages"],
-            toolDefs,
-          });
-          if (window.estimatedTokens > this.options.tokenBudget.remainingTokens) {
-            await this.journal.append({
-              type: "error",
-              runId,
-              message: `Token budget exhausted: ${window.estimatedTokens} tokens needed, ${this.options.tokenBudget.remainingTokens} remaining of ${this.options.tokenBudget.maxTokens}`,
-              errorType: "harness",
-              errorCategory: "budget_exhausted",
-              timestamp: Date.now(),
-            });
-            exitCode = EXIT_ERROR;
-            break;
-          }
-          this.options.tokenBudget.consume(window.estimatedTokens);
-        }
-
-        // ── Provider call with retry ────────────────────────────────────
-        // Notify provider about available tools before the call.
-        // ScriptedProvider doesn't implement setTools — the optional
-        // call is silently skipped for providers that don't need it.
-        this.provider.setTools?.(toToolDefs(this.toolRuntime.list()));
-
-        let response: Awaited<ReturnType<Provider["send"]>> | null = null;
-        let providerSucceeded = false;
-
-        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-          if (isAborted()) break;
-
-          try {
-            response = await this.provider.send(
-              messages as Parameters<Provider["send"]>[0],
-              controller.signal,
-            );
-            providerSucceeded = true;
-            break;
-          } catch (err) {
-            // Distinguish abort from genuine error.
-            if (isAborted()) break;
-
-            const agentError = classifyAgentError(err);
-
-            // Always emit an error event, now with classification.
-            await this.journal.append({
-              type: "error",
-              runId,
-              message: agentError.message,
-              errorType: agentError.type,
-              errorCategory: agentError.category,
-              timestamp: Date.now(),
-            });
-
-            // Check retry eligibility.
-            if (
-              retryPolicy &&
-              retryPolicy.shouldRetry(agentError) &&
-              attempt < maxAttempts
-            ) {
-              const delayMs = computeDelay(retryPolicy, attempt + 1);
-
-              await this.journal.append({
-                type: "retry",
-                runId,
-                turnIndex,
-                phase: "attempt",
-                attemptNumber: attempt + 1,
-                maxAttempts,
-                errorMessage: agentError.message,
-                delayMs,
-                timestamp: Date.now(),
-              });
-
-              // Abortable delay.
+            if (shouldCompact && this.options.compaction) {
+              let compactResult;
               try {
-                await delayWithAbort(delayMs, controller.signal);
-              } catch {
-                // Aborted during backoff — break both loops.
-                break;
+                compactResult = await this.options.compaction.compact(
+                  messages as Parameters<Compaction["compact"]>[0],
+                  this.toolRuntime.list(),
+                  controller.signal,
+                );
+              } catch (err) {
+                if (isAborted() || (err instanceof Error && err.name === "AbortError")) {
+                  break;
+                }
+                throw err;
               }
-              continue;
+
+              if (isAborted()) break;
+
+              if (compactResult.didCompact) {
+                messages.length = 0;
+                messages.push(...(compactResult.messages as typeof messages));
+                compactionCount++;
+
+                await this.journal.append({
+                  type: "compaction",
+                  runId,
+                  turnIndex,
+                  strategy: compactResult.strategyUsed ?? this.options.compaction.strategy,
+                  messageCountBefore: compactResult.messageCountBefore,
+                  messageCountAfter: compactResult.messageCountAfter,
+                  tokensEstimatedBefore: compactResult.tokensEstimatedBefore,
+                  tokensEstimatedAfter: compactResult.tokensEstimatedAfter,
+                  summaryText: compactResult.summaryText,
+                  timestamp: Date.now(),
+                });
+
+                budget.reset();
+                window = fallbackContextBuilder.build({
+                  messages: messages as Parameters<ContextBuilder["build"]>[0]["messages"],
+                  toolDefs,
+                });
+              }
             }
 
-            // Not retryable or max attempts exhausted.
-            // Only emit exhausted when retries were actually configured
-            // and we consumed all of them.
-            if (retryPolicy && attempt >= maxAttempts) {
+            if (window.estimatedTokens > budget.remainingTokens) {
               await this.journal.append({
-                type: "retry",
+                type: "error",
                 runId,
-                turnIndex,
-                phase: "exhausted",
-                attemptNumber: attempt,
-                maxAttempts,
-                errorMessage: agentError.message,
-                delayMs: 0,
+                message: `Token budget exhausted: ${window.estimatedTokens} tokens needed, ${budget.remainingTokens} remaining of ${budget.maxTokens}`,
+                errorType: "harness",
+                errorCategory: "budget_exhausted",
                 timestamp: Date.now(),
               });
               exitCode = EXIT_ERROR;
-            }
-
-            break;
-          }
-        }
-
-        // If the provider call failed (after retries) or we were aborted,
-        // exit the turn loop.
-        if (!providerSucceeded || !response || isAborted()) break;
-
-        const res = response; // definite assignment for TS narrowing
-        messages.push(res);
-
-        if (
-          res.role === "assistant" &&
-          res.toolCalls &&
-          res.toolCalls.length > 0
-        ) {
-          // Emit any text the model produced before its tool calls.
-          if (typeof res.content === "string" && res.content.trim()) {
-            await this.journal.append({
-              type: "assistant:text",
-              runId,
-              turnIndex,
-              content: res.content.trim(),
-              timestamp: Date.now(),
-            });
-          }
-
-          let breakOuter = false;
-          for (const tc of res.toolCalls) {
-            if (isAborted()) {
-              breakOuter = true;
               break;
             }
+            budget.consume(window.estimatedTokens);
+          }
+
+          // ── Provider call with retry ──────────────────────────────────
+          this.provider.setTools?.(toToolDefs(this.toolRuntime.list()));
+
+          let response: Awaited<ReturnType<Provider["send"]>> | null = null;
+          let providerSucceeded = false;
+          const providerStartMs = Date.now();
+
+          for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            if (isAborted()) break;
+
+            try {
+              response = await this.provider.send(
+                messages as Parameters<Provider["send"]>[0],
+                controller.signal,
+              );
+              providerSucceeded = true;
+              break;
+            } catch (err) {
+              if (isAborted()) break;
+
+              const agentError = classifyAgentError(err);
+
+              await this.journal.append({
+                type: "error",
+                runId,
+                message: agentError.message,
+                errorType: agentError.type,
+                errorCategory: agentError.category,
+                timestamp: Date.now(),
+              });
+              await runLifecycleHook(
+                "error",
+                { error: agentError.message, turnIndex },
+                turnIndex,
+              );
+
+              if (
+                retryPolicy &&
+                retryPolicy.shouldRetry(agentError) &&
+                attempt < maxAttempts
+              ) {
+                const delayMs = computeDelay(retryPolicy, attempt + 1);
+
+                await this.journal.append({
+                  type: "retry",
+                  runId,
+                  turnIndex,
+                  phase: "attempt",
+                  attemptNumber: attempt + 1,
+                  maxAttempts,
+                  errorMessage: agentError.message,
+                  delayMs,
+                  timestamp: Date.now(),
+                });
+
+                try {
+                  await delayWithAbort(delayMs, controller.signal);
+                } catch {
+                  break;
+                }
+                continue;
+              }
+
+              // Emit exhausted only when retries were actually eligible and consumed
+              if (
+                retryPolicy &&
+                retryPolicy.shouldRetry(agentError) &&
+                maxAttempts > 1 &&
+                attempt >= maxAttempts
+              ) {
+                await this.journal.append({
+                  type: "retry",
+                  runId,
+                  turnIndex,
+                  phase: "exhausted",
+                  attemptNumber: attempt,
+                  maxAttempts,
+                  errorMessage: agentError.message,
+                  delayMs: 0,
+                  timestamp: Date.now(),
+                });
+              }
+
+              exitCode = EXIT_ERROR;
+              break;
+            }
+          }
+
+          if (!providerSucceeded || !response || isAborted()) {
+            if (!isAborted() && !providerSucceeded && exitCode === EXIT_OK) {
+              exitCode = EXIT_ERROR;
+            }
+            break;
+          }
+
+          const providerDurationMs = Date.now() - providerStartMs;
+          const res = response as MessageRecord;
+          messages.push(res);
+
+          if (res.role === "assistant" && res.usage) {
             await this.journal.append({
-              type: "tool:call",
+              type: "usage:record",
               runId,
               turnIndex,
-              toolName: tc.name,
-              args: tc.args,
+              inputTokens: res.usage.inputTokens,
+              outputTokens: res.usage.outputTokens,
+              ...(res.usage.cachedTokens !== undefined
+                ? { cachedTokens: res.usage.cachedTokens }
+                : {}),
+              ...(res.usage.reasoningTokens !== undefined
+                ? { reasoningTokens: res.usage.reasoningTokens }
+                : {}),
               timestamp: Date.now(),
             });
+          }
 
-            // ── pre:tool hook ──────────────────────────────────────────
-            let currentArgs = tc.args;
-            if (this.options.hookRuntime) {
-              const hookResult = await this.options.hookRuntime.execute("pre:tool", {
-                toolName: tc.name,
-                toolInput: currentArgs,
+          this.options.onProviderResponse?.({
+            turnIndex,
+            message: res,
+            durationMs: providerDurationMs,
+          });
+
+          const toolCalls =
+            res.role === "assistant" && Array.isArray(res.toolCalls)
+              ? (res.toolCalls as ToolCallItem[])
+              : [];
+
+          if (toolCalls.length > 0) {
+            // Emit any text the model produced before its tool calls.
+            if (typeof res.content === "string" && res.content.trim()) {
+              await this.journal.append({
+                type: "assistant:text",
+                runId,
+                turnIndex,
+                content: res.content.trim(),
+                timestamp: Date.now(),
               });
+            }
+
+            const prepareCall = async (tc: ToolCallItem): Promise<{
+              tc: ToolCallItem;
+              currentArgs: Record<string, unknown>;
+              skipExec: boolean;
+              output?: string;
+              preSystemMessages: string[];
+              aborted?: boolean;
+            }> => {
+              let currentArgs = tc.args;
+              const preSystemMessages: string[] = [];
+
+              // ── pre:tool hook (runs BEFORE journaling tool:call so modified args are logged) ──
+              const hookResult = await runLifecycleHook(
+                "pre:tool",
+                {
+                  toolName: tc.name,
+                  toolInput: currentArgs,
+                  turnIndex,
+                },
+                turnIndex,
+              );
+
+              if (isAborted()) {
+                return { tc, currentArgs, skipExec: true, preSystemMessages, aborted: true };
+              }
 
               if (hookResult) {
-                // Journal hook execution
-                for (const hr of hookResult.results) {
-                  if (hr.error) {
-                    await this.journal.append({
-                      type: "hook:error",
-                      runId,
-                      turnIndex,
-                      hookEvent: "pre:tool",
-                      toolName: tc.name,
-                      error: hr.error,
-                      durationMs: hr.durationMs,
-                      timestamp: Date.now(),
-                    });
-                  } else {
-                    await this.journal.append({
-                      type: "hook:execute",
-                      runId,
-                      turnIndex,
-                      hookEvent: "pre:tool",
-                      toolName: tc.name,
-                      status: hr.timedOut ? "timeout" : "success",
-                      durationMs: hr.durationMs,
-                      timestamp: Date.now(),
-                    });
-                  }
+                await journalHookResults("pre:tool", turnIndex, hookResult.results, tc.name);
+
+                if (hookResult.systemMessages.length > 0) {
+                  preSystemMessages.push(...hookResult.systemMessages);
                 }
 
-                // Handle deny
+                if (hookResult.decision === "modify" && hookResult.modifiedInput) {
+                  currentArgs = hookResult.modifiedInput;
+                }
+
+                await this.journal.append({
+                  type: "tool:call",
+                  runId,
+                  turnIndex,
+                  toolName: tc.name,
+                  toolCallId: tc.id,
+                  args: currentArgs,
+                  timestamp: Date.now(),
+                });
+
                 if (hookResult.decision === "deny") {
                   await this.journal.append({
                     type: "hook:deny",
@@ -454,152 +664,336 @@ export class AgentLoop {
                     reason: hookResult.reason ?? "Hook denied",
                     timestamp: Date.now(),
                   });
-
                   const denyOutput = `Error: hook denied — ${hookResult.reason ?? "blocked by pre:tool hook"}`;
+                  return { tc, currentArgs, skipExec: true, output: denyOutput, preSystemMessages };
+                }
+              } else {
+                await this.journal.append({
+                  type: "tool:call",
+                  runId,
+                  turnIndex,
+                  toolName: tc.name,
+                  toolCallId: tc.id,
+                  args: currentArgs,
+                  timestamp: Date.now(),
+                });
+              }
+
+              // Check existence BEFORE permission check so unknown tools don't
+              // trigger misleading permission:denied/allowed events.
+              if (!this.toolRuntime.has(tc.name)) {
+                return {
+                  tc,
+                  currentArgs,
+                  skipExec: true,
+                  output: `Error: unknown tool "${tc.name}"`,
+                  preSystemMessages,
+                };
+              }
+
+              // Permission check (with optional interactive approval)
+              let permDecision = this.toolRuntime.checkPermission(
+                tc.name,
+                currentArgs,
+              );
+              if (permDecision && !permDecision.allowed && this.toolRuntime.hasApprovalHandler()) {
+                permDecision = await this.toolRuntime.requestApproval(
+                  tc.name,
+                  currentArgs,
+                  permDecision,
+                );
+              }
+
+              if (permDecision) {
+                if (permDecision.allowed) {
                   await this.journal.append({
-                    type: "tool:result",
+                    type: "permission:allowed",
                     runId,
                     turnIndex,
                     toolName: tc.name,
-                    output: denyOutput,
                     timestamp: Date.now(),
                   });
-                  messages.push({ role: "tool", content: denyOutput, toolCallId: tc.id });
+                } else {
+                  permissionDenied = true;
+                  await this.journal.append({
+                    type: "permission:denied",
+                    runId,
+                    turnIndex,
+                    toolName: tc.name,
+                    reason: permDecision.reason ?? "unknown",
+                    timestamp: Date.now(),
+                  });
+                  return {
+                    tc,
+                    currentArgs,
+                    skipExec: true,
+                    output: `Error: permission denied — ${permDecision.reason}`,
+                    preSystemMessages,
+                  };
+                }
+              }
+
+              return { tc, currentArgs, skipExec: false, preSystemMessages };
+            };
+
+            const finalizeCall = async (
+              tc: ToolCallItem,
+              currentArgs: Record<string, unknown>,
+              rawOutput: string,
+              preSystemMessages: string[],
+              durationMs: number,
+              runPostHook: boolean,
+            ) => {
+              let output = rawOutput;
+              if (preSystemMessages.length > 0 && runPostHook) {
+                output += "\n\n" + preSystemMessages.join("\n");
+              }
+
+              if (runPostHook) {
+                const postHook = await runLifecycleHook(
+                  "post:tool",
+                  {
+                    toolName: tc.name,
+                    toolInput: currentArgs,
+                    toolOutput: output,
+                    turnIndex,
+                  },
+                  turnIndex,
+                );
+                if (postHook) {
+                  await journalHookResults("post:tool", turnIndex, postHook.results, tc.name);
+                  if (postHook.systemMessages.length > 0) {
+                    output += "\n\n" + postHook.systemMessages.join("\n");
+                  }
+                }
+              }
+
+              await this.journal.append({
+                type: "tool:result",
+                runId,
+                turnIndex,
+                toolName: tc.name,
+                toolCallId: tc.id,
+                output,
+                timestamp: Date.now(),
+              });
+
+              await this.options.onToolComplete?.({
+                turnIndex,
+                toolName: tc.name,
+                args: currentArgs,
+                output,
+                durationMs,
+                isError: output.startsWith("Error:"),
+                toolCallId: tc.id,
+              });
+
+              messages.push({
+                role: "tool",
+                content: output,
+                toolCallId: tc.id,
+              });
+            };
+
+            const allReadOnly =
+              this.options.parallelReadOnlyTools === true &&
+              toolCalls.length > 1 &&
+              toolCalls.every((tc) => {
+                const tool = this.toolRuntime.get(tc.name);
+                return tool?.riskLevel === RiskLevel.LOW;
+              });
+
+            let breakOuter = false;
+
+            if (allReadOnly) {
+              const prepared = [];
+              for (const tc of toolCalls) {
+                if (isAborted()) {
+                  breakOuter = true;
+                  messages.push({ role: "tool", content: "Error: cancelled", toolCallId: tc.id });
+                  continue;
+                }
+                const p = await prepareCall(tc);
+                if (p.aborted) {
+                  breakOuter = true;
+                  messages.push({ role: "tool", content: "Error: cancelled", toolCallId: tc.id });
+                } else {
+                  prepared.push(p);
+                }
+              }
+
+              if (!breakOuter) {
+                const execResults = await Promise.all(
+                  prepared.map(async (p) => {
+                    if (p.skipExec) {
+                      return { p, output: p.output ?? "", durationMs: 0, aborted: false };
+                    }
+                    const startMs = Date.now();
+                    await this.options.onToolStart?.({
+                      turnIndex,
+                      toolName: p.tc.name,
+                      args: p.currentArgs,
+                      toolCallId: p.tc.id,
+                    });
+                    try {
+                      const out = await this.toolRuntime.execute(
+                        p.tc.name,
+                        p.currentArgs,
+                        controller.signal,
+                        { skipPermissionCheck: true },
+                      );
+                      return {
+                        p,
+                        output: out,
+                        durationMs: Date.now() - startMs,
+                        aborted: isAborted(),
+                      };
+                    } catch (err) {
+                      return {
+                        p,
+                        output:
+                          err instanceof Error ? `Error: ${err.message}` : `Error: ${String(err)}`,
+                        durationMs: Date.now() - startMs,
+                        aborted: isAborted(),
+                      };
+                    }
+                  }),
+                );
+
+                for (const item of execResults) {
+                  if (item.aborted) {
+                    breakOuter = true;
+                    messages.push({
+                      role: "tool",
+                      content: "Error: cancelled",
+                      toolCallId: item.p.tc.id,
+                    });
+                    continue;
+                  }
+                  await finalizeCall(
+                    item.p.tc,
+                    item.p.currentArgs,
+                    item.output,
+                    item.p.preSystemMessages,
+                    item.durationMs,
+                    !item.p.skipExec,
+                  );
+                }
+              }
+            } else {
+              for (let i = 0; i < toolCalls.length; i++) {
+                const tc = toolCalls[i]!;
+                if (isAborted()) {
+                  breakOuter = true;
+                  for (let j = i; j < toolCalls.length; j++) {
+                    messages.push({
+                      role: "tool",
+                      content: "Error: cancelled",
+                      toolCallId: toolCalls[j]!.id,
+                    });
+                  }
+                  break;
+                }
+
+                const prepared = await prepareCall(tc);
+                if (prepared.aborted) {
+                  breakOuter = true;
+                  for (let j = i; j < toolCalls.length; j++) {
+                    messages.push({
+                      role: "tool",
+                      content: "Error: cancelled",
+                      toolCallId: toolCalls[j]!.id,
+                    });
+                  }
+                  break;
+                }
+
+                if (prepared.skipExec) {
+                  await finalizeCall(
+                    tc,
+                    prepared.currentArgs,
+                    prepared.output ?? "",
+                    prepared.preSystemMessages,
+                    0,
+                    false,
+                  );
                   continue;
                 }
 
-                // Handle modify
-                if (hookResult.decision === "modify" && hookResult.modifiedInput) {
-                  currentArgs = hookResult.modifiedInput;
-                }
-              }
-            }
-
-            // Permission check (if PermissionRuntime configured)
-            const permDecision = this.toolRuntime.checkPermission(
-              tc.name,
-              currentArgs,
-            );
-
-            let output: string;
-
-            if (permDecision) {
-              if (permDecision.allowed) {
-                await this.journal.append({
-                  type: "permission:allowed",
-                  runId,
+                const toolStartMs = Date.now();
+                await this.options.onToolStart?.({
                   turnIndex,
                   toolName: tc.name,
-                  timestamp: Date.now(),
-                });
-              } else {
-                permissionDenied = true;
-                await this.journal.append({
-                  type: "permission:denied",
-                  runId,
-                  turnIndex,
-                  toolName: tc.name,
-                  reason: permDecision.reason ?? "unknown",
-                  timestamp: Date.now(),
-                });
-                output = `Error: permission denied — ${permDecision.reason}`;
-
-                await this.journal.append({
-                  type: "tool:result",
-                  runId,
-                  turnIndex,
-                  toolName: tc.name,
-                  output,
-                  timestamp: Date.now(),
-                });
-
-                messages.push({
-                  role: "tool",
-                  content: output,
+                  args: prepared.currentArgs,
                   toolCallId: tc.id,
                 });
-                continue;
-              }
-            }
 
-            try {
-              output = await this.toolRuntime.execute(
-                tc.name,
-                currentArgs,
-                controller.signal,
-              );
-            } catch (err) {
-              if (isAborted()) {
-                breakOuter = true;
-                break;
-              }
-              output =
-                err instanceof Error
-                  ? `Error: ${err.message}`
-                  : `Error: ${String(err)}`;
-            }
+                let output: string;
+                try {
+                  output = await this.toolRuntime.execute(
+                    tc.name,
+                    prepared.currentArgs,
+                    controller.signal,
+                    { skipPermissionCheck: true },
+                  );
+                } catch (err) {
+                  if (isAborted()) {
+                    breakOuter = true;
+                    for (let j = i; j < toolCalls.length; j++) {
+                      messages.push({
+                        role: "tool",
+                        content: "Error: cancelled",
+                        toolCallId: toolCalls[j]!.id,
+                      });
+                    }
+                    break;
+                  }
+                  output =
+                    err instanceof Error
+                      ? `Error: ${err.message}`
+                      : `Error: ${String(err)}`;
+                }
 
-            // ── post:tool hook ─────────────────────────────────────────
-            if (this.options.hookRuntime) {
-              const hookResult = await this.options.hookRuntime.execute("post:tool", {
-                toolName: tc.name,
-                toolInput: currentArgs,
-                toolOutput: output,
-              });
-
-              if (hookResult) {
-                for (const hr of hookResult.results) {
-                  if (hr.error) {
-                    await this.journal.append({
-                      type: "hook:error",
-                      runId,
-                      turnIndex,
-                      hookEvent: "post:tool",
-                      toolName: tc.name,
-                      error: hr.error,
-                      durationMs: hr.durationMs,
-                      timestamp: Date.now(),
-                    });
-                  } else {
-                    await this.journal.append({
-                      type: "hook:execute",
-                      runId,
-                      turnIndex,
-                      hookEvent: "post:tool",
-                      toolName: tc.name,
-                      status: hr.timedOut ? "timeout" : "success",
-                      durationMs: hr.durationMs,
-                      timestamp: Date.now(),
+                if (isAborted()) {
+                  breakOuter = true;
+                  for (let j = i; j < toolCalls.length; j++) {
+                    messages.push({
+                      role: "tool",
+                      content: "Error: cancelled",
+                      toolCallId: toolCalls[j]!.id,
                     });
                   }
+                  break;
                 }
 
-                // post:tool deny doesn't block the result, but can inject messages
-                if (hookResult.systemMessages.length > 0) {
-                  output += "\n\n" + hookResult.systemMessages.join("\n");
-                }
+                await finalizeCall(
+                  tc,
+                  prepared.currentArgs,
+                  output,
+                  prepared.preSystemMessages,
+                  Date.now() - toolStartMs,
+                  true,
+                );
               }
             }
 
-            await this.journal.append({
-              type: "tool:result",
-              runId,
-              turnIndex,
-              toolName: tc.name,
-              output,
-              timestamp: Date.now(),
-            });
-
-            messages.push({
-              role: "tool",
-              content: output,
-              toolCallId: tc.id,
-            });
+            if (breakOuter) break;
+          } else {
+            // Final assistant response (no tool calls)
+            if (typeof res.content === "string" && res.content.trim()) {
+              await this.journal.append({
+                type: "assistant:text",
+                runId,
+                turnIndex,
+                content: res.content.trim(),
+                timestamp: Date.now(),
+              });
+            }
+            finishedNormally = true;
+            break;
           }
-          if (breakOuter) break;
-        } else {
-          // No tool calls — assistant gave final answer, end the loop
-          break;
+        } finally {
+          await finishTurn();
         }
       }
 
@@ -613,20 +1007,51 @@ export class AgentLoop {
         });
         exitCode = EXIT_CANCELLED;
         cancelled = { reason };
+      } else if (!finishedNormally && exitCode === EXIT_OK) {
+        maxTurnsReached = true;
+      }
+    } catch (err) {
+      if (isAborted()) {
+        const reason = cancelReason ?? "external";
+        if (runStarted) {
+          await this.journal
+            .append({
+              type: "run:cancelled",
+              runId,
+              reason,
+              timestamp: Date.now(),
+            })
+            .catch(() => {});
+        }
+        exitCode = EXIT_CANCELLED;
+        cancelled = { reason };
+      } else {
+        exitCode = EXIT_ERROR;
+        if (runStarted) {
+          await this.journal
+            .append({
+              type: "error",
+              runId,
+              message: err instanceof Error ? err.message : String(err),
+              errorType: "harness",
+              errorCategory: "internal",
+              timestamp: Date.now(),
+            })
+            .catch(() => {});
+        }
+        throw err;
       }
     } finally {
       cleanup();
+      await emitRunEnd().catch(() => {});
     }
 
-    await this.journal.append({
-      type: "run:end",
-      runId,
-      timestamp: Date.now(),
+    return {
       exitCode,
-    });
-
-    return cancelled
-      ? { exitCode, cancelled, permissionDenied, messages: [...messages] }
-      : { exitCode, permissionDenied, messages: [...messages] };
+      ...(cancelled ? { cancelled } : {}),
+      permissionDenied,
+      ...(maxTurnsReached ? { maxTurnsReached } : {}),
+      messages: [...messages],
+    };
   }
 }

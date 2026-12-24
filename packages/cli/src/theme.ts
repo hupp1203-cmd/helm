@@ -25,6 +25,14 @@ export interface Theme {
 }
 
 export type ColorLevel = "truecolor" | "ansi256" | "ansi16" | "no-color";
+export type ThemePreset = "dark" | "light" | "high-contrast" | "no-color";
+
+export const VALID_THEME_PRESETS: readonly ThemePreset[] = [
+  "dark",
+  "light",
+  "high-contrast",
+  "no-color",
+];
 
 export function detectColorLevel(): ColorLevel {
   if (process.env.NO_COLOR !== undefined) return "no-color";
@@ -32,6 +40,7 @@ export function detectColorLevel(): ColorLevel {
   if (process.env.FORCE_COLOR === "1") return "ansi16";
   if (process.env.FORCE_COLOR === "2") return "ansi256";
   if (process.env.FORCE_COLOR === "3") return "truecolor";
+  if (!process.stdout.isTTY) return "no-color";
   const ct = process.env.COLORTERM;
   if (ct === "truecolor" || ct === "24bit") return "truecolor";
   const term = process.env.TERM ?? "";
@@ -56,29 +65,104 @@ function painter(open: string): Painter {
 }
 const identity: Painter = (s) => s;
 
-export function buildTheme(level?: ColorLevel): Theme {
-  const l = level ?? detectColorLevel();
+function makeNoColorTheme(): Theme {
+  return {
+    text: identity,
+    textMuted: identity,
+    border: identity,
+    borderMuted: identity,
+    accent: identity,
+    success: identity,
+    warning: identity,
+    error: identity,
+    info: identity,
+    user: identity,
+    assistant: identity,
+    tool: identity,
+    diffAdded: identity,
+    diffRemoved: identity,
+    diffContext: identity,
+    bold: identity,
+    dim: identity,
+    italic: identity,
+    reset: "",
+  };
+}
+
+export function buildTheme(level?: ColorLevel, preset: ThemePreset = "dark"): Theme {
+  const l = preset === "no-color" ? "no-color" : (level ?? detectColorLevel());
 
   if (l === "no-color") {
+    return makeNoColorTheme();
+  }
+
+  if (preset === "light") {
+    if (l === "truecolor") {
+      return {
+        text: identity,
+        textMuted: painter(tc(75, 85, 99)),
+        border: painter(tc(194, 65, 12)),
+        borderMuted: painter(tc(156, 163, 175)),
+        accent: painter(tc(194, 65, 12)),
+        success: painter(tc(21, 128, 61)),
+        warning: painter(tc(161, 98, 7)),
+        error: painter(tc(185, 28, 28)),
+        info: painter(tc(29, 78, 216)),
+        user: painter(tc(109, 40, 217)),
+        assistant: painter(tc(194, 65, 12)),
+        tool: painter(tc(75, 85, 99)),
+        diffAdded: painter(tc(21, 128, 61)),
+        diffRemoved: painter(tc(185, 28, 28)),
+        diffContext: painter(tc(75, 85, 99)),
+        bold: painter(BOLD),
+        dim: painter(DIM),
+        italic: painter(ITALIC),
+        reset: RESET,
+      };
+    }
     return {
       text: identity,
-      textMuted: (s) => `${DIM}${s}${RESET}`,
-      border: (s) => `${DIM}${s}${RESET}`,
-      borderMuted: (s) => `${DIM}${s}${RESET}`,
-      accent: (s) => `${BOLD}${s}${RESET}`,
-      success: identity,
-      warning: (s) => `${BOLD}${s}${RESET}`,
-      error: identity,
-      info: identity,
-      user: identity,
-      assistant: identity,
-      tool: (s) => `${DIM}${s}${RESET}`,
-      diffAdded: identity,
-      diffRemoved: identity,
-      diffContext: (s) => `${DIM}${s}${RESET}`,
-      bold: (s) => `${BOLD}${s}${RESET}`,
-      dim: (s) => `${DIM}${s}${RESET}`,
-      italic: (s) => `${ITALIC}${s}${RESET}`,
+      textMuted: painter("\x1b[90m"),
+      border: painter("\x1b[34m"),
+      borderMuted: painter("\x1b[90m"),
+      accent: painter("\x1b[34m"),
+      success: painter("\x1b[32m"),
+      warning: painter("\x1b[33m"),
+      error: painter("\x1b[31m"),
+      info: painter("\x1b[36m"),
+      user: painter("\x1b[35m"),
+      assistant: painter("\x1b[34m"),
+      tool: painter("\x1b[90m"),
+      diffAdded: painter("\x1b[32m"),
+      diffRemoved: painter("\x1b[31m"),
+      diffContext: painter("\x1b[90m"),
+      bold: painter(BOLD),
+      dim: painter(DIM),
+      italic: painter(ITALIC),
+      reset: RESET,
+    };
+  }
+
+  if (preset === "high-contrast") {
+    return {
+      text: identity,
+      textMuted: painter("\x1b[37m"),
+      border: painter("\x1b[93m"),
+      borderMuted: painter("\x1b[37m"),
+      accent: painter("\x1b[1;93m"),
+      success: painter("\x1b[1;92m"),
+      warning: painter("\x1b[1;93m"),
+      error: painter("\x1b[1;91m"),
+      info: painter("\x1b[1;96m"),
+      user: painter("\x1b[1;95m"),
+      assistant: painter("\x1b[1;93m"),
+      tool: painter("\x1b[96m"),
+      diffAdded: painter("\x1b[1;92m"),
+      diffRemoved: painter("\x1b[1;91m"),
+      diffContext: painter("\x1b[37m"),
+      bold: painter(BOLD),
+      dim: identity,
+      italic: painter(ITALIC),
       reset: RESET,
     };
   }
@@ -86,9 +170,9 @@ export function buildTheme(level?: ColorLevel): Theme {
   if (l === "ansi16") {
     return {
       text: identity,
-      textMuted: (s) => `${DIM}${s}${RESET}`,
+      textMuted: painter(DIM),
       border: painter("\x1b[33m"),
-      borderMuted: (s) => `${DIM}${s}${RESET}`,
+      borderMuted: painter(DIM),
       accent: painter("\x1b[33m"),
       success: painter("\x1b[32m"),
       warning: painter("\x1b[33m"),
@@ -96,13 +180,13 @@ export function buildTheme(level?: ColorLevel): Theme {
       info: painter("\x1b[36m"),
       user: painter("\x1b[35m"),
       assistant: painter("\x1b[33m"),
-      tool: (s) => `${DIM}${s}${RESET}`,
+      tool: painter(DIM),
       diffAdded: painter("\x1b[32m"),
       diffRemoved: painter("\x1b[31m"),
-      diffContext: (s) => `${DIM}${s}${RESET}`,
-      bold: (s) => `${BOLD}${s}${RESET}`,
-      dim: (s) => `${DIM}${s}${RESET}`,
-      italic: (s) => `${ITALIC}${s}${RESET}`,
+      diffContext: painter(DIM),
+      bold: painter(BOLD),
+      dim: painter(DIM),
+      italic: painter(ITALIC),
       reset: RESET,
     };
   }
@@ -124,14 +208,14 @@ export function buildTheme(level?: ColorLevel): Theme {
       diffAdded: painter(a256(76)),
       diffRemoved: painter(a256(196)),
       diffContext: painter(a256(242)),
-      bold: (s) => `${BOLD}${s}${RESET}`,
-      dim: (s) => `${DIM}${s}${RESET}`,
-      italic: (s) => `${ITALIC}${s}${RESET}`,
+      bold: painter(BOLD),
+      dim: painter(DIM),
+      italic: painter(ITALIC),
       reset: RESET,
     };
   }
 
-  // truecolor
+  // truecolor (dark default)
   return {
     text: identity,
     textMuted: painter(tc(107, 114, 128)),
@@ -148,11 +232,24 @@ export function buildTheme(level?: ColorLevel): Theme {
     diffAdded: painter(tc(34, 197, 94)),
     diffRemoved: painter(tc(239, 68, 68)),
     diffContext: painter(tc(107, 114, 128)),
-    bold: (s) => `${BOLD}${s}${RESET}`,
-    dim: (s) => `${DIM}${s}${RESET}`,
-    italic: (s) => `${ITALIC}${s}${RESET}`,
+    bold: painter(BOLD),
+    dim: painter(DIM),
+    italic: painter(ITALIC),
     reset: RESET,
   };
 }
 
+let activeThemeName: ThemePreset = detectColorLevel() === "no-color" ? "no-color" : "dark";
 export const theme: Theme = buildTheme();
+
+export function getActiveThemeName(): ThemePreset {
+  return activeThemeName;
+}
+
+/** Mutate the shared `theme` object in place so all modules see live preset switches. */
+export function setActiveTheme(preset: ThemePreset): ThemePreset {
+  const next = buildTheme(preset === "no-color" ? "no-color" : detectColorLevel(), preset);
+  Object.assign(theme, next);
+  activeThemeName = preset;
+  return activeThemeName;
+}

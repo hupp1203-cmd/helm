@@ -1,3 +1,4 @@
+import * as os from "node:os";
 import * as path from "node:path";
 import type { WorkspaceGuard } from "./workspace-guard.js";
 
@@ -9,13 +10,23 @@ interface DangerPattern {
 }
 
 const DANGEROUS_PATTERNS: DangerPattern[] = [
-  { pattern: /\brm\s+.*(-[a-z]*r|--recursive)/i, description: "recursive delete (rm -rf)" },
+  {
+    pattern: /\brm\b[\s\S]*?(?:^|\s)(?:-[a-zA-Z]*r[a-zA-Z]*|--recursive)(?:\s|$)/i,
+    description: "recursive delete (rm -rf)",
+  },
   { pattern: /\bsudo\b/i, description: "privilege escalation (sudo)" },
   { pattern: /\bchmod\s+[0-7]*7/i, description: "world-writable permissions" },
-  { pattern: /\b(curl|wget)\s+.*\|\s*(ba)?sh\b/i, description: "pipe to shell" },
+  {
+    pattern: /\b(curl|wget)\b[\s\S]*?\|\s*(?:\/(?:usr\/)?bin\/)?(?:ba|z|da|k)?sh\b/i,
+    description: "pipe to shell",
+  },
+  {
+    pattern: /\b(curl|wget)\b[\s\S]*?\|\s*(?:\/(?:usr\/)?(?:local\/)?bin\/)?node\b/i,
+    description: "pipe to shell/node",
+  },
   { pattern: /[>|]\s*\/dev\/(sd|hd|nvme|md|dm|loop)/i, description: "write to block device" },
   { pattern: /\bmkfs\b/i, description: "filesystem creation (mkfs)" },
-  { pattern: /\bdd\s+if=/i, description: "disk operation (dd)" },
+  { pattern: /\bdd\b[\s\S]*?\b(?:if|of)=/i, description: "disk operation (dd)" },
   { pattern: /:\s*\(\s*\)\s*\{/, description: "fork bomb pattern" },
   { pattern: /\b(shutdown|reboot|halt|poweroff|init\s+[06])\b/i, description: "system shutdown/reboot" },
   { pattern: /\b(systemctl|sysctl)\b/i, description: "system control" },
@@ -24,6 +35,14 @@ const DANGEROUS_PATTERNS: DangerPattern[] = [
   { pattern: /\bchgrp\b/i, description: "group ownership change" },
   { pattern: /\b(iptables|nftables|ufw)\b/i, description: "firewall modification" },
   { pattern: /\b(mount|umount)\b/i, description: "filesystem mount/unmount" },
+  {
+    pattern: /\bfind\b[\s\S]*?(?:^|\s)(?:-exec|-execdir|-ok|-okdir|-delete)(?:\s|$)/i,
+    description: "destructive or exec find action",
+  },
+  {
+    pattern: /\bnode\b[\s\S]*?(?:^|\s)(?:-e|--eval|-p|--print)(?:\s|$|=)/i,
+    description: "inline node code execution",
+  },
 ];
 
 // ── Allowed commands ────────────────────────────────────────────────────────
@@ -37,30 +56,279 @@ const ALLOWED_COMMANDS = new Set([
   "node", "npm", "pnpm", "git", "tsc", "vitest", "npx",
 ]);
 
-// ── Path extraction ─────────────────────────────────────────────────────────
+const SYSTEM_BIN_DIRS = new Set(["/bin", "/usr/bin", "/usr/local/bin"]);
 
-const SUSPICIOUS_PATH_RE = /(?:^|\s)(\/\S+|~\/\S+|\S*\.\.\/\S*)/g;
+// ── Quote-aware shell scanning ──────────────────────────────────────────────
 
-// ── Command extraction ──────────────────────────────────────────────────────
+interface ScanResult {
+  segments: string[];
+  hasPipe: boolean;
+  hasChain: boolean;
+  hasRedirect: boolean;
+  hasCommandSubstitution: boolean;
+}
 
-/** Extract base command names from a potentially compound command string. */
-function extractBaseCommands(command: string): string[] {
-  const segments = command.split(/\||&&|\|\||;/);
-  const commands: string[] = [];
+/**
+ * Scan and split a command string on shell separators ONLY outside quotes.
+ * Also detects unquoted command/process substitutions (except inside single quotes).
+ */
+function scanCommand(command: string): ScanResult {
+  const segments: string[] = [];
+  let current = "";
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  let hasPipe = false;
+  let hasChain = false;
+  let hasRedirect = false;
+  let hasCommandSubstitution = false;
 
-  for (const seg of segments) {
-    const trimmed = seg.trim();
-    if (!trimmed) continue;
+  const pushSegment = () => {
+    const trimmed = current.trim();
+    if (trimmed) segments.push(trimmed);
+    current = "";
+  };
 
-    // Skip env var assignments (FOO=bar, KEY=value)
-    const words = trimmed.split(/\s+/).filter((w) => w.length > 0 && !w.includes("="));
-    if (words.length > 0) {
-      const base = path.basename(words[0]);
-      commands.push(base);
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    const next = command[i + 1];
+
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+
+    if (inSingle) {
+      current += ch;
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+
+    if (ch === "\\") {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+
+    // Backticks and $(...) execute inside double quotes as well as unquoted
+    if (ch === "`") {
+      hasCommandSubstitution = true;
+    } else if (ch === "$" && next === "(") {
+      hasCommandSubstitution = true;
+    }
+
+    if (inDouble) {
+      current += ch;
+      if (ch === '"') inDouble = false;
+      continue;
+    }
+
+    if (ch === "'") {
+      inSingle = true;
+      current += ch;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      current += ch;
+      continue;
+    }
+
+    if ((ch === "<" || ch === ">") && next === "(") {
+      hasCommandSubstitution = true;
+    }
+
+    if (ch === "&" && next === "&") {
+      hasChain = true;
+      pushSegment();
+      i++;
+      continue;
+    }
+    if (ch === "|" && next === "|") {
+      hasChain = true;
+      pushSegment();
+      i++;
+      continue;
+    }
+    if (ch === "|") {
+      hasPipe = true;
+      pushSegment();
+      continue;
+    }
+    if (ch === ";" || ch === "\n" || ch === "\r") {
+      if (ch === ";") hasChain = true;
+      pushSegment();
+      continue;
+    }
+    if (ch === "&") {
+      // Allow fd redirection like 2>&1 or >&2 without splitting
+      const prev = command[i - 1];
+      if (prev === ">" || next === ">") {
+        current += ch;
+        continue;
+      }
+      hasChain = true;
+      pushSegment();
+      continue;
+    }
+    if (ch === ">" || ch === "<") {
+      hasRedirect = true;
+    }
+
+    current += ch;
+  }
+
+  pushSegment();
+
+  return { segments, hasPipe, hasChain, hasRedirect, hasCommandSubstitution };
+}
+
+/**
+ * Split a single command segment into tokens, preserving quote boundaries so
+ * quoted paths like "/etc/passwd" are unquoted accurately for validation.
+ */
+function tokenizeSegment(segment: string): Array<{ value: string; wasSingleQuoted: boolean }> {
+  const tokens: Array<{ value: string; wasSingleQuoted: boolean }> = [];
+  let current = "";
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  let hasToken = false;
+  let wasSingleQuoted = false;
+
+  const flush = () => {
+    if (hasToken) {
+      tokens.push({ value: current, wasSingleQuoted });
+      current = "";
+      hasToken = false;
+      wasSingleQuoted = false;
+    }
+  };
+
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]!;
+    if (escaped) {
+      current += ch;
+      hasToken = true;
+      escaped = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+      } else {
+        current += ch;
+      }
+      hasToken = true;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      hasToken = true;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') {
+        inDouble = false;
+      } else {
+        current += ch;
+      }
+      hasToken = true;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      wasSingleQuoted = true;
+      hasToken = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      flush();
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+  flush();
+  return tokens;
+}
+
+const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+function isSuspiciousPath(candidate: string): boolean {
+  if (!candidate) return false;
+  if (candidate === ".." || candidate === "~") return true;
+  if (candidate.startsWith("/") || candidate.startsWith("~/") || /^~[A-Za-z0-9._-]+/.test(candidate)) {
+    return true;
+  }
+  if (candidate.includes("../") || candidate.endsWith("/..")) return true;
+  if (candidate.startsWith("$HOME") || candidate.startsWith("${HOME}")) return true;
+  return false;
+}
+
+function expandHome(p: string): { path: string; unknownUser?: boolean } {
+  if (p === "~") {
+    return { path: os.homedir() };
+  }
+  if (p.startsWith("~/")) {
+    return { path: path.join(os.homedir(), p.slice(2)) };
+  }
+  if (/^~[A-Za-z0-9._-]+/.test(p)) {
+    return { path: p, unknownUser: true };
+  }
+  if (p === "$HOME" || p === "${HOME}") {
+    return { path: os.homedir() };
+  }
+  if (p.startsWith("$HOME/")) {
+    return { path: path.join(os.homedir(), p.slice("$HOME/".length)) };
+  }
+  if (p.startsWith("${HOME}/")) {
+    return { path: path.join(os.homedir(), p.slice("${HOME}/".length)) };
+  }
+  return { path: p };
+}
+
+function extractCandidatePaths(token: string): string[] {
+  const candidates: string[] = [];
+
+  // Strip redirection prefixes like 2>/path, >>/path, >/path, </path
+  const redirStripped = token.replace(/^\d*(?:>>?|<)/, "");
+  if (redirStripped !== token && redirStripped) {
+    candidates.push(redirStripped);
+  }
+
+  // Extract values attached via = (e.g., --file=/etc/passwd)
+  const eqIdx = token.indexOf("=");
+  if (eqIdx > 0 && eqIdx < token.length - 1) {
+    const val = token.slice(eqIdx + 1);
+    if (isSuspiciousPath(val)) {
+      candidates.push(val);
     }
   }
 
-  return commands;
+  // Short flags with attached paths (e.g., -C/etc)
+  const shortFlagMatch = token.match(/^-[A-Za-z](\/.*|~.*|\.\.\/.*)$/);
+  if (shortFlagMatch && shortFlagMatch[1]) {
+    candidates.push(shortFlagMatch[1]);
+  }
+
+  // Redirection attached without space in the middle of a token (e.g., echo>/tmp/pwn)
+  const inlineRedir = token.match(/(?:>>?|<)(\S+)/);
+  if (inlineRedir && inlineRedir[1]) {
+    candidates.push(inlineRedir[1]);
+  }
+
+  if (isSuspiciousPath(token)) {
+    candidates.push(token);
+  }
+
+  return candidates;
 }
 
 // ── Result type ─────────────────────────────────────────────────────────────
@@ -76,10 +344,21 @@ export interface BashSafetyResult {
 export class BashSafety {
   constructor(private guard: WorkspaceGuard) {}
 
-  check(command: string): BashSafetyResult {
+  check(command: string, cwd?: string): BashSafetyResult {
     const warnings: string[] = [];
+    const baseDir = cwd ? path.resolve(this.guard.root, cwd) : this.guard.root;
 
-    // 1. Check dangerous patterns against the full command string
+    // 1. Scan quotes, separators, and command/process substitutions
+    const scanned = scanCommand(command);
+    if (scanned.hasCommandSubstitution) {
+      return {
+        safe: false,
+        reason: "command contains dangerous pattern: command/process substitution",
+        warnings,
+      };
+    }
+
+    // 2. Check dangerous patterns against the full command string
     for (const { pattern, description } of DANGEROUS_PATTERNS) {
       if (pattern.test(command)) {
         return {
@@ -90,25 +369,7 @@ export class BashSafety {
       }
     }
 
-    // 2. Extract and validate suspicious file paths
-    let match;
-    SUSPICIOUS_PATH_RE.lastIndex = 0;
-    while ((match = SUSPICIOUS_PATH_RE.exec(command)) !== null) {
-      const suspectPath = match[1].trim();
-      try {
-        this.guard.validate(suspectPath);
-      } catch {
-        return {
-          safe: false,
-          reason: `command references path outside workspace: "${suspectPath}"`,
-          warnings,
-        };
-      }
-    }
-
-    // 3. Extract base commands and check against allowlist
-    const baseCommands = extractBaseCommands(command);
-    if (baseCommands.length === 0) {
+    if (scanned.segments.length === 0) {
       return {
         safe: false,
         reason: "could not determine the command to execute",
@@ -116,25 +377,89 @@ export class BashSafety {
       };
     }
 
-    for (const cmd of baseCommands) {
-      if (!ALLOWED_COMMANDS.has(cmd)) {
-        // Check if it's one of our "always allow" patterns — but if not, default deny
+    // 3. Validate each segment's command token and referenced paths
+    for (const seg of scanned.segments) {
+      const tokens = tokenizeSegment(seg);
+      if (tokens.length === 0) continue;
+
+      // Find the command token by skipping leading VAR=val env assignments
+      let cmdIdx = 0;
+      while (cmdIdx < tokens.length && ENV_ASSIGN_RE.test(tokens[cmdIdx]!.value)) {
+        cmdIdx++;
+      }
+
+      if (cmdIdx >= tokens.length) {
         return {
           safe: false,
-          reason: `command "${cmd}" is not in the allowlist. Unknown commands are denied by default.`,
+          reason: "could not determine the command to execute",
           warnings,
         };
+      }
+
+      const cmdToken = tokens[cmdIdx]!.value;
+      // Reject path-qualified binaries (e.g. ./ls, ../echo, /tmp/ls) unless
+      // from a standard system binary directory.
+      if (cmdToken.includes("/")) {
+        const dir = path.posix.dirname(cmdToken);
+        const base = path.posix.basename(cmdToken);
+        if (!SYSTEM_BIN_DIRS.has(dir) || !ALLOWED_COMMANDS.has(base)) {
+          return {
+            safe: false,
+            reason: `command "${cmdToken}" is not allowed (custom binary paths are denied)`,
+            warnings,
+          };
+        }
+      } else if (!ALLOWED_COMMANDS.has(cmdToken)) {
+        return {
+          safe: false,
+          reason: `command "${cmdToken}" is not in the allowlist. Unknown commands are denied by default.`,
+          warnings,
+        };
+      }
+
+      // Validate all candidate paths across all tokens in the segment
+      for (let i = 0; i < tokens.length; i++) {
+        const tok = tokens[i]!;
+        const candidates = extractCandidatePaths(tok.value);
+        for (const rawCandidate of candidates) {
+          if (tok.wasSingleQuoted && (rawCandidate.startsWith("$HOME") || rawCandidate.startsWith("${HOME}"))) {
+            continue;
+          }
+          // Skip URLs (http://, https://) and redirect fd targets like &1
+          if (/^https?:\/\//i.test(rawCandidate) || /^&\d+$/.test(rawCandidate)) {
+            continue;
+          }
+          // Skip regex/glob-only non-path tokens that start with .. unless containing slash or exact ".."
+          const expanded = expandHome(rawCandidate);
+          if (expanded.unknownUser) {
+            return {
+              safe: false,
+              reason: `command references path outside workspace: "${rawCandidate}"`,
+              warnings,
+            };
+          }
+          const resolved = path.resolve(baseDir, expanded.path);
+          try {
+            this.guard.validate(resolved);
+          } catch {
+            return {
+              safe: false,
+              reason: `command references path outside workspace: "${rawCandidate}"`,
+              warnings,
+            };
+          }
+        }
       }
     }
 
     // 4. Warn about shell features for awareness
-    if (command.includes("|")) {
+    if (scanned.hasPipe) {
       warnings.push("command uses pipes");
     }
-    if (command.includes("&&") || command.includes("||")) {
+    if (scanned.hasChain) {
       warnings.push("command chains multiple sub-commands");
     }
-    if (command.includes(">") || command.includes(">>")) {
+    if (scanned.hasRedirect) {
       warnings.push("command redirects output to a file");
     }
 

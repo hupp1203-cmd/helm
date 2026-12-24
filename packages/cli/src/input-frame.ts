@@ -62,6 +62,12 @@ export class InputFrame {
     this.paintBottom();
   }
 
+  resume(): void {
+    if (!process.stdout.isTTY) return;
+    this.active = true;
+    this.paintBottom();
+  }
+
   /**
    * Re-draw the top rule after a paste collapse.
    * Call this after clearing the paste overflow rows but BEFORE _refreshLine,

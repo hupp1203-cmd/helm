@@ -4,9 +4,34 @@ import type { Tool } from "@helm/core";
 import { RiskLevel } from "@helm/core";
 import { WorkspaceGuard } from "./workspace-guard.js";
 
-// ── Helpers ───────────────────────────────────────────────────────────────
+// ── Constants & Helpers ───────────────────────────────────────────────────
 
 const BINARY_CHECK_BYTES = 4096;
+const MAX_READ_BYTES = 5 * 1024 * 1024; // 5 MB
+const MAX_GREP_FILE_BYTES = 2 * 1024 * 1024; // 2 MB
+const MAX_GLOB_DEPTH = 32;
+const MAX_GLOB_RESULTS = 5000;
+const DEFAULT_IGNORED_DIRS = new Set([".git", "node_modules"]);
+const GREP_IGNORED_DIRS = new Set([".git", "node_modules", "dist"]);
+
+function makeAbortError(signal?: AbortSignal): Error {
+  const reason = signal?.reason;
+  const message =
+    typeof reason === "string" && reason.length > 0
+      ? reason
+      : reason instanceof Error && reason.message.length > 0
+        ? reason.message
+        : "The operation was aborted";
+  const err = new Error(message);
+  err.name = "AbortError";
+  return err;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw makeAbortError(signal);
+  }
+}
 
 function isBinary(filePath: string): boolean {
   const buf = Buffer.alloc(BINARY_CHECK_BYTES);
@@ -25,49 +50,40 @@ function isBinary(filePath: string): boolean {
 function formatDirEntry(
   entry: fs.Dirent,
   dirPath: string,
-): Array<{ name: string; type: "file" | "directory" | "symlink"; size: number }> {
-  const results: Array<{
-    name: string;
-    type: "file" | "directory" | "symlink";
-    size: number;
-  }> = [];
-
+): { name: string; type: "file" | "directory" | "symlink"; size: number } {
   try {
     if (entry.isSymbolicLink()) {
-      results.push({ name: entry.name, type: "symlink", size: 0 });
+      return { name: entry.name, type: "symlink", size: 0 };
     } else if (entry.isDirectory()) {
-      results.push({ name: entry.name, type: "directory", size: 0 });
+      return { name: entry.name, type: "directory", size: 0 };
     } else if (entry.isFile()) {
       const stat = fs.statSync(path.join(dirPath, entry.name));
-      results.push({ name: entry.name, type: "file", size: stat.size });
+      return { name: entry.name, type: "file", size: stat.size };
     }
   } catch {
-    results.push({ name: entry.name, type: "file", size: 0 });
+    return { name: entry.name, type: "file", size: 0 };
   }
-
-  return results;
+  return { name: entry.name, type: "file", size: 0 };
 }
 
 // ── Glob ──────────────────────────────────────────────────────────────────
 
 function matchGlob(pattern: string, entryName: string): boolean {
-  // Simple glob: support *, **, ? and character classes [abc]
   return minimatch(entryName, pattern);
 }
 
 function minimatch(name: string, pattern: string): boolean {
-  // Translate glob pattern to regex
+  // Collapse consecutive "**" runs to avoid nested wildcard ReDoS
+  const collapsed = pattern.replace(/\*{2,}/g, "**");
   let regexStr = "";
   let i = 0;
-  while (i < pattern.length) {
-    const ch = pattern[i];
+  while (i < collapsed.length) {
+    const ch = collapsed[i]!;
     if (ch === "*") {
-      if (pattern[i + 1] === "*") {
-        // ** matches everything including path separators
+      if (collapsed[i + 1] === "*") {
         regexStr += ".*";
         i += 2;
-        // skip trailing /
-        if (pattern[i] === "/") i++;
+        if (collapsed[i] === "/") i++;
       } else {
         regexStr += "[^/]*";
         i++;
@@ -76,12 +92,16 @@ function minimatch(name: string, pattern: string): boolean {
       regexStr += "[^/]";
       i++;
     } else if (ch === "[") {
-      const end = pattern.indexOf("]", i);
+      const end = collapsed.indexOf("]", i + 1);
       if (end === -1) {
         regexStr += "\\[";
         i++;
       } else {
-        regexStr += pattern.slice(i, end + 1);
+        let cls = collapsed.slice(i + 1, end);
+        if (cls.startsWith("!")) {
+          cls = "^" + cls.slice(1);
+        }
+        regexStr += `[${cls}]`;
         i = end + 1;
       }
     } else if ("(){}^$|.+\\".includes(ch)) {
@@ -92,70 +112,175 @@ function minimatch(name: string, pattern: string): boolean {
       i++;
     }
   }
-  return new RegExp(`^${regexStr}$`).test(name);
+  try {
+    return new RegExp(`^${regexStr}$`).test(name);
+  } catch {
+    return false;
+  }
+}
+
+interface GlobContext {
+  guard: WorkspaceGuard;
+  visitedDirs: Set<string>;
+  results: Set<string>;
+  ignoredDirs: Set<string>;
+  signal?: AbortSignal;
 }
 
 function globWalk(
   baseDir: string,
   segments: string[],
-): string[] {
-  const results: string[] = [];
+  depth: number,
+  ctx: GlobContext,
+): void {
+  throwIfAborted(ctx.signal);
+  if (depth > MAX_GLOB_DEPTH || ctx.results.size >= MAX_GLOB_RESULTS) {
+    return;
+  }
+
+  let realDir: string;
+  try {
+    realDir = fs.realpathSync(baseDir);
+    ctx.guard.validate(baseDir);
+  } catch {
+    return;
+  }
+
+  // Only guard against revisiting when traversing recursively ("**" patterns).
+  const isRecursive = segments[0] === "**";
+  const visitKey = `${realDir}|${segments.join("/")}`;
+  if (ctx.visitedDirs.has(visitKey)) {
+    return;
+  }
+  ctx.visitedDirs.add(visitKey);
 
   if (segments.length === 0) {
-    return [baseDir];
+    ctx.results.add(baseDir);
+    return;
   }
 
   const [head, ...tail] = segments;
 
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(baseDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+
   if (head === "**") {
-    // Match everything recursively
-    results.push(...globWalk(baseDir, tail));
-    try {
-      const entries = fs.readdirSync(baseDir, { withFileTypes: true });
+    // When "**" is the last segment, match regular files AND directories here,
+    // and recurse into subdirectories.
+    if (tail.length === 0) {
       for (const entry of entries) {
+        if (ctx.results.size >= MAX_GLOB_RESULTS) break;
+        throwIfAborted(ctx.signal);
+        if (ctx.ignoredDirs.has(entry.name)) continue;
+        const fullPath = path.join(baseDir, entry.name);
+        try {
+          ctx.guard.validate(fullPath);
+        } catch {
+          continue;
+        }
+        ctx.results.add(fullPath);
         if (entry.isDirectory() || entry.isSymbolicLink()) {
           try {
-            const subPath = path.join(baseDir, entry.name);
-            results.push(...globWalk(subPath, segments));
+            const stat = fs.statSync(fullPath);
+            if (stat.isDirectory()) {
+              globWalk(fullPath, segments, depth + 1, ctx);
+            }
           } catch {
-            // skip inaccessible
+            // skip broken symlink or inaccessible dir
           }
         }
       }
-    } catch {
-      // skip
+      return;
     }
-    return results;
+
+    // Zero-segment match for "**"
+    globWalk(baseDir, tail, depth, ctx);
+
+    // One-or-more segment match
+    for (const entry of entries) {
+      if (ctx.results.size >= MAX_GLOB_RESULTS) break;
+      throwIfAborted(ctx.signal);
+      if (ctx.ignoredDirs.has(entry.name)) continue;
+      if (entry.isDirectory() || entry.isSymbolicLink()) {
+        const subPath = path.join(baseDir, entry.name);
+        try {
+          ctx.guard.validate(subPath);
+          const stat = fs.statSync(subPath);
+          if (stat.isDirectory()) {
+            globWalk(subPath, segments, depth + 1, ctx);
+          }
+        } catch {
+          // skip escaping symlink or inaccessible entry
+        }
+      }
+    }
+    return;
   }
 
   // Match current level
-  try {
-    const entries = fs.readdirSync(baseDir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (matchGlob(head, entry.name)) {
-        if (tail.length === 0) {
-          results.push(path.join(baseDir, entry.name));
-        } else if (entry.isDirectory() || entry.isSymbolicLink()) {
-          try {
-            const subPath = path.join(baseDir, entry.name);
-            results.push(...globWalk(subPath, tail));
-          } catch {
-            // skip
+  for (const entry of entries) {
+    if (ctx.results.size >= MAX_GLOB_RESULTS) break;
+    throwIfAborted(ctx.signal);
+    if (isRecursive && ctx.ignoredDirs.has(entry.name)) continue;
+    if (matchGlob(head, entry.name)) {
+      const fullPath = path.join(baseDir, entry.name);
+      try {
+        ctx.guard.validate(fullPath);
+      } catch {
+        continue;
+      }
+      if (tail.length === 0) {
+        ctx.results.add(fullPath);
+      } else if (entry.isDirectory() || entry.isSymbolicLink()) {
+        if (ctx.ignoredDirs.has(entry.name)) continue;
+        try {
+          const stat = fs.statSync(fullPath);
+          if (stat.isDirectory()) {
+            globWalk(fullPath, tail, depth + 1, ctx);
           }
+        } catch {
+          // skip inaccessible
         }
       }
     }
-  } catch {
-    // skip
   }
-
-  return results;
 }
 
-function runGlob(pattern: string, baseDir: string): string[] {
-  const segments = pattern.split("/").filter((s): s is string => s.length > 0);
-  // Handle patterns without directory separators (simple filename match)
-  return globWalk(baseDir, segments.length > 0 ? segments : []);
+function runGlob(
+  pattern: string,
+  baseDir: string,
+  guard: WorkspaceGuard,
+  includeIgnored: boolean,
+  signal?: AbortSignal,
+): string[] {
+  const segments = pattern
+    .split("/")
+    .filter((s): s is string => s.length > 0)
+    // Collapse consecutive "**" segments to prevent exponential recursion
+    .filter((s, i, arr) => !(s === "**" && arr[i - 1] === "**"));
+
+  const ignoredDirs = new Set<string>();
+  if (!includeIgnored) {
+    for (const dir of DEFAULT_IGNORED_DIRS) {
+      if (!segments.includes(dir)) {
+        ignoredDirs.add(dir);
+      }
+    }
+  }
+
+  const ctx: GlobContext = {
+    guard,
+    visitedDirs: new Set(),
+    results: new Set(),
+    ignoredDirs,
+    signal,
+  };
+  globWalk(baseDir, segments.length > 0 ? segments : [], 0, ctx);
+  return [...ctx.results].sort();
 }
 
 // ── Tool factories ────────────────────────────────────────────────────────
@@ -185,9 +310,28 @@ export function createReadTool(opts: FileToolOptions): Tool {
       },
       required: ["filePath"],
     },
-    async execute(args: Record<string, unknown>): Promise<string> {
+    async execute(args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
+      throwIfAborted(signal);
       const rawPath = String(args.filePath ?? "");
       if (!rawPath) return "Error: filePath is required";
+
+      let offset = 0;
+      if (args.offset !== undefined) {
+        const parsed = Number(args.offset);
+        if (!Number.isInteger(parsed) || parsed < 1) {
+          return "Error: offset must be a positive integer";
+        }
+        offset = parsed - 1;
+      }
+
+      let limit: number | undefined;
+      if (args.limit !== undefined) {
+        const parsed = Number(args.limit);
+        if (!Number.isInteger(parsed) || parsed < 0) {
+          return "Error: limit must be a non-negative integer";
+        }
+        limit = parsed;
+      }
 
       let resolved: string;
       try {
@@ -201,30 +345,26 @@ export function createReadTool(opts: FileToolOptions): Tool {
         if (!stat.isFile()) {
           return `Error: "${rawPath}" is not a file`;
         }
-      } catch {
-        return `Error: file not found: "${rawPath}"`;
-      }
+        if (stat.size > MAX_READ_BYTES) {
+          return `Error: "${rawPath}" is too large (${stat.size} bytes, max ${MAX_READ_BYTES} bytes). Use grep or shell commands to inspect portions.`;
+        }
+        if (isBinary(resolved)) {
+          return `Error: "${rawPath}" appears to be a binary file and cannot be read`;
+        }
 
-      if (isBinary(resolved)) {
-        return `Error: "${rawPath}" appears to be a binary file and cannot be read`;
-      }
-
-      try {
         const content = fs.readFileSync(resolved, "utf-8");
+        if (content.length === 0) {
+          return JSON.stringify({
+            content: "",
+            totalLines: 0,
+            path: rawPath,
+          });
+        }
+
         const lines = content.split("\n");
         const totalLines = lines.length;
-
-        let offset = 0;
-        let limit = totalLines;
-
-        if (args.offset !== undefined) {
-          offset = Math.max(0, Number(args.offset) - 1);
-        }
-        if (args.limit !== undefined) {
-          limit = Number(args.limit);
-        }
-
-        const sliced = lines.slice(offset, offset + limit).join("\n");
+        const effectiveLimit = limit ?? totalLines;
+        const sliced = lines.slice(offset, offset + effectiveLimit).join("\n");
 
         return JSON.stringify({
           content: sliced,
@@ -232,6 +372,10 @@ export function createReadTool(opts: FileToolOptions): Tool {
           path: rawPath,
         });
       } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ENOENT") {
+          return `Error: file not found: "${rawPath}"`;
+        }
         return `Error: ${err instanceof Error ? err.message : String(err)}`;
       }
     },
@@ -251,11 +395,14 @@ export function createWriteTool(opts: FileToolOptions): Tool {
       },
       required: ["filePath", "content"],
     },
-    async execute(args: Record<string, unknown>): Promise<string> {
+    async execute(args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
+      throwIfAborted(signal);
       const rawPath = String(args.filePath ?? "");
-      const content = String(args.content ?? "");
-
       if (!rawPath) return "Error: filePath is required";
+      if (args.content === undefined || args.content === null) {
+        return "Error: content is required";
+      }
+      const content = String(args.content);
 
       let resolved: string;
       try {
@@ -307,14 +454,17 @@ export function createEditTool(opts: FileToolOptions): Tool {
       },
       required: ["filePath", "oldString", "newString"],
     },
-    async execute(args: Record<string, unknown>): Promise<string> {
+    async execute(args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
+      throwIfAborted(signal);
       const rawPath = String(args.filePath ?? "");
       const oldString = String(args.oldString ?? "");
-      const newString = String(args.newString ?? "");
-      const replaceAll = args.replaceAll === true;
-
       if (!rawPath) return "Error: filePath is required";
       if (!oldString) return "Error: oldString is required";
+      if (args.newString === undefined || args.newString === null) {
+        return "Error: newString is required";
+      }
+      const newString = String(args.newString);
+      const replaceAll = args.replaceAll === true;
 
       let resolved: string;
       try {
@@ -325,9 +475,20 @@ export function createEditTool(opts: FileToolOptions): Tool {
 
       let content: string;
       try {
+        const stat = fs.statSync(resolved);
+        if (!stat.isFile()) {
+          return `Error: "${rawPath}" is not a file`;
+        }
+        if (isBinary(resolved)) {
+          return `Error: "${rawPath}" appears to be a binary file and cannot be edited`;
+        }
         content = fs.readFileSync(resolved, "utf-8");
-      } catch {
-        return `Error: file not found: "${rawPath}"`;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ENOENT") {
+          return `Error: file not found: "${rawPath}"`;
+        }
+        return `Error: ${err instanceof Error ? err.message : String(err)}`;
       }
 
       if (!content.includes(oldString)) {
@@ -340,7 +501,8 @@ export function createEditTool(opts: FileToolOptions): Tool {
         return `Error: found ${count} matches for oldString in "${rawPath}". Use replaceAll: true to replace all, or make oldString more specific.`;
       }
 
-      const replaced = content.replaceAll(oldString, newString);
+      // Use replacer callback so `$&`, `$$`, `$'`, and `` $` `` stay literal
+      const replaced = content.replaceAll(oldString, () => newString);
 
       try {
         fs.writeFileSync(resolved, replaced, "utf-8");
@@ -370,7 +532,8 @@ export function createLsTool(opts: FileToolOptions): Tool {
         },
       },
     },
-    async execute(args: Record<string, unknown>): Promise<string> {
+    async execute(args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
+      throwIfAborted(signal);
       const rawPath =
         args.dirPath !== undefined ? String(args.dirPath) : ".";
 
@@ -392,7 +555,13 @@ export function createLsTool(opts: FileToolOptions): Tool {
 
       try {
         const entries = fs.readdirSync(resolved, { withFileTypes: true });
-        const results = entries.flatMap((e) => formatDirEntry(e, resolved));
+        const results = entries
+          .map((e) => formatDirEntry(e, resolved))
+          .sort((a, b) => {
+            if (a.type === "directory" && b.type !== "directory") return -1;
+            if (a.type !== "directory" && b.type === "directory") return 1;
+            return a.name.localeCompare(b.name);
+          });
         return JSON.stringify({ entries: results, path: rawPath });
       } catch (err) {
         return `Error: ${err instanceof Error ? err.message : String(err)}`;
@@ -409,18 +578,24 @@ export function createGlobTool(opts: FileToolOptions): Tool {
     parameters: {
       type: "object",
       properties: {
-        pattern: { type: "string", description: "Glob pattern (e.g., **​/*.ts)" },
+        pattern: { type: "string", description: "Glob pattern (e.g., **/*.ts)" },
         dirPath: {
           type: "string",
           description: "Directory to search from (defaults to workspace root)",
         },
+        includeIgnored: {
+          type: "boolean",
+          description: "Include .git and node_modules directories (default false)",
+        },
       },
       required: ["pattern"],
     },
-    async execute(args: Record<string, unknown>): Promise<string> {
+    async execute(args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
+      throwIfAborted(signal);
       const pattern = String(args.pattern ?? "");
       const rawDir =
         args.dirPath !== undefined ? String(args.dirPath) : ".";
+      const includeIgnored = args.includeIgnored === true;
 
       if (!pattern) return "Error: pattern is required";
 
@@ -432,19 +607,9 @@ export function createGlobTool(opts: FileToolOptions): Tool {
       }
 
       try {
-        const matches = runGlob(pattern, resolvedDir);
-        // Filter results to workspace
-        const safeMatches = matches.filter((m) => {
-          try {
-            opts.guard.validate(m);
-            return true;
-          } catch {
-            return false;
-          }
-        });
-        // Make paths relative to workspace root
-        const relativeMatches = safeMatches.map(
-          (m) => path.relative(opts.guard.root, m),
+        const matches = runGlob(pattern, resolvedDir, opts.guard, includeIgnored, signal);
+        const relativeMatches = matches.map((m) =>
+          path.relative(opts.guard.root, m),
         );
         return JSON.stringify({
           matches: relativeMatches,
@@ -452,8 +617,219 @@ export function createGlobTool(opts: FileToolOptions): Tool {
           count: relativeMatches.length,
         });
       } catch (err) {
+        if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+          throw err;
+        }
         return `Error: ${err instanceof Error ? err.message : String(err)}`;
       }
+    },
+  };
+}
+
+export interface GrepMatch {
+  file: string;
+  line: number;
+  text: string;
+  contextBefore?: string[];
+  contextAfter?: string[];
+}
+
+export function createGrepTool(opts: FileToolOptions): Tool {
+  return {
+    name: "grep",
+    description:
+      "Search for a regex or literal string across files in the workspace.",
+    riskLevel: RiskLevel.LOW,
+    parameters: {
+      type: "object",
+      properties: {
+        pattern: {
+          type: "string",
+          description: "Regular expression or literal string to search for",
+        },
+        dirPath: {
+          type: "string",
+          description: "Directory to search from (defaults to workspace root)",
+        },
+        glob: {
+          type: "string",
+          description: "Optional filename glob filter (e.g., *.ts)",
+        },
+        caseInsensitive: {
+          type: "boolean",
+          description: "Case-insensitive search (default false)",
+        },
+        literal: {
+          type: "boolean",
+          description: "Treat pattern as a literal string (default false)",
+        },
+        maxResults: {
+          type: "number",
+          description: "Maximum number of matches to return (default 100, max 500)",
+        },
+        contextLines: {
+          type: "number",
+          description: "Number of context lines before and after each match (default 0, max 5)",
+        },
+      },
+      required: ["pattern"],
+    },
+    async execute(args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
+      throwIfAborted(signal);
+      const pattern = String(args.pattern ?? "");
+      if (!pattern) return "Error: pattern is required";
+
+      const rawDir = args.dirPath !== undefined ? String(args.dirPath) : ".";
+      const fileGlob = args.glob !== undefined ? String(args.glob) : undefined;
+      const caseInsensitive = args.caseInsensitive === true;
+      const literal = args.literal === true;
+
+      let maxResults = 100;
+      if (args.maxResults !== undefined) {
+        const parsed = Number(args.maxResults);
+        if (!Number.isInteger(parsed) || parsed < 1) {
+          return "Error: maxResults must be a positive integer";
+        }
+        maxResults = Math.min(parsed, 500);
+      }
+
+      let contextLines = 0;
+      if (args.contextLines !== undefined) {
+        const parsed = Number(args.contextLines);
+        if (!Number.isInteger(parsed) || parsed < 0) {
+          return "Error: contextLines must be a non-negative integer";
+        }
+        contextLines = Math.min(parsed, 5);
+      }
+
+      let matcher: RegExp;
+      try {
+        const source = literal
+          ? pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+          : pattern;
+        matcher = new RegExp(source, caseInsensitive ? "i" : "");
+      } catch (err) {
+        return `Error: invalid regex pattern — ${err instanceof Error ? err.message : String(err)}`;
+      }
+
+      let resolvedDir: string;
+      try {
+        resolvedDir = opts.guard.validate(rawDir);
+      } catch (err) {
+        return `Error: ${err instanceof Error ? err.message : String(err)}`;
+      }
+
+      let rootStat: fs.Stats;
+      try {
+        rootStat = fs.statSync(resolvedDir);
+      } catch {
+        return `Error: path not found: "${rawDir}"`;
+      }
+
+      const matches: GrepMatch[] = [];
+      let truncated = false;
+      const visitedDirs = new Set<string>();
+
+      const searchFile = (filePath: string) => {
+        if (truncated) return;
+        throwIfAborted(signal);
+        try {
+          opts.guard.validate(filePath);
+          const stat = fs.statSync(filePath);
+          if (!stat.isFile() || stat.size > MAX_GREP_FILE_BYTES) return;
+          if (isBinary(filePath)) return;
+          const content = fs.readFileSync(filePath, "utf-8");
+          const lines = content.split("\n");
+          const relPath = path.relative(opts.guard.root, filePath);
+
+          for (let i = 0; i < lines.length; i++) {
+            if (matches.length >= maxResults) {
+              truncated = true;
+              return;
+            }
+            const line = lines[i]!;
+            if (matcher.test(line)) {
+              const entry: GrepMatch = {
+                file: relPath,
+                line: i + 1,
+                text: line,
+              };
+              if (contextLines > 0) {
+                entry.contextBefore = lines.slice(Math.max(0, i - contextLines), i);
+                entry.contextAfter = lines.slice(i + 1, Math.min(lines.length, i + 1 + contextLines));
+              }
+              matches.push(entry);
+            }
+          }
+        } catch (err) {
+          if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+            throw err;
+          }
+          // skip unreadable files
+        }
+      };
+
+      const walk = (dir: string, depth: number) => {
+        if (truncated || depth > MAX_GLOB_DEPTH) return;
+        throwIfAborted(signal);
+
+        let realDir: string;
+        try {
+          opts.guard.validate(dir);
+          realDir = fs.realpathSync(dir);
+        } catch {
+          return;
+        }
+        if (visitedDirs.has(realDir)) return;
+        visitedDirs.add(realDir);
+
+        let entries: fs.Dirent[];
+        try {
+          entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+            a.name.localeCompare(b.name),
+          );
+        } catch {
+          return;
+        }
+
+        for (const entry of entries) {
+          if (truncated) return;
+          throwIfAborted(signal);
+          if (GREP_IGNORED_DIRS.has(entry.name)) continue;
+
+          const fullPath = path.join(dir, entry.name);
+          try {
+            opts.guard.validate(fullPath);
+            const stat = fs.statSync(fullPath);
+            if (stat.isDirectory()) {
+              walk(fullPath, depth + 1);
+            } else if (stat.isFile()) {
+              if (fileGlob && !matchGlob(fileGlob, entry.name)) continue;
+              searchFile(fullPath);
+            }
+          } catch (err) {
+            if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+              throw err;
+            }
+            // skip inaccessible or escaping entries
+          }
+        }
+      };
+
+      if (rootStat.isFile()) {
+        searchFile(resolvedDir);
+      } else if (rootStat.isDirectory()) {
+        walk(resolvedDir, 0);
+      } else {
+        return `Error: "${rawDir}" is not a file or directory`;
+      }
+
+      return JSON.stringify({
+        pattern,
+        matches,
+        count: matches.length,
+        truncated,
+      });
     },
   };
 }
@@ -472,6 +848,7 @@ export function registerFileTools(
   toolRuntime.register(createEditTool(opts));
   toolRuntime.register(createLsTool(opts));
   toolRuntime.register(createGlobTool(opts));
+  toolRuntime.register(createGrepTool(opts));
 
   return guard;
 }
@@ -482,6 +859,7 @@ export const FILE_TOOL_RISK_LEVELS: Record<string, RiskLevel> = {
   read: RiskLevel.LOW,
   ls: RiskLevel.LOW,
   glob: RiskLevel.LOW,
+  grep: RiskLevel.LOW,
   write: RiskLevel.HIGH,
   edit: RiskLevel.HIGH,
 };

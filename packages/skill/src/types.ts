@@ -41,15 +41,18 @@ export interface ParsedSkillInput {
 export function parseSkillInput(raw: string): ParsedSkillInput {
   const trimmed = raw.trim();
   // Strip leading /
-  const withoutSlash = trimmed.startsWith("/") ? trimmed.slice(1) : trimmed;
-  // Split on first whitespace
-  const spaceIdx = withoutSlash.indexOf(" ");
-  if (spaceIdx === -1) {
+  const withoutSlash = (trimmed.startsWith("/") ? trimmed.slice(1) : trimmed).trimStart();
+  if (!withoutSlash) {
+    return { name: "", input: "" };
+  }
+  // Split on first whitespace character (space, tab, newline)
+  const match = /\s/.exec(withoutSlash);
+  if (!match || match.index === undefined) {
     return { name: withoutSlash.toLowerCase(), input: "" };
   }
   return {
-    name: withoutSlash.slice(0, spaceIdx).toLowerCase(),
-    input: withoutSlash.slice(spaceIdx + 1).trim(),
+    name: withoutSlash.slice(0, match.index).toLowerCase(),
+    input: withoutSlash.slice(match.index + 1).trim(),
   };
 }
 

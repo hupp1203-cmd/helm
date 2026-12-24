@@ -8,9 +8,26 @@ import type { McpServerConfig, McpHttpServerConfig, McpToolDef, McpToolContent, 
 import { McpError } from "./types.js";
 
 const DEFAULT_TIMEOUT_MS = 10_000;
+const MAX_TOOL_PAGES = 50;
+
+/** Expand `${VAR_NAME}` placeholders from `process.env`. */
+export function expandEnvVars(value: string): string {
+  return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_match, name: string) => {
+    return process.env[name] ?? "";
+  });
+}
+
+function expandRecord(rec?: Record<string, string>): Record<string, string> | undefined {
+  if (!rec) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(rec)) {
+    out[k] = expandEnvVars(v);
+  }
+  return out;
+}
 
 /**
- * Manages a single MCP server connection over stdio.
+ * Manages a single MCP server connection over stdio or HTTP.
  *
  * Lifecycle: connect → listTools → callTool (× N) → disconnect
  *
@@ -28,6 +45,7 @@ export class McpClient {
   readonly serverName: string;
   readonly timeoutMs: number;
   private connectPromise: Promise<void> | null = null;
+  private disconnected = false;
 
   constructor(config: McpServerConfig | McpHttpServerConfig) {
     this.serverName = config.name;
@@ -38,6 +56,16 @@ export class McpClient {
       { name: "helm", version: "0.0.0" },
       { capabilities: {} },
     );
+    this.attachClientHandlers();
+  }
+
+  private attachClientHandlers(): void {
+    this.client.onclose = () => {
+      this._available = false;
+    };
+    this.client.onerror = () => {
+      // Keep graceful degradation — errors surface via callTool results
+    };
   }
 
   /** True if the server is connected and responsive. */
@@ -70,14 +98,23 @@ export class McpClient {
     if (config.transport === "sse" || config.transport === "streamableHttp") {
       return this.connectHttp(config);
     }
-    // stdio (default): config is McpServerConfig at this point
+    if (config.transport !== undefined && config.transport !== "stdio") {
+      throw new McpError(
+        `unsupported MCP transport: "${String(config.transport)}"`,
+        this.serverName,
+      );
+    }
     if (this.connectPromise) return this.connectPromise;
+    if (this.transport) {
+      await this.disconnect();
+    }
 
     const stdioConfig = config as McpServerConfig;
     const transport = new StdioClientTransport({
       command: stdioConfig.command,
       args: stdioConfig.args ?? [],
-      env: stdioConfig.env as Record<string, string> | undefined,
+      env: expandRecord(stdioConfig.env as Record<string, string> | undefined),
+      stderr: "pipe",
     });
 
     this.connectPromise = this._connect(transport);
@@ -90,21 +127,33 @@ export class McpClient {
 
   /**
    * Connect to an MCP server over HTTP (SSE or Streamable HTTP).
-   *
-   * SSE (spec 2024-11-05):
-   *   Client → Server: HTTP POST to the endpoint URL
-   *   Server → Client: SSE event stream over GET
-   *
-   * Streamable HTTP (spec 2025-03-26+):
-   *   Both directions through a single HTTP endpoint.
-   *   Supports JSON-RPC batching, session management, and resumability.
    */
   async connectHttp(config: McpHttpServerConfig): Promise<void> {
     if (this.connectPromise) return this.connectPromise;
+    if (this.transport) {
+      await this.disconnect();
+    }
 
-    const url = new URL(config.url);
-    const requestInit: RequestInit | undefined = config.headers
-      ? { headers: config.headers as Record<string, string> }
+    let url: URL;
+    try {
+      url = new URL(config.url);
+    } catch (err) {
+      throw new McpError(
+        `invalid MCP server URL "${config.url}"`,
+        this.serverName,
+        err,
+      );
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      throw new McpError(
+        `unsupported URL protocol "${url.protocol}" (only http: and https: are allowed)`,
+        this.serverName,
+      );
+    }
+
+    const expandedHeaders = expandRecord(config.headers as Record<string, string> | undefined);
+    const requestInit: RequestInit | undefined = expandedHeaders
+      ? { headers: expandedHeaders }
       : undefined;
 
     const transport =
@@ -126,6 +175,9 @@ export class McpClient {
    */
   async connectTransport(transport: Transport): Promise<void> {
     if (this.connectPromise) return this.connectPromise;
+    if (this.transport) {
+      await this.disconnect();
+    }
     this.connectPromise = this._connect(transport);
     try {
       await this.connectPromise;
@@ -135,6 +187,7 @@ export class McpClient {
   }
 
   private async _connect(transport: Transport): Promise<void> {
+    this.disconnected = false;
     this.transport = transport;
 
     const timeout = this.timeoutMs;
@@ -150,22 +203,50 @@ export class McpClient {
         timeoutErr,
       );
 
-      const { tools } = await withTimeout(
-        this.client.listTools(),
-        timeout,
-        new McpError("tools/list timed out", this.serverName),
-      );
+      if (this.disconnected) {
+        try { await this.client.close(); } catch { /* best-effort */ }
+        this.transport = null;
+        this._available = false;
+        return;
+      }
 
-      this._tools = (tools ?? []).map((t) => ({
-        name: t.name,
-        description: t.description,
-        inputSchema: t.inputSchema as McpToolDef["inputSchema"],
-      }));
+      const caps = this.client.getServerCapabilities();
+      const discovered: McpToolDef[] = [];
+      if (!caps || caps.tools) {
+        let cursor: string | undefined;
+        for (let page = 0; page < MAX_TOOL_PAGES; page++) {
+          const resp = await withTimeout(
+            this.client.listTools(cursor ? { cursor } : undefined),
+            timeout,
+            new McpError("tools/list timed out", this.serverName),
+          );
+          for (const t of resp.tools ?? []) {
+            discovered.push({
+              name: t.name,
+              description: t.description,
+              inputSchema: (t.inputSchema ?? { type: "object", properties: {} }) as McpToolDef["inputSchema"],
+            });
+          }
+          if (!resp.nextCursor) break;
+          cursor = resp.nextCursor;
+        }
+      }
 
+      if (this.disconnected) {
+        try { await this.client.close(); } catch { /* best-effort */ }
+        this.transport = null;
+        this._available = false;
+        return;
+      }
+
+      this._tools = discovered;
       this._instructions = this.client.getInstructions() ?? undefined;
       this._available = true;
     } catch (err) {
+      try { await this.client.close(); } catch { /* best-effort */ }
       try { await transport.close(); } catch { /* best-effort */ }
+      this.transport = null;
+      this._available = false;
       if (err instanceof McpError) throw err;
       throw new McpError(
         err instanceof Error ? err.message : String(err),
@@ -183,6 +264,7 @@ export class McpClient {
   async callTool(
     name: string,
     args: Record<string, unknown>,
+    signal?: AbortSignal,
   ): Promise<McpToolResult> {
     if (!this.available) {
       return {
@@ -196,14 +278,22 @@ export class McpClient {
       };
     }
 
+    if (signal?.aborted) {
+      return {
+        content: [{ type: "text", text: "Error: aborted" }],
+        isError: true,
+      };
+    }
+
     try {
-      const result = await withTimeout(
+      const result = await withTimeoutAndAbort(
         this.client.callTool({ name, arguments: args }),
         this.timeoutMs,
         new McpError(
           `tools/call "${name}" timed out after ${this.timeoutMs}ms`,
           this.serverName,
         ),
+        signal,
       );
 
       return {
@@ -211,27 +301,16 @@ export class McpClient {
         isError: (result.isError as boolean | undefined) ?? false,
       };
     } catch (err) {
-      // Graceful degradation: mark unavailable on transport errors.
+      const msg = err instanceof Error ? err.message : String(err);
       if (
         err instanceof Error &&
-        (err.message.includes("transport") || err.message.includes("closed"))
+        /(transport|closed|not connected|epipe|econnrefused|fetch failed)/i.test(msg)
       ) {
         this._available = false;
       }
-      if (err instanceof McpError) {
-        this._available = false;
-        return {
-          content: [{ type: "text", text: `Error: ${err.message}` }],
-          isError: true,
-        };
-      }
+      const text = msg.startsWith("Error:") ? msg : `Error: ${msg}`;
       return {
-        content: [
-          {
-            type: "text",
-            text: `Error: ${err instanceof Error ? err.message : String(err)}`,
-          },
-        ],
+        content: [{ type: "text", text }],
         isError: true,
       };
     }
@@ -239,15 +318,18 @@ export class McpClient {
 
   /** Close the connection. Safe to call multiple times. */
   async disconnect(): Promise<void> {
+    this.disconnected = true;
     this._available = false;
     this._tools = [];
+    this._instructions = undefined;
     try {
       if (this.transport) {
         await this.client.close();
-        this.transport = null;
       }
     } catch {
       // Best-effort cleanup.
+    } finally {
+      this.transport = null;
     }
   }
 }
@@ -259,10 +341,39 @@ function withTimeout<T>(
   ms: number,
   error: Error,
 ): Promise<T> {
-  return Promise.race([
-    promise,
-    new Promise<never>((_, reject) =>
-      setTimeout(() => reject(error), ms),
-    ),
-  ]);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(error), ms);
+    timer.unref?.();
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+}
+
+function withTimeoutAndAbort<T>(
+  promise: Promise<T>,
+  ms: number,
+  timeoutError: Error,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) {
+    return withTimeout(promise, ms, timeoutError);
+  }
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<never>((_, reject) => {
+    if (signal.aborted) {
+      reject(new Error("aborted"));
+      return;
+    }
+    onAbort = () => reject(new Error("aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  return withTimeout(
+    Promise.race([promise, abortPromise]),
+    ms,
+    timeoutError,
+  ).finally(() => {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  });
 }

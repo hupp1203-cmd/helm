@@ -16,6 +16,9 @@ export class CharTokenCounter implements TokenCounter {
   readonly charsPerToken: number;
 
   constructor(charsPerToken: number = DEFAULT_CHARS_PER_TOKEN) {
+    if (!Number.isFinite(charsPerToken) || charsPerToken <= 0) {
+      throw new Error("charsPerToken must be a positive finite number");
+    }
     this.charsPerToken = charsPerToken;
   }
 
@@ -31,9 +34,13 @@ export class CharTokenCounter implements TokenCounter {
       total += this.countText(msg.content);
       if (msg.role === "assistant" && msg.toolCalls) {
         for (const tc of msg.toolCalls) {
+          total += this.countText(tc.id);
           total += this.countText(tc.name);
           total += this.countText(JSON.stringify(tc.args));
         }
+      }
+      if (msg.role === "tool" && msg.toolCallId) {
+        total += this.countText(msg.toolCallId);
       }
     }
     return total;

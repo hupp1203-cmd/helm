@@ -1,4 +1,4 @@
-import type { Message, Provider, ContextWindow } from "@helm/core";
+import type { Message, Provider } from "@helm/core";
 import type { TokenCounter } from "./token-counter.js";
 import { ContextBuilder } from "./context-builder.js";
 import type { Tool } from "@helm/core";
@@ -30,8 +30,10 @@ export interface CompactionOptions {
 export interface CompactionResult {
   /** The compacted message list. */
   messages: Message[];
-  /** Whether compaction actually reduced the message count. */
+  /** Whether compaction actually reduced size. */
   didCompact: boolean;
+  /** The strategy that actually produced the result (may differ on fallback). */
+  strategyUsed?: CompactionStrategy;
   /** Message count before compaction. */
   messageCountBefore: number;
   /** Message count after compaction. */
@@ -51,34 +53,49 @@ interface Turn {
 }
 
 /**
- * Split a flat message list into turns.
+ * Split a flat message list into leading system messages and turns.
  *
  * A turn is: an assistant message + all its tool result messages.
- * The initial user message (first message) is its own "turn".
+ * The initial user message (first non-system message) is its own "turn".
  * Each subsequent assistant message starts a new turn.
  */
-function splitIntoTurns(messages: Message[]): Turn[] {
-  if (messages.length === 0) return [];
+function splitIntoTurns(messages: Message[]): {
+  systemMessages: Message[];
+  turns: Turn[];
+} {
+  if (messages.length === 0) return { systemMessages: [], turns: [] };
+
+  const systemMessages: Message[] = [];
+  let startIdx = 0;
+  while (startIdx < messages.length && messages[startIdx]!.role === "system") {
+    systemMessages.push(messages[startIdx]!);
+    startIdx++;
+  }
 
   const turns: Turn[] = [];
   let currentTurn: Turn | null = null;
 
-  for (const msg of messages) {
+  for (let i = startIdx; i < messages.length; i++) {
+    const msg = messages[i]!;
     if (msg.role === "assistant") {
       // New assistant message starts a new turn
       currentTurn = { messages: [msg] };
       turns.push(currentTurn);
-    } else if (msg.role === "tool" && currentTurn) {
+    } else if (
+      msg.role === "tool" &&
+      currentTurn &&
+      currentTurn.messages[0]?.role === "assistant"
+    ) {
       // Tool result belongs to the current assistant turn
       currentTurn.messages.push(msg);
     } else {
-      // User message or any non-tool, non-assistant → its own turn
+      // User message or orphan non-assistant → its own turn
       currentTurn = { messages: [msg] };
       turns.push(currentTurn);
     }
   }
 
-  return turns;
+  return { systemMessages, turns };
 }
 
 /** Flatten turns back into a message list. */
@@ -96,6 +113,13 @@ function estimateTokens(
   const cb = new ContextBuilder(tokenCounter);
   const window = cb.build({ systemPrompt, messages, toolDefs });
   return window.estimatedTokens;
+}
+
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  return (
+    Boolean(signal?.aborted) ||
+    (err instanceof Error && err.name === "AbortError")
+  );
 }
 
 // ── Summary prompt ──────────────────────────────────────────────────────────
@@ -142,7 +166,11 @@ export class Compaction {
     this.strategy = options.strategy ?? "summarize";
     this.provider = options.provider;
     this.tokenCounter = options.tokenCounter;
-    this.keepRecentTurns = options.keepRecentTurns ?? 2;
+    const keepRecentTurns = options.keepRecentTurns ?? 2;
+    if (!Number.isInteger(keepRecentTurns) || keepRecentTurns < 1) {
+      throw new Error("keepRecentTurns must be an integer >= 1");
+    }
+    this.keepRecentTurns = keepRecentTurns;
     this.systemPrompt = options.systemPrompt ?? null;
 
     if (this.strategy === "summarize" && !this.provider) {
@@ -165,6 +193,12 @@ export class Compaction {
     tools: Tool[],
     signal?: AbortSignal,
   ): Promise<CompactionResult> {
+    if (signal?.aborted) {
+      const err = new Error("The operation was aborted");
+      err.name = "AbortError";
+      throw err;
+    }
+
     const toolDefs = tools.map((t) => ({
       name: t.name,
       description: t.description,
@@ -178,9 +212,8 @@ export class Compaction {
       this.systemPrompt,
     );
 
-    const turns = splitIntoTurns(messages);
+    const { systemMessages, turns } = splitIntoTurns(messages);
 
-    // If there aren't enough turns to bother compacting, skip
     // Need at least: initial user + keepRecentTurns + 1 to compact
     const minTurnsForCompaction = 1 + this.keepRecentTurns + 1;
     if (turns.length < minTurnsForCompaction) {
@@ -194,8 +227,8 @@ export class Compaction {
       };
     }
 
-    // Keep: initial user turn + most recent N turns
-    const userTurn = turns[0];
+    // Keep: leading system messages + initial user turn + most recent N turns
+    const userTurn = turns[0]!;
     const recentTurns = turns.slice(-this.keepRecentTurns);
     const middleTurns = turns.slice(1, -this.keepRecentTurns);
 
@@ -216,6 +249,7 @@ export class Compaction {
       if (this.strategy === "summarize" && this.provider) {
         return await this.summarizeCompact(
           messages,
+          systemMessages,
           middleMessages,
           userTurn,
           recentTurns,
@@ -224,26 +258,29 @@ export class Compaction {
           signal,
         );
       }
-      // truncate strategy
       return this.truncateCompact(
         messages,
+        systemMessages,
         userTurn,
         recentTurns,
         toolDefs,
         tokensBefore,
       );
-    } catch {
-      // Fallback: if summarize fails, try truncate
+    } catch (err) {
+      if (isAbortError(err, signal)) {
+        throw err;
+      }
+      // Fallback: if summarize fails, fall back to truncate
       if (this.strategy === "summarize") {
         return this.truncateCompact(
           messages,
+          systemMessages,
           userTurn,
           recentTurns,
           toolDefs,
           tokensBefore,
         );
       }
-      // Truncate shouldn't fail, but just in case
       return {
         messages,
         didCompact: false,
@@ -257,6 +294,7 @@ export class Compaction {
 
   private async summarizeCompact(
     originalMessages: Message[],
+    systemMessages: Message[],
     middleMessages: Message[],
     userTurn: Turn,
     recentTurns: Turn[],
@@ -269,6 +307,9 @@ export class Compaction {
     const provider = this.provider!;
     let summaryText: string;
 
+    // Clear tools before calling summarization so a shared provider doesn't
+    // waste tokens on tool schemas or emit tool calls instead of a summary.
+    provider.setTools?.([]);
     try {
       const response = await provider.send(
         [{ role: "user", content: summaryPrompt }],
@@ -276,9 +317,12 @@ export class Compaction {
       );
       summaryText =
         response.content || "[Compaction: unable to generate summary]";
-    } catch {
-      // Provider call failed — fall back to simple description
-      summaryText = `[Compacted ${middleMessages.length} messages from earlier conversation turns]`;
+    } catch (err) {
+      if (isAbortError(err, signal)) {
+        throw err;
+      }
+      // Provider call failed — rethrow so outer catch triggers truncate fallback
+      throw err;
     }
 
     const summaryMessage: Message = {
@@ -287,6 +331,7 @@ export class Compaction {
     };
 
     const compactedMessages = [
+      ...systemMessages,
       ...turnsToMessages([userTurn]),
       summaryMessage,
       ...turnsToMessages(recentTurns),
@@ -299,11 +344,15 @@ export class Compaction {
       this.systemPrompt,
     );
 
-    // Only apply compaction if it actually reduces size
-    if (compactedMessages.length >= originalMessages.length) {
+    // Only skip if neither tokens nor message count decreased
+    if (
+      tokensAfter >= tokensBefore &&
+      compactedMessages.length >= originalMessages.length
+    ) {
       return {
         messages: originalMessages,
         didCompact: false,
+        strategyUsed: "summarize",
         messageCountBefore: originalMessages.length,
         messageCountAfter: originalMessages.length,
         tokensEstimatedBefore: tokensBefore,
@@ -314,6 +363,7 @@ export class Compaction {
     return {
       messages: compactedMessages,
       didCompact: true,
+      strategyUsed: "summarize",
       messageCountBefore: originalMessages.length,
       messageCountAfter: compactedMessages.length,
       tokensEstimatedBefore: tokensBefore,
@@ -324,12 +374,14 @@ export class Compaction {
 
   private truncateCompact(
     originalMessages: Message[],
+    systemMessages: Message[],
     userTurn: Turn,
     recentTurns: Turn[],
     toolDefs: Array<{ name: string; description: string; parameters: Record<string, unknown> }>,
     tokensBefore: number,
   ): CompactionResult {
     const compactedMessages = [
+      ...systemMessages,
       ...turnsToMessages([userTurn]),
       {
         role: "user" as const,
@@ -345,10 +397,14 @@ export class Compaction {
       this.systemPrompt,
     );
 
-    if (compactedMessages.length >= originalMessages.length) {
+    if (
+      tokensAfter >= tokensBefore &&
+      compactedMessages.length >= originalMessages.length
+    ) {
       return {
         messages: originalMessages,
         didCompact: false,
+        strategyUsed: "truncate",
         messageCountBefore: originalMessages.length,
         messageCountAfter: originalMessages.length,
         tokensEstimatedBefore: tokensBefore,
@@ -359,6 +415,7 @@ export class Compaction {
     return {
       messages: compactedMessages,
       didCompact: true,
+      strategyUsed: "truncate",
       messageCountBefore: originalMessages.length,
       messageCountAfter: compactedMessages.length,
       tokensEstimatedBefore: tokensBefore,

@@ -17,51 +17,85 @@ interface EditorDeps {
   onStatusResume: () => void;
 }
 
+function parseEditorCommand(raw: string): { bin: string; args: string[] } {
+  const tokens: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = "";
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) tokens.push(cur);
+  return { bin: tokens[0] ?? "vi", args: tokens.slice(1) };
+}
+
 export function openExternalEditor(deps: EditorDeps): boolean {
-  const editorBin =
+  const rawEditor =
     process.env.VISUAL ?? process.env.EDITOR ?? (process.platform === "win32" ? "notepad" : "vi");
+  const { bin: editorBin, args: editorArgs } = parseEditorCommand(rawEditor);
 
   // 1. Pause TUI
   deps.frame.close();
   deps.onStatusPause();
   deps.rl.pause();
 
-  // 2. Write current buffer to tmp file
   const tmpDir = mkdtempSync(join(tmpdir(), "helm-edit-"));
   const tmpFile = join(tmpDir, "input.md");
-  writeFileSync(tmpFile, deps.rl.line, "utf-8");
+  const isTTY = Boolean(process.stdin.isTTY);
+  let content: string | null = null;
+  let ok = false;
 
-  // 3. Restore cooked mode so the editor gets a proper terminal
-  const isTTY = process.stdin.isTTY;
-  if (isTTY) {
-    try { process.stdin.setRawMode(false); } catch { /* ignore */ }
-  }
-
-  // 4. Run the editor synchronously (inherits stdio)
-  spawnSync(editorBin, [tmpFile], { stdio: "inherit" });
-
-  // 5. Re-enable raw mode
-  if (isTTY) {
-    try { process.stdin.setRawMode(true); } catch { /* ignore */ }
-  }
-
-  // 6. Read back the edited content
-  let content = "";
   try {
-    content = readFileSync(tmpFile, "utf-8");
-    unlinkSync(tmpFile);
-  } catch { /* ignore */ }
-  try { rmdirSync(tmpDir); } catch { /* ignore */ }
+    // 2. Write current buffer to tmp file
+    writeFileSync(tmpFile, deps.rl.line, "utf-8");
 
-  // 7. Put content back into readline buffer
-  deps.rl.line = content.replace(/\n$/, "");
-  deps.rl.cursor = deps.rl.line.length;
-  deps.rl._refreshLine();
+    // 3. Restore cooked mode so the editor gets a proper terminal
+    if (isTTY) {
+      try { process.stdin.setRawMode(false); } catch { /* ignore */ }
+    }
 
-  // 8. Resume TUI
-  deps.rl.resume();
-  deps.frame.repaint();
-  deps.onStatusResume();
+    // 4. Run the editor synchronously (inherits stdio)
+    const res = spawnSync(editorBin, [...editorArgs, tmpFile], { stdio: "inherit" });
+    ok = !res.error && res.status === 0;
 
-  return true;
+    // 5. Read back edited content on success
+    if (ok) {
+      try {
+        content = readFileSync(tmpFile, "utf-8");
+      } catch { /* ignore */ }
+    }
+  } finally {
+    // Clean up temp file/dir
+    try { unlinkSync(tmpFile); } catch { /* ignore */ }
+    try { rmdirSync(tmpDir); } catch { /* ignore */ }
+
+    // Re-enable raw mode before resuming readline
+    if (isTTY) {
+      try { process.stdin.setRawMode(true); } catch { /* ignore */ }
+    }
+
+    // Resume TUI and reopen InputFrame properly (repaint() is a no-op after close())
+    deps.rl.resume();
+    deps.onStatusResume();
+    deps.frame.open(() => deps.rl.prompt());
+    if (content !== null) {
+      deps.rl.line = content.replace(/\r?\n$/, "");
+      deps.rl.cursor = deps.rl.line.length;
+    }
+    deps.rl._refreshLine();
+  }
+
+  return ok;
 }

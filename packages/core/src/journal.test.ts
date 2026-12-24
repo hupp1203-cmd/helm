@@ -122,4 +122,52 @@ describe("JsonlJournal", () => {
     // Should not throw
     await journal.close();
   });
+
+  it("should create missing parent directories on open", async () => {
+    const nestedPath = join(tmpDir, "a", "b", "c", "run.jsonl");
+    const journal = new JsonlJournal(nestedPath);
+    await journal.open();
+    await journal.append({ type: "run:start", runId: "nested", timestamp: 1 });
+    await journal.close();
+
+    const contents = await readFile(nestedPath, "utf-8");
+    expect(JSON.parse(contents.trim()).runId).toBe("nested");
+  });
+
+  it("should serialize concurrent appends without corruption", async () => {
+    const journal = new JsonlJournal(filePath);
+    await journal.open();
+
+    const total = 50;
+    await Promise.all(
+      Array.from({ length: total }, (_, i) =>
+        journal.append({
+          type: "turn:start",
+          runId: "concurrent",
+          turnIndex: i,
+          timestamp: i,
+        }),
+      ),
+    );
+    await journal.close();
+
+    const lines = (await readFile(filePath, "utf-8")).trim().split("\n");
+    expect(lines).toHaveLength(total);
+    for (let i = 0; i < total; i++) {
+      const parsed = JSON.parse(lines[i]!);
+      expect(parsed.turnIndex).toBe(i);
+    }
+  });
+
+  it("should close prior handle when open() is called twice", async () => {
+    const journal = new JsonlJournal(filePath);
+    await journal.open();
+    await journal.append({ type: "run:start", runId: "r1", timestamp: 1 });
+    await journal.open();
+    await journal.append({ type: "run:end", runId: "r1", timestamp: 2, exitCode: 0 });
+    await journal.close();
+
+    const lines = (await readFile(filePath, "utf-8")).trim().split("\n");
+    expect(lines).toHaveLength(2);
+  });
 });

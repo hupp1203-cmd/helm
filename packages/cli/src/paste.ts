@@ -39,25 +39,29 @@ export function assemblePaste(
 }
 
 /** One-line on-screen stand-in for a collapsed multi-line paste. */
-export function pastePlaceholder(block: string): string {
+export function pastePlaceholder(block: string, id?: number): string {
   const n = block.split("\n").length;
-  return `[Pasted ${n} line${n === 1 ? "" : "s"}]`;
+  const label = `${n} line${n === 1 ? "" : "s"}`;
+  return id === undefined ? `[Pasted ${label}]` : `[Pasted #${id}: ${label}]`;
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /**
  * Expand every collapsed-paste placeholder in a submitted line back to its
- * real text. Handles placeholders mixed with text the user typed by hand, and
- * multiple pastes in one line.
+ * real text in a single pass so pasted text containing placeholder strings
+ * is never double-expanded.
  */
 export function expandPastes(
   line: string,
   blocks: ReadonlyMap<string, string>,
 ): string {
-  let out = line;
-  for (const [placeholder, text] of blocks) {
-    if (out.includes(placeholder)) out = out.split(placeholder).join(text);
-  }
-  return out;
+  if (blocks.size === 0) return line;
+  const keys = [...blocks.keys()].sort((a, b) => b.length - a.length);
+  const pattern = new RegExp(keys.map(escapeRegExp).join("|"), "g");
+  return line.replace(pattern, (match) => blocks.get(match) ?? match);
 }
 
 /**

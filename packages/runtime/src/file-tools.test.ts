@@ -434,7 +434,7 @@ describe("registerFileTools", () => {
       expect(tr.has("edit")).toBe(true);
       expect(tr.has("ls")).toBe(true);
       expect(tr.has("glob")).toBe(true);
-      expect(tr.list()).toHaveLength(5);
+      expect(tr.list()).toHaveLength(6);
     } finally {
       cleanup(dir);
     }
@@ -535,6 +535,114 @@ describe("registerFileTools", () => {
       });
       expect(result).toContain("permission denied");
       expect(result).toContain("no writes allowed");
+    } finally {
+      cleanup(dir);
+    }
+  });
+
+  it("edit preserves literal $&, $$, $', and $` replacement patterns", async () => {
+    const { dir, guard } = setupWorkspace();
+    try {
+      const file = path.join(dir, "dollars.txt");
+      fs.writeFileSync(file, "TOKEN = placeholder\n", "utf-8");
+      const tr = new ToolRuntime();
+      registerFileTools(tr, dir);
+
+      const res = await tr.execute("edit", {
+        filePath: "dollars.txt",
+        oldString: "placeholder",
+        newString: "$$ $& $' $`",
+      });
+      expect(JSON.parse(res).replaced).toBe(true);
+      expect(fs.readFileSync(file, "utf-8")).toBe("TOKEN = $$ $& $' $`\n");
+    } finally {
+      cleanup(dir);
+    }
+  });
+
+  it("write and edit require content/newString explicitly", async () => {
+    const { dir } = setupWorkspace();
+    try {
+      const file = path.join(dir, "existing.txt");
+      fs.writeFileSync(file, "keep me", "utf-8");
+      const tr = new ToolRuntime();
+      registerFileTools(tr, dir);
+
+      expect(await tr.execute("write", { filePath: "existing.txt" })).toContain("content is required");
+      expect(fs.readFileSync(file, "utf-8")).toBe("keep me");
+      expect(await tr.execute("edit", { filePath: "existing.txt", oldString: "keep" })).toContain("newString is required");
+      expect(fs.readFileSync(file, "utf-8")).toBe("keep me");
+    } finally {
+      cleanup(dir);
+    }
+  });
+
+  it("read validates offset/limit and handles empty files", async () => {
+    const { dir } = setupWorkspace();
+    try {
+      fs.writeFileSync(path.join(dir, "empty.txt"), "", "utf-8");
+      const tr = new ToolRuntime();
+      registerFileTools(tr, dir);
+
+      expect(JSON.parse(await tr.execute("read", { filePath: "empty.txt" })).totalLines).toBe(0);
+      expect(await tr.execute("read", { filePath: "empty.txt", offset: 0 })).toContain("positive integer");
+      expect(await tr.execute("read", { filePath: "empty.txt", limit: -1 })).toContain("non-negative integer");
+    } finally {
+      cleanup(dir);
+    }
+  });
+
+  it("glob ** matches regular files and survives circular symlinks", async () => {
+    const { dir } = setupWorkspace();
+    try {
+      fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+      fs.writeFileSync(path.join(dir, "root.ts"), "export const a = 1;");
+      fs.writeFileSync(path.join(dir, "src", "sub.ts"), "export const b = 2;");
+      fs.symlinkSync(dir, path.join(dir, "loop"));
+
+      const tr = new ToolRuntime();
+      registerFileTools(tr, dir);
+
+      const res = JSON.parse(await tr.execute("glob", { pattern: "**" }));
+      expect(res.matches).toContain("root.ts");
+      expect(res.matches).toContain(path.join("src", "sub.ts"));
+    } finally {
+      cleanup(dir);
+    }
+  });
+
+  it("grep searches regex and literal matches with glob and contextLines", async () => {
+    const { dir } = setupWorkspace();
+    try {
+      fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+      fs.writeFileSync(path.join(dir, "src", "a.ts"), "line1\nconst foo = 1;\nline3\n");
+      fs.writeFileSync(path.join(dir, "src", "b.md"), "const foo = ignored;\n");
+      fs.writeFileSync(path.join(dir, "src", "lit.ts"), "price is $10.00\n");
+
+      const tr = new ToolRuntime();
+      registerFileTools(tr, dir);
+
+      const regexRes = JSON.parse(await tr.execute("grep", {
+        pattern: "const\\s+FOO",
+        glob: "*.ts",
+        caseInsensitive: true,
+        contextLines: 1,
+      }));
+      expect(regexRes.count).toBe(1);
+      expect(regexRes.matches[0]).toMatchObject({
+        file: path.join("src", "a.ts"),
+        line: 2,
+        text: "const foo = 1;",
+        contextBefore: ["line1"],
+        contextAfter: ["line3"],
+      });
+
+      const litRes = JSON.parse(await tr.execute("grep", {
+        pattern: "$10.00",
+        literal: true,
+      }));
+      expect(litRes.count).toBe(1);
+      expect(litRes.matches[0].file).toBe(path.join("src", "lit.ts"));
     } finally {
       cleanup(dir);
     }

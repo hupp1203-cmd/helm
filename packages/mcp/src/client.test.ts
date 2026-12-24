@@ -795,3 +795,92 @@ describe("McpRegistry instructions", () => {
     expect(registry.instructions()).toBe("");
   });
 });
+
+// ── Hardening regressions ────────────────────────────────────────────────
+
+describe("MCP hardening", () => {
+  it("normaliseSchema handles union types, cycles, and nested keywords", async () => {
+    const { normaliseSchema } = await import("./schema.js");
+    const cyclic: Record<string, unknown> = {
+      type: ["null", "object"],
+      properties: {
+        count: { type: ["integer", "null"] },
+      },
+      anyOf: [{ type: "string" }, { type: "custom-type" }],
+      $defs: {
+        node: { type: "object", additionalProperties: { type: "boolean" } },
+      },
+    };
+    cyclic.properties = {
+      ...(cyclic.properties as Record<string, unknown>),
+      self: cyclic,
+    };
+
+    const norm = normaliseSchema(cyclic);
+    expect(norm.type).toBe("object");
+    expect((norm.properties as Record<string, Record<string, unknown>>).count.type).toBe("integer");
+    expect((norm.properties as Record<string, Record<string, unknown>>).self).toEqual({ type: "object" });
+    expect((norm.anyOf as Array<Record<string, unknown>>)[1].type).toBe("string");
+    expect(((norm.$defs as Record<string, Record<string, unknown>>).node.additionalProperties as Record<string, unknown>).type).toBe("boolean");
+  });
+
+  it("formatMcpContent avoids double 'Error: Error:' and hides raw base64 blobs", async () => {
+    const { formatMcpContent } = await import("./schema.js");
+    expect(formatMcpContent([{ type: "text", text: "Error: boom" }], true)).toBe("Error: boom");
+    expect(formatMcpContent([{ type: "text", text: "boom" }], true)).toBe("Error: boom");
+    expect(
+      formatMcpContent([{ type: "image", mimeType: "image/png", data: "AAAA" }], false),
+    ).toBe("[image: image/png, 4 base64 chars]");
+  });
+
+  it("expandEnvVars resolves environment variables and defaults missing vars to empty string", async () => {
+    const { expandEnvVars } = await import("./client.js");
+    process.env.HELM_MCP_TEST_TOKEN = "tok-123";
+    try {
+      expect(expandEnvVars("Bearer ${HELM_MCP_TEST_TOKEN}:${HELM_MCP_MISSING_VAR}")).toBe("Bearer tok-123:");
+    } finally {
+      delete process.env.HELM_MCP_TEST_TOKEN;
+    }
+  });
+
+  it("rejects non-http(s) URL schemes for HTTP MCP transports", async () => {
+    const client = new McpClient({
+      name: "bad-url",
+      transport: "streamableHttp",
+      url: "file:///etc/passwd",
+    });
+    await expect(
+      client.connect({
+        name: "bad-url",
+        transport: "streamableHttp",
+        url: "file:///etc/passwd",
+      }),
+    ).rejects.toThrow(/unsupported.*scheme|http/i);
+  });
+
+  it("returns aborted error when callTool receives an already-aborted AbortSignal", async () => {
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    const srv = new Server({ name: "abort-srv", version: "1.0.0" }, { capabilities: { tools: {} } });
+    srv.setRequestHandler(ListToolsRequestSchema, async () => ({
+      tools: [{ name: "slow", inputSchema: { type: "object", properties: {} } }],
+    }));
+    srv.setRequestHandler(CallToolRequestSchema, async () => ({
+      content: [{ type: "text" as const, text: "done" }],
+    }));
+    const p = srv.connect(st);
+    const client = new McpClient({ name: "abort-srv", command: "test" });
+    await client.connectTransport(ct);
+
+    const ac = new AbortController();
+    ac.abort();
+    const res = await client.callTool("slow", {}, ac.signal);
+    expect(res.isError).toBe(true);
+    expect(res.content[0]).toMatchObject({ type: "text" });
+
+    await client.disconnect();
+    try { await srv.close(); } catch {}
+    await st.close().catch(() => {});
+    await ct.close().catch(() => {});
+    await p.catch(() => {});
+  });
+});

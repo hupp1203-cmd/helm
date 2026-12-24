@@ -20,6 +20,12 @@ export interface BuiltinDeps {
   getPlugins: () => Array<{ name: string; version: string; toolCount: number }>;
   /** Get loaded hook config summary. */
   getHooks?: () => { rules: Array<{ event: string; matcher: string; command: string }>; bypassTrust: boolean; disabled: boolean };
+  /** Trust a hook command (for `/hooks trust <cmd>`). */
+  trustHook?: (command: string) => void;
+  /** Revoke trust for a hook command (for `/hooks untrust <cmd>`). */
+  untrustHook?: (command: string) => boolean;
+  /** Extra REPL built-in commands to display in `/help`. */
+  extraCommands?: Array<{ name: string; description: string }>;
   /** Get usage status (session and daily). */
   getUsageStatus?: () => { session: string; daily: string };
   /** Get memory store (if available). */
@@ -55,11 +61,19 @@ function createHelpSkill(deps: BuiltinDeps): Skill {
     description: "List all available skills",
     handler: async (_input, _ctx) => {
       const skills = deps.registry.list();
-      if (skills.length === 0) {
+      const extra = deps.extraCommands ?? [];
+      if (skills.length === 0 && extra.length === 0) {
         return "No skills registered.";
       }
       const lines = skills.map((s) => `  /${s.name}  — ${s.description}`);
-      return `Skills (${skills.length}):\n${lines.join("\n")}\n\nCtrl-C interrupt  |  Ctrl-D exit  |  Ctrl-X Ctrl-E external editor`;
+      for (const cmd of extra) {
+        const name = cmd.name.startsWith("/") ? cmd.name.slice(1) : cmd.name;
+        if (!skills.some((s) => s.name === name)) {
+          lines.push(`  /${name}  — ${cmd.description}`);
+        }
+      }
+      const total = lines.length;
+      return `Skills (${total}):\n${lines.join("\n")}\n\nCtrl-C interrupt  |  Ctrl-D exit  |  Ctrl-X Ctrl-E external editor`;
     },
   };
 }
@@ -141,8 +155,29 @@ function createPluginsSkill(deps: BuiltinDeps): Skill {
 function createHooksSkill(deps: BuiltinDeps): Skill {
   return {
     name: "hooks",
-    description: "List loaded hooks",
-    handler: async (_input, _ctx) => {
+    description: "List or manage hooks (trust/untrust)",
+    handler: async (input, _ctx) => {
+      const trimmed = input.trim();
+      const wsMatch = /\s/.exec(trimmed);
+      const sub = (wsMatch ? trimmed.slice(0, wsMatch.index) : trimmed).toLowerCase();
+      const arg = wsMatch ? trimmed.slice(wsMatch.index + 1).trim() : "";
+
+      if (sub === "trust") {
+        if (!arg) return "Usage: /hooks trust <command>";
+        if (!deps.trustHook) return "Hook trust management not available.";
+        deps.trustHook(arg);
+        return `Trusted hook command: ${arg}`;
+      }
+
+      if (sub === "untrust") {
+        if (!arg) return "Usage: /hooks untrust <command>";
+        if (!deps.untrustHook) return "Hook trust management not available.";
+        const removed = deps.untrustHook(arg);
+        return removed
+          ? `Revoked trust for hook command: ${arg}`
+          : `Hook command was not in trust registry: ${arg}`;
+      }
+
       const hooks = deps.getHooks?.();
       if (!hooks) return "Hooks: not available.";
       if (hooks.disabled) return "Hooks: disabled (--no-hooks).";
@@ -180,9 +215,10 @@ function createMemorySkill(deps: BuiltinDeps): Skill {
       const store = deps.getMemoryStore?.();
       if (!store) return "Memory not available.";
 
-      const parts = input.trim().split(/\s+/);
-      const sub = parts[0]?.toLowerCase() ?? "list";
-      const arg = parts.slice(1).join(" ");
+      const trimmed = input.trim();
+      const wsMatch = /\s/.exec(trimmed);
+      const sub = (wsMatch ? trimmed.slice(0, wsMatch.index) : trimmed).toLowerCase() || "list";
+      const arg = wsMatch ? trimmed.slice(wsMatch.index + 1).trimStart() : "";
 
       switch (sub) {
         case "list": {
@@ -200,46 +236,47 @@ function createMemorySkill(deps: BuiltinDeps): Skill {
 
         case "show": {
           const result = store.load();
-          const parts: string[] = [];
+          const out: string[] = [];
 
           if (result.instructions.length > 0) {
-            parts.push("── Instructions ──");
+            out.push("── Instructions ──");
             for (const entry of result.instructions) {
               const label = entry.heading ?? entry.source;
-              parts.push(`  [${entry.scope}] ${label}`);
+              out.push(`  [${entry.scope}] ${label}`);
               const preview = entry.content.split("\n").slice(0, 3).join(" | ");
-              parts.push(`    ${preview.length > 80 ? preview.slice(0, 79) + "…" : preview}`);
+              out.push(`    ${preview.length > 80 ? preview.slice(0, 79) + "…" : preview}`);
             }
           }
 
           if (result.auto.length > 0) {
-            parts.push("");
-            parts.push("── Auto Memory ──");
+            out.push("");
+            out.push("── Auto Memory ──");
             for (const entry of result.auto) {
               const label = entry.heading ?? entry.source;
-              parts.push(`  ${label}`);
+              out.push(`  ${label}`);
               const preview = entry.content.split("\n").slice(0, 2).join(" | ");
-              parts.push(`    ${preview.length > 80 ? preview.slice(0, 79) + "…" : preview}`);
+              out.push(`    ${preview.length > 80 ? preview.slice(0, 79) + "…" : preview}`);
             }
           }
 
           if (result.rules.length > 0) {
-            parts.push("");
-            parts.push("── Rules ──");
+            out.push("");
+            out.push("── Rules ──");
             for (const rule of result.rules) {
-              parts.push(`  ${rule.description}  globs=[${rule.globs.join(", ")}]`);
+              out.push(`  ${rule.description}  globs=[${rule.globs.join(", ")}]`);
             }
           }
 
-          if (parts.length === 0) return "No memory loaded.";
-          return parts.join("\n");
+          if (out.length === 0) return "No memory loaded.";
+          return out.join("\n");
         }
 
         case "search": {
-          if (!arg) return "Usage: /memory search <keyword>";
-          const matches = store.search(arg);
-          if (matches.length === 0) return `No matches for "${arg}".`;
-          const lines = [`Found ${matches.length} match(es) for "${arg}":`];
+          if (!arg.trim()) return "Usage: /memory search <keyword>";
+          const keyword = arg.trim();
+          const matches = store.search(keyword);
+          if (matches.length === 0) return `No matches for "${keyword}".`;
+          const lines = [`Found ${matches.length} match(es) for "${keyword}":`];
           for (const m of matches.slice(0, 10)) {
             const source = "source" in m.entry ? m.entry.source : (m.entry as { source: string }).source;
             lines.push(`  ${source}: ${m.match}`);
@@ -249,7 +286,7 @@ function createMemorySkill(deps: BuiltinDeps): Skill {
         }
 
         case "clear": {
-          const scope = (arg || "session") as "session" | "project" | "all";
+          const scope = (arg.trim() || "session") as "session" | "project" | "all";
           if (!["session", "project", "all"].includes(scope)) {
             return "Usage: /memory clear [session|project|all]";
           }
@@ -262,7 +299,7 @@ function createMemorySkill(deps: BuiltinDeps): Skill {
         }
 
         case "import": {
-          if (!arg) return "Usage: /memory import <content>";
+          if (!arg.trim()) return "Usage: /memory import <content>";
           store.importAll(arg);
           return "Memory imported.";
         }

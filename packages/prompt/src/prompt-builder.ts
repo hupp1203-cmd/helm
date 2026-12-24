@@ -1,17 +1,15 @@
 // packages/prompt/src/prompt-builder.ts
 
-import { renderTemplate, extractVariables, hashContent } from "./template-engine.js";
+import { renderTemplate, hashContent } from "./template-engine.js";
 import { PromptLoader, type PromptLoaderOptions } from "./prompt-loader.js";
 import {
   VariableRegistry,
   registerBuiltinVariables,
-  loadVariablesFromFile,
 } from "./variable-registry.js";
 import { DEFAULT_TEMPLATE, CONCISE_TEMPLATE } from "./default-prompt.js";
 import {
   VariableSource,
   type BuiltPrompt,
-  type PromptLayers,
   type PromptBuildOptions,
 } from "./types.js";
 
@@ -19,8 +17,8 @@ import {
  * Fluent prompt builder.
  *
  * Usage:
- *   const prompt = await PromptBuilder.create()
- *     .loadTemplate('deepseek.tpl')
+ *   const prompt = PromptBuilder.create()
+ *     .useTemplate('deepseek.tpl')
  *     .setVariables({ agent_name: 'helm' })
  *     .applyOutputStyle('concise')
  *     .append('Always respond in Chinese')
@@ -33,7 +31,7 @@ export class PromptBuilder {
   private templateContent: string | null = null;
   private outputStyleBody: string | null = null;
   private outputStyleKeepCoding = true;
-  private appendString: string | null = null;
+  private appendParts: string[] = [];
   private systemPromptOverride: string | null | undefined = undefined;
   // undefined = use template, null = no system prompt, string = custom
 
@@ -51,11 +49,30 @@ export class PromptBuilder {
 
   /**
    * Load a template by name (file-based with provider fallback).
-   * If not found externally, uses built-in default.
+   * Supports built-in "concise" template when no external override exists.
    */
   useTemplate(name: string): this {
     this.templateName = name;
-    this.templateContent = this.loader.loadTemplate(name);
+    const loaded = this.loader.loadTemplate(name);
+    if (loaded !== null) {
+      this.templateContent = loaded;
+    } else if (name === "concise") {
+      this.templateContent = CONCISE_TEMPLATE;
+    } else {
+      this.templateContent = null;
+    }
+    return this;
+  }
+
+  /**
+   * Load a prompt template directly from an explicit file path.
+   */
+  useTemplateFile(filePath: string): this {
+    const content = this.loader.loadTemplateFile(filePath);
+    if (content !== null) {
+      this.templateName = filePath;
+      this.templateContent = content;
+    }
     return this;
   }
 
@@ -63,9 +80,9 @@ export class PromptBuilder {
    * Set the provider name for per-provider template resolution.
    */
   withProvider(providerName: string): this {
-    // Re-try loading with provider name
-    const providerTemplate = this.loader.loadTemplate(providerName);
-    if (providerTemplate) {
+    this.loader.setProviderName(providerName);
+    const providerTemplate = this.loader.loadTemplate("default");
+    if (providerTemplate !== null) {
       this.templateContent = providerTemplate;
       this.templateName = providerName;
     }
@@ -95,14 +112,18 @@ export class PromptBuilder {
   }
 
   /**
-   * Load variables from vars.json files (global and project-level).
+   * Load variables from vars.json files (global first, then project-level override).
    */
   loadVarsFiles(): this {
-    // Global-level
-    const globalVars = this.loader.loadVarsFile();
-    if (globalVars) {
-      for (const [key, value] of Object.entries(globalVars)) {
+    const layered = this.loader.loadVarsFilesLayered();
+    if (layered.global) {
+      for (const [key, value] of Object.entries(layered.global)) {
         this.registry.set(key, value, VariableSource.GLOBAL_FILE);
+      }
+    }
+    if (layered.project) {
+      for (const [key, value] of Object.entries(layered.project)) {
+        this.registry.set(key, value, VariableSource.PROJECT_FILE);
       }
     }
     return this;
@@ -128,22 +149,29 @@ export class PromptBuilder {
   }
 
   /**
-   * Apply an output style (appended to prompt, not replacing).
+   * Apply an output style (appended to prompt, or replacing coding instructions
+   * when front-matter sets `keep-coding-instructions: false`).
    */
   applyOutputStyle(styleName: string): this {
     const style = this.loader.loadOutputStyle(styleName);
     if (style) {
       this.outputStyleBody = style.body;
       this.outputStyleKeepCoding = style.keepCodingInstructions;
+    } else if (styleName === "concise" && !this.templateContent) {
+      this.templateContent = CONCISE_TEMPLATE;
+      this.templateName = "concise";
     }
     return this;
   }
 
   /**
    * Append a user string to the prompt (--append-prompt flag).
+   * Calling append() multiple times accumulates entries in order.
    */
   append(text: string): this {
-    this.appendString = text;
+    if (text) {
+      this.appendParts.push(text);
+    }
     return this;
   }
 
@@ -177,11 +205,10 @@ export class PromptBuilder {
       };
     }
 
-    // Get template (external file or built-in)
-    const template = this.templateContent ?? DEFAULT_TEMPLATE;
+    // When output style sets keep-coding-instructions: false, omit the coding template
+    const useBaseTemplate = !(this.outputStyleBody !== null && this.outputStyleKeepCoding === false);
+    const template = useBaseTemplate ? (this.templateContent ?? DEFAULT_TEMPLATE) : "";
 
-    // Separate static and dynamic variables
-    const templateVars = extractVariables(template);
     const dynamicVarNames = new Set([
       "timestamp",
       "provider_instructions",
@@ -190,8 +217,8 @@ export class PromptBuilder {
 
     const allVars = this.registry.toRecord();
 
-    // Build static layer (template with only static vars resolved)
-    const staticVars: Record<string, string> = {};
+    // Separate static and dynamic variables
+    const staticVars = Object.create(null) as Record<string, string>;
     const dynamicVars: Record<string, string> = {};
 
     for (const [key, value] of Object.entries(allVars)) {
@@ -202,36 +229,33 @@ export class PromptBuilder {
       }
     }
 
-    // Render with only static vars → static layer
-    // For dynamic vars, use placeholder to preserve structure
-    const staticPlaceholders: Record<string, string> = { ...staticVars };
+    // Render static layer: only insert placeholders for dynamic vars that actually have values
+    // so unset {{#if dynamic_var}} blocks don't leak placeholder text into the static layer.
+    const staticPlaceholders = Object.create(null) as Record<string, string>;
+    Object.assign(staticPlaceholders, staticVars);
     for (const name of dynamicVarNames) {
-      if (!staticPlaceholders[name]) {
+      if (dynamicVars[name]) {
         staticPlaceholders[name] = `{{${name}}}`;
       }
     }
-    const staticLayer = renderTemplate(template, staticPlaceholders);
+    const staticLayer = template ? renderTemplate(template, staticPlaceholders) : "";
 
-    // Render with all vars → static + dynamic
-    const fullRender = renderTemplate(template, allVars);
+    // Render full template with all vars
+    const fullRender = template ? renderTemplate(template, allVars) : "";
 
     // Build append layer
-    const appendParts: string[] = [];
+    const combinedAppendParts: string[] = [];
     if (this.outputStyleBody) {
-      appendParts.push(this.outputStyleBody);
+      combinedAppendParts.push(this.outputStyleBody);
     }
-    if (this.appendString) {
-      appendParts.push(this.appendString);
-    }
-    const appendLayer = appendParts.join("\n\n");
+    combinedAppendParts.push(...this.appendParts);
+    const appendLayer = combinedAppendParts.join("\n\n");
 
-    // Dynamic layer = difference between full render and static layer
-    const dynamicLayer = dynamicVars.timestamp || dynamicVars.provider_instructions || dynamicVars.mcp_instructions
-      ? Object.entries(dynamicVars)
-          .filter(([_, v]) => v)
-          .map(([k, v]) => `${k}: ${v}`)
-          .join("\n")
-      : "";
+    // Dynamic layer
+    const dynamicLayer = Object.entries(dynamicVars)
+      .filter(([_, v]) => Boolean(v))
+      .map(([k, v]) => `${k}: ${v}`)
+      .join("\n");
 
     // Compose final content
     const content = [fullRender, appendLayer].filter(Boolean).join("\n\n");
@@ -243,7 +267,7 @@ export class PromptBuilder {
         dynamic: dynamicLayer,
         append: appendLayer,
       },
-      cacheKey: hashContent(staticLayer),
+      cacheKey: hashContent(`${staticLayer}\0${appendLayer}`),
       templateName: this.templateName,
     };
   }

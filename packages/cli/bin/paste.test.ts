@@ -108,3 +108,20 @@ describe("bracketed paste escape codes", () => {
     expect(BRACKETED_PASTE_OFF).toBe("\x1b[?2004l");
   });
 });
+
+describe("unique placeholder IDs and single-pass expansion", () => {
+  it("formats unique numbered placeholders when id is supplied", () => {
+    expect(pastePlaceholder("a\nb", 1)).toBe("[Pasted #1: 2 lines]");
+    expect(pastePlaceholder("only", 2)).toBe("[Pasted #2: 1 line]");
+  });
+
+  it("expands placeholders in a single pass without double-expanding nested strings", () => {
+    const blocks = new Map([
+      ["[Pasted #1: 1 line]", "literal [Pasted #2: 1 line]"],
+      ["[Pasted #2: 1 line]", "SHOULD_NOT_EXPAND"],
+    ]);
+    expect(expandPastes("prefix [Pasted #1: 1 line] suffix", blocks)).toBe(
+      "prefix literal [Pasted #2: 1 line] suffix",
+    );
+  });
+});

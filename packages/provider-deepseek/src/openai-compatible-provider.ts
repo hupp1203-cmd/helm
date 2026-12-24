@@ -1,4 +1,4 @@
-import type { Message, Provider, ToolCall } from "@helm/core";
+import type { Message, Provider, ToolCall, TokenUsageSummary } from "@helm/core";
 import { HelmError, providerError, type StreamingBus } from "@helm/core";
 import OpenAI from "openai";
 import type { ChatCompletionMessageParam } from "openai/resources/chat/completions";
@@ -16,6 +16,12 @@ export interface OpenAICompatibleProviderOptions {
   maxTokens?: number;
   /** Sampling temperature. Default: 0.7. */
   temperature?: number;
+  /** SDK-level retries. Default: 0 so AgentLoop retryPolicy owns retry journaling. */
+  maxRetries?: number;
+  /** Request timeout in ms passed to the OpenAI SDK client. */
+  timeout?: number;
+  /** Request token usage in SSE streams via stream_options.include_usage. Default: true. */
+  includeUsage?: boolean;
   /**
    * Streaming text callback. When set, each text delta from the SSE
    * stream is passed here before assembly.
@@ -44,13 +50,16 @@ interface AccumulatingToolCall {
 
 interface StreamAccumulator {
   content: string;
+  reasoningContent: string;
   toolCalls: Map<number, AccumulatingToolCall>;
   finishReason: string | null;
+  usage?: TokenUsageSummary;
 }
 
 function createAccumulator(): StreamAccumulator {
   return {
     content: "",
+    reasoningContent: "",
     toolCalls: new Map(),
     finishReason: null,
   };
@@ -61,14 +70,28 @@ function assembleToolCalls(
 ): ToolCall[] | undefined {
   if (acc.toolCalls.size === 0) return undefined;
 
+  const sorted = [...acc.toolCalls.values()].sort((a, b) => a.index - b.index);
   const calls: ToolCall[] = [];
-  for (const tc of acc.toolCalls.values()) {
+  for (const tc of sorted) {
     let args: Record<string, unknown> = {};
-    try {
-      args = JSON.parse(tc.arguments);
-    } catch {
-      // If JSON parse fails, keep args as empty object —
-      // this should not happen with well-formed API responses
+    const trimmed = tc.arguments.trim();
+    if (trimmed.length > 0) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+          args = parsed as Record<string, unknown>;
+        } else {
+          args = {
+            __parseError: "Invalid JSON arguments",
+            __rawArguments: tc.arguments,
+          };
+        }
+      } catch {
+        args = {
+          __parseError: "Invalid JSON arguments",
+          __rawArguments: tc.arguments,
+        };
+      }
     }
     calls.push({
       id: tc.id,
@@ -88,25 +111,33 @@ function helmToOpenAIMessages(
 
   for (const msg of messages) {
     switch (msg.role) {
+      case "system":
+        openaiMessages.push({ role: "system", content: msg.content });
+        break;
+
       case "user":
         openaiMessages.push({ role: "user", content: msg.content });
         break;
 
       case "assistant": {
+        const hasToolCalls = Boolean(msg.toolCalls && msg.toolCalls.length > 0);
         const assistantMsg: ChatCompletionMessageParam = {
           role: "assistant",
-          content: msg.content || null,
+          content: hasToolCalls ? (msg.content || null) : msg.content,
         };
-        if (msg.toolCalls && msg.toolCalls.length > 0) {
-          (assistantMsg as unknown as Record<string, unknown>).tool_calls =
-            msg.toolCalls.map((tc) => ({
-              id: tc.id,
-              type: "function",
-              function: {
-                name: tc.name,
-                arguments: JSON.stringify(tc.args),
-              },
-            }));
+        const extras = assistantMsg as unknown as Record<string, unknown>;
+        if (hasToolCalls && msg.toolCalls) {
+          extras.tool_calls = msg.toolCalls.map((tc) => ({
+            id: tc.id,
+            type: "function",
+            function: {
+              name: tc.name,
+              arguments: JSON.stringify(tc.args),
+            },
+          }));
+        }
+        if (msg.reasoningContent) {
+          extras.reasoning_content = msg.reasoningContent;
         }
         openaiMessages.push(assistantMsg);
         break;
@@ -120,7 +151,6 @@ function helmToOpenAIMessages(
         });
         break;
 
-      // Forward-compat: handle future roles (system, etc.)
       default: {
         const unknownMsg = msg as unknown as { role: string; content: string };
         openaiMessages.push({
@@ -160,12 +190,32 @@ function helmToOpenAITools(
 
 // ── Error mapping: OpenAI SDK errors → HelmError ──────────────────────────
 
+function isAbortLikeError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (err instanceof OpenAI.APIUserAbortError) return true;
+  return err instanceof Error && err.name === "AbortError";
+}
+
 function classifyOpenAIError(err: unknown): HelmError {
-  // Check for OpenAI SDK error types
+  if (err instanceof OpenAI.APIConnectionTimeoutError) {
+    return providerError(
+      "timeout",
+      `Request timeout: ${getErrorMessage(err)}`,
+      undefined,
+      err,
+    );
+  }
+  if (err instanceof OpenAI.APIConnectionError) {
+    return providerError(
+      "network",
+      `Network error: ${getErrorMessage(err)}`,
+      undefined,
+      err,
+    );
+  }
+
   if (typeof err === "object" && err !== null) {
     const apiErr = err as Record<string, unknown>;
-
-    // OpenAI SDK uses status codes on errors
     const status = apiErr.status as number | undefined;
 
     if (status === 401 || status === 403) {
@@ -173,6 +223,15 @@ function classifyOpenAIError(err: unknown): HelmError {
         "auth_failure",
         `Authentication failed (${status}): ${getErrorMessage(err)}`,
         status,
+        err,
+      );
+    }
+    if (status === 408) {
+      return providerError(
+        "timeout",
+        `Request timeout (408): ${getErrorMessage(err)}`,
+        408,
+        err,
       );
     }
     if (status === 429) {
@@ -180,6 +239,7 @@ function classifyOpenAIError(err: unknown): HelmError {
         "rate_limit",
         `Rate limited (429): ${getErrorMessage(err)}`,
         429,
+        err,
       );
     }
     if (status && status >= 500) {
@@ -187,10 +247,10 @@ function classifyOpenAIError(err: unknown): HelmError {
         "server_error",
         `Server error (${status}): ${getErrorMessage(err)}`,
         status,
+        err,
       );
     }
 
-    // Check for connection/network errors by type/name
     const errType = (apiErr.type as string) || "";
     const errName = (apiErr.name as string) || "";
 
@@ -202,25 +262,31 @@ function classifyOpenAIError(err: unknown): HelmError {
       return providerError(
         "network",
         `Network error: ${getErrorMessage(err)}`,
+        undefined,
+        err,
       );
     }
 
     if (
       errType === "api_timeout_error" ||
       errName === "APITimeoutError" ||
+      errName === "APIConnectionTimeoutError" ||
       errName === "TimeoutError"
     ) {
       return providerError(
         "timeout",
         `Request timeout: ${getErrorMessage(err)}`,
+        undefined,
+        err,
       );
     }
   }
 
-  // Unknown
   return providerError(
     "unknown",
     `Unexpected error: ${getErrorMessage(err)}`,
+    undefined,
+    err,
   );
 }
 
@@ -233,6 +299,43 @@ function getErrorMessage(err: unknown): string {
   return String(err);
 }
 
+function extractUsage(chunk: unknown): TokenUsageSummary | undefined {
+  if (typeof chunk !== "object" || chunk === null) return undefined;
+  const rawUsage = (chunk as Record<string, unknown>).usage;
+  if (typeof rawUsage !== "object" || rawUsage === null) return undefined;
+  const u = rawUsage as Record<string, unknown>;
+  const inputTokens = typeof u.prompt_tokens === "number" ? u.prompt_tokens : undefined;
+  const outputTokens = typeof u.completion_tokens === "number" ? u.completion_tokens : undefined;
+  if (inputTokens === undefined && outputTokens === undefined) return undefined;
+
+  const promptDetails =
+    typeof u.prompt_tokens_details === "object" && u.prompt_tokens_details !== null
+      ? (u.prompt_tokens_details as Record<string, unknown>)
+      : undefined;
+  const completionDetails =
+    typeof u.completion_tokens_details === "object" && u.completion_tokens_details !== null
+      ? (u.completion_tokens_details as Record<string, unknown>)
+      : undefined;
+
+  const cachedTokens =
+    typeof promptDetails?.cached_tokens === "number"
+      ? promptDetails.cached_tokens
+      : typeof u.prompt_cache_hit_tokens === "number"
+        ? u.prompt_cache_hit_tokens
+        : undefined;
+  const reasoningTokens =
+    typeof completionDetails?.reasoning_tokens === "number"
+      ? completionDetails.reasoning_tokens
+      : undefined;
+
+  return {
+    inputTokens: inputTokens ?? 0,
+    outputTokens: outputTokens ?? 0,
+    ...(cachedTokens !== undefined ? { cachedTokens } : {}),
+    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+  };
+}
+
 // ── Provider ───────────────────────────────────────────────────────────────
 
 export class OpenAICompatibleProvider implements Provider {
@@ -240,6 +343,7 @@ export class OpenAICompatibleProvider implements Provider {
   private model: string;
   private maxTokens: number;
   private temperature: number;
+  private includeUsage: boolean;
   private onText?: (text: string) => void;
   private _streamingBus?: StreamingBus;
 
@@ -250,10 +354,13 @@ export class OpenAICompatibleProvider implements Provider {
     this.client = new OpenAI({
       apiKey: options.apiKey,
       baseURL: options.baseURL ?? DEFAULT_BASE_URL,
+      maxRetries: options.maxRetries ?? 0,
+      ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
     });
     this.model = options.model ?? DEFAULT_MODEL;
     this.maxTokens = options.maxTokens ?? DEFAULT_MAX_TOKENS;
     this.temperature = options.temperature ?? DEFAULT_TEMPERATURE;
+    this.includeUsage = options.includeUsage ?? true;
     this.onText = options.onText;
     this._streamingBus = options.streamingBus;
   }
@@ -299,6 +406,7 @@ export class OpenAICompatibleProvider implements Provider {
           temperature: this.temperature,
           tools: openaiTools,
           stream: true,
+          ...(this.includeUsage ? { stream_options: { include_usage: true } } : {}),
         },
         {
           signal,
@@ -308,23 +416,30 @@ export class OpenAICompatibleProvider implements Provider {
       const acc = createAccumulator();
 
       for await (const chunk of stream) {
-        // Check for abort mid-stream
         if (signal?.aborted) {
-          // Stop consuming — controller will throw, caught below
           break;
         }
 
-        const delta = chunk.choices?.[0]?.delta;
+        // Capture usage & finish_reason even on final chunks without choices/delta
+        const usage = extractUsage(chunk);
+        if (usage) {
+          acc.usage = usage;
+        }
+
+        const choice = chunk.choices?.[0];
+        if (choice?.finish_reason) {
+          acc.finishReason = choice.finish_reason;
+        }
+
+        const delta = choice?.delta;
         if (!delta) continue;
 
-        // Accumulate text + stream to caller
         if (delta.content) {
           acc.content += delta.content;
           this.onText?.(delta.content);
           this._streamingBus?.emit({ type: "text_delta", text: delta.content });
         }
 
-        // Accumulate tool calls (streamed incrementally by index)
         if (delta.tool_calls) {
           for (const tcDelta of delta.tool_calls) {
             const idx = tcDelta.index;
@@ -345,7 +460,6 @@ export class OpenAICompatibleProvider implements Provider {
 
             acc.toolCalls.set(idx, existing);
 
-            // Emit tool call delta to streaming bus
             this._streamingBus?.emit({
               type: "tool_call_delta",
               id: existing.id,
@@ -355,31 +469,17 @@ export class OpenAICompatibleProvider implements Provider {
           }
         }
 
-        // Accumulate thinking/reasoning tokens (DeepSeek-specific)
         const reasoningContent = (delta as Record<string, unknown>).reasoning_content;
         if (typeof reasoningContent === "string" && reasoningContent) {
+          acc.reasoningContent += reasoningContent;
           this._streamingBus?.emit({ type: "thinking_delta", text: reasoningContent });
-        }
-
-        // Capture finish reason
-        if (chunk.choices?.[0]?.finish_reason) {
-          acc.finishReason = chunk.choices[0].finish_reason;
         }
       }
 
-      // If aborted mid-stream, throw AbortError
       if (signal?.aborted) {
         const err = new Error("The operation was aborted");
         err.name = "AbortError";
         throw err;
-      }
-
-      // Max tokens reached — the content might be truncated
-      // We still return what we have; decisions about retry are up to the caller
-      if (acc.finishReason === "length") {
-        // Truncation: return what we have, content may be incomplete.
-        // This is not an error — the model delivered what it could within
-        // the token limit. The caller can decide whether to continue.
       }
 
       const toolCalls = assembleToolCalls(acc);
@@ -388,14 +488,18 @@ export class OpenAICompatibleProvider implements Provider {
         role: "assistant",
         content: acc.content,
         ...(toolCalls ? { toolCalls } : {}),
+        ...(acc.reasoningContent ? { reasoningContent: acc.reasoningContent } : {}),
+        ...(acc.usage ? { usage: acc.usage } : {}),
       };
     } catch (err) {
-      // Re-throw AbortError so AgentLoop routes it to cancellation
-      if (err instanceof Error && err.name === "AbortError") {
-        throw err;
+      if (isAbortLikeError(err, signal)) {
+        const abortErr = new Error(
+          err instanceof Error ? err.message : "The operation was aborted",
+        );
+        abortErr.name = "AbortError";
+        throw abortErr;
       }
 
-      // Map to classified HelmError
       throw classifyOpenAIError(err);
     }
   }

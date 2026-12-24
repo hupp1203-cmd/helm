@@ -14,7 +14,13 @@ export function renderMd(text: string, theme: Theme): string {
     if (text.startsWith("```", i) && (i === 0 || text[i - 1] === "\n")) {
       const end = text.indexOf("```", i + 3);
       if (end !== -1) {
-        const code = text.slice(i + 3, end).replace(/^\n/, "");
+        let code = text.slice(i + 3, end);
+        // Strip optional language tag on the opening fence line (e.g. ```ts\n)
+        const nlIdx = code.indexOf("\n");
+        if (nlIdx !== -1 && /^[a-zA-Z0-9_+-]*\s*$/.test(code.slice(0, nlIdx))) {
+          code = code.slice(nlIdx + 1);
+        }
+        code = code.replace(/\n$/, "");
         out += theme.dim("  │ " + code.replace(/\n/g, "\n  │ ")) + "\n";
         i = end + 3; continue;
       }
@@ -34,15 +40,14 @@ export function renderMd(text: string, theme: Theme): string {
       const m = text.slice(i).match(/^(\d+)\.\s/);
       if (m) { out += `  ${m[1]}. `; i += m[0].length; continue; }
     }
-    if (text.startsWith("### ", i)) {
-      i += 4; const end = text.indexOf("\n", i);
-      out += "\n" + theme.bold(end !== -1 ? text.slice(i, end) : text.slice(i)) + "\n";
-      i = end !== -1 ? end : text.length; continue;
-    }
-    if (text.startsWith("## ", i) && !text.startsWith("### ", i)) {
-      i += 3; const end = text.indexOf("\n", i);
-      out += "\n" + theme.bold(end !== -1 ? text.slice(i, end) : text.slice(i)) + "\n";
-      i = end !== -1 ? end : text.length; continue;
+    if (i === 0 || text[i - 1] === "\n") {
+      const heading = text.slice(i).match(/^(#{1,4})\s+([^\n]*)/);
+      if (heading) {
+        out += (i === 0 ? "" : "\n") + theme.bold(heading[2]!) + "\n";
+        i += heading[0].length;
+        if (text[i] === "\n") i++;
+        continue;
+      }
     }
     out += text[i]; i++;
   }

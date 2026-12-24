@@ -101,4 +101,49 @@ describe("TelemetryManager", () => {
     const tm = new TelemetryManager(makeConfig({ logToolContent: false }));
     expect(tm.config.logToolContent).toBe(false);
   });
+
+  it("ignores recording and export when enabled=false", () => {
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const tm = new TelemetryManager(makeConfig({ enabled: false, metricsExporter: "console", logsExporter: "console" }));
+    tm.startSession("disabled-1");
+    tm.recordApiRequest(100, 50, 25, "deepseek-chat");
+    tm.recordToolCall("bash", 10, true);
+    tm.recordHookExecute("pre:tool", 5);
+    tm.endSession();
+    expect(tm.metrics.peek()).toHaveLength(0);
+    expect(tm.logs.peek()).toHaveLength(0);
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+  });
+
+  it("accumulates session usage summary accurately even after intermediate flush()", async () => {
+    const { mkdtempSync, readFileSync, rmSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const { tmpdir } = await import("node:os");
+    const dir = mkdtempSync(join(tmpdir(), "helm-tm-usage-"));
+    try {
+      const tm = new TelemetryManager(makeConfig({ fileExportDir: dir, metricsExporter: "file", logsExporter: "file" }));
+      tm.startSession("sess-1", "deepseek-v4-flash", "deepseek");
+      tm.recordApiRequest(50, 100, 20, "deepseek-v4-flash");
+      tm.flush();
+      tm.recordApiRequest(60, 200, 40, "deepseek-v4-flash");
+      tm.recordToolCall("read", 15, false);
+      tm.endSession();
+      tm.shutdown();
+
+      const usage = JSON.parse(readFileSync(join(dir, "usage.jsonl"), "utf-8").trim()) as Record<string, unknown>;
+      expect(usage.model).toBe("deepseek-v4-flash");
+      expect(usage.provider).toBe("deepseek");
+      expect(usage.token_input).toBe(300);
+      expect(usage.token_output).toBe(60);
+      expect(usage.api_requests).toBe(2);
+      expect(usage.tool_calls).toBe(1);
+
+      const { traceId, spanId } = tm.traces.startSpan("test");
+      expect(traceId).toMatch(/^[0-9a-f]{32}$/);
+      expect(spanId).toMatch(/^[0-9a-f]{16}$/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

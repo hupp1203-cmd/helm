@@ -67,6 +67,10 @@ class CapturingProvider implements Provider {
 
   constructor(private inner: Provider) {}
 
+  setTools(tools: Parameters<NonNullable<Provider["setTools"]>>[0]): void {
+    this.inner.setTools?.(tools);
+  }
+
   async send(
     messages: Message[],
     signal?: AbortSignal,
@@ -79,27 +83,54 @@ class CapturingProvider implements Provider {
 
 // ── Journal reader ────────────────────────────────────────────────────────
 
-function readJournal(filePath: string): RunEvent[] {
+function readJournal(filePath: string): { events: RunEvent[]; parseErrors: string[] } {
+  const events: RunEvent[] = [];
+  const parseErrors: string[] = [];
   try {
-    const content = fs.readFileSync(filePath, "utf-8").trim();
-    if (!content) return [];
-    return content
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => JSON.parse(line) as RunEvent);
-  } catch {
-    return [];
+    const content = fs.readFileSync(filePath, "utf-8");
+    const lines = content.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i]!.trim();
+      if (!trimmed) continue;
+      try {
+        events.push(JSON.parse(trimmed) as RunEvent);
+      } catch {
+        parseErrors.push(`Malformed JSON at line ${i + 1}`);
+      }
+    }
+  } catch (err) {
+    parseErrors.push(err instanceof Error ? err.message : String(err));
   }
+  return { events, parseErrors };
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────
 
+function deepEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== typeof b || a === null || b === null || typeof a !== "object") {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((v, i) => deepEqual(v, b[i]));
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA);
+  const keysB = Object.keys(objB);
+  if (keysA.length !== keysB.length) return false;
+  return keysA.every((k) => Object.hasOwn(objB, k) && deepEqual(objA[k], objB[k]));
+}
+
 function isSubset(
   expected: Record<string, unknown>,
-  actual: Record<string, unknown>,
+  actual: unknown,
 ): boolean {
+  if (!actual || typeof actual !== "object" || Array.isArray(actual)) return false;
+  const actObj = actual as Record<string, unknown>;
   return Object.entries(expected).every(
-    ([key, value]) => JSON.stringify(actual[key]) === JSON.stringify(value),
+    ([key, value]) => Object.hasOwn(actObj, key) && deepEqual(actObj[key], value),
   );
 }
 
@@ -152,7 +183,7 @@ export function evaluateAssertion(
         (e) => e.type === "tool:call" && e.toolName === assertion.toolName,
       );
       let pass = matchingCalls.length > 0;
-      if (pass && assertion.args) {
+      if (pass && assertion.args !== undefined) {
         pass = matchingCalls.some((tc) => {
           if (tc.type !== "tool:call") return false;
           return isSubset(assertion.args!, tc.args);
@@ -171,11 +202,11 @@ export function evaluateAssertion(
         actual: toolCalls,
         expected: {
           toolName: assertion.toolName,
-          ...(assertion.args ? { args: assertion.args } : {}),
+          ...(assertion.args !== undefined ? { args: assertion.args } : {}),
         },
         message: pass
           ? undefined
-          : `expected tool "${assertion.toolName}" to be called${assertion.args ? " with matching args" : ""}`,
+          : `expected tool "${assertion.toolName}" to be called${assertion.args !== undefined ? " with matching args" : ""}`,
       };
     }
 
@@ -184,28 +215,32 @@ export function evaluateAssertion(
         .reverse()
         .find((m) => m.role === "assistant");
       const content = lastAssistant?.content ?? null;
-      let pass = content !== null;
-      if (pass && assertion.contains) {
-        pass = content!.includes(assertion.contains);
+      const failsContains =
+        content !== null && assertion.contains !== undefined && !content.includes(assertion.contains);
+      const failsMatches =
+        content !== null && assertion.matches !== undefined && content !== assertion.matches;
+      const pass = content !== null && !failsContains && !failsMatches;
+
+      let message: string | undefined;
+      if (!pass) {
+        if (content === null) {
+          message = "no assistant message captured";
+        } else if (failsContains) {
+          message = `expected final answer to contain "${assertion.contains}", got "${content}"`;
+        } else {
+          message = `expected final answer to match "${assertion.matches}", got "${content}"`;
+        }
       }
-      if (pass && assertion.matches) {
-        pass = content === assertion.matches;
-      }
+
       return {
         assertion,
         pass,
         actual: content,
         expected: {
-          ...(assertion.contains ? { contains: assertion.contains } : {}),
-          ...(assertion.matches ? { matches: assertion.matches } : {}),
+          ...(assertion.contains !== undefined ? { contains: assertion.contains } : {}),
+          ...(assertion.matches !== undefined ? { matches: assertion.matches } : {}),
         },
-        message: pass
-          ? undefined
-          : content === null
-            ? "no assistant message captured"
-            : assertion.contains
-              ? `expected final answer to contain "${assertion.contains}", got "${content}"`
-              : `expected final answer to match "${assertion.matches}", got "${content}"`,
+        message,
       };
     }
 
@@ -307,11 +342,20 @@ export class EvalRunner {
         }
       }
 
-      const events = readJournal(journalPath);
+      const { events, parseErrors } = readJournal(journalPath);
 
       const results = evalCase.assertions.map((assertion) =>
         evaluateAssertion(assertion, events, capturingProvider.messages),
       );
+      if (parseErrors.length > 0) {
+        results.push({
+          assertion: { type: "no:error" },
+          pass: false,
+          actual: parseErrors,
+          expected: "valid JSONL journal",
+          message: `journal read error: ${parseErrors.join("; ")}`,
+        });
+      }
 
       const pass = results.every((r) => r.pass);
 
@@ -328,7 +372,24 @@ export class EvalRunner {
   async runSuite(cases: EvalCase[]): Promise<EvalSuiteResult> {
     const caseResults: EvalCaseResult[] = [];
     for (const evalCase of cases) {
-      caseResults.push(await this.runCase(evalCase));
+      try {
+        caseResults.push(await this.runCase(evalCase));
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        caseResults.push({
+          caseName: evalCase.name,
+          pass: false,
+          results: [
+            {
+              assertion: { type: "no:error" },
+              pass: false,
+              actual: message,
+              expected: "case runs without throwing",
+              message: `case setup/execution failed: ${message}`,
+            },
+          ],
+        });
+      }
     }
 
     const passedCases = caseResults.filter((c) => c.pass).length;

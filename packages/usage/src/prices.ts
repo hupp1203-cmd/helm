@@ -1,6 +1,8 @@
 // packages/usage/src/prices.ts
 
 import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { resolve } from "node:path";
 import type { PriceTable, ModelPrice } from "./types.js";
 
 /** Default price table (per 1M tokens). */
@@ -8,6 +10,8 @@ export const DEFAULT_PRICES: PriceTable = {
   deepseek: {
     "deepseek-chat": { input: 0.14, cached: 0.07, output: 0.28 },
     "deepseek-reasoner": { input: 0.55, cached: 0.28, output: 2.19 },
+    "deepseek-v4-flash": { input: 0.14, cached: 0.07, output: 0.28 },
+    "deepseek-v4-pro": { input: 0.55, cached: 0.28, output: 2.19 },
   },
   anthropic: {
     "claude-sonnet-4": { input: 3.0, cached: 1.5, output: 15.0 },
@@ -22,37 +26,51 @@ export const DEFAULT_PRICES: PriceTable = {
   },
 };
 
+function isValidPriceNum(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0;
+}
+
 /**
- * Load price table, merging custom prices over defaults.
+ * Load price table, merging custom prices over defaults atomically.
  *
  * Custom prices file location:
+ *   - customPath argument
  *   - HELM_PRICES_FILE env var
  *   - ~/.helm/prices.json
  */
 export function loadPriceTable(customPath?: string): PriceTable {
   const table = structuredClone(DEFAULT_PRICES);
-
-  const path = customPath ?? process.env.HELM_PRICES_FILE ?? `${process.env.HOME ?? "/tmp"}/.helm/prices.json`;
+  const path = customPath ?? process.env.HELM_PRICES_FILE ?? resolve(homedir(), ".helm", "prices.json");
 
   try {
     const content = readFileSync(path, "utf-8");
-    const custom = JSON.parse(content) as Record<string, Record<string, { input?: number; cached?: number; output?: number }>>;
+    const parsed: unknown = JSON.parse(content);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return table;
+    }
 
-    for (const [provider, models] of Object.entries(custom)) {
-      if (!table[provider]) table[provider] = {};
-      for (const [model, price] of Object.entries(models)) {
-        table[provider]![model] = {
-          input: price.input ?? 0,
-          cached: price.cached ?? price.input ?? 0,
-          output: price.output ?? 0,
-        };
+    // Build merged updates into a separate clone so partial errors never corrupt `table`
+    const next = structuredClone(table);
+    for (const [provider, models] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!models || typeof models !== "object" || Array.isArray(models)) continue;
+      if (!next[provider]) next[provider] = {};
+      for (const [model, rawPrice] of Object.entries(models as Record<string, unknown>)) {
+        if (!rawPrice || typeof rawPrice !== "object" || Array.isArray(rawPrice)) continue;
+        const price = rawPrice as Record<string, unknown>;
+        const existing = next[provider]![model];
+        const input = isValidPriceNum(price.input) ? price.input : (existing?.input ?? 0);
+        const cached = isValidPriceNum(price.cached)
+          ? price.cached
+          : (existing?.cached ?? input);
+        const output = isValidPriceNum(price.output) ? price.output : (existing?.output ?? 0);
+        next[provider]![model] = { input, cached, output };
       }
     }
+    return next;
   } catch {
     // File missing or invalid — use defaults
+    return table;
   }
-
-  return table;
 }
 
 /**

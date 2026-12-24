@@ -150,5 +150,30 @@ Provider: {{provider_instructions}}
       const h = hashContent("test");
       expect(h).toMatch(/^[0-9a-f]{8}$/);
     });
+
+    it("computes exact 32-bit FNV-1a hash without float53 overflow", () => {
+      expect(hashContent("hello world")).toBe("d58b3fa7");
+    });
+  });
+
+  describe("hardening", () => {
+    it("does not leak Object.prototype properties", () => {
+      expect(renderTemplate("{{toString}}{{constructor}}", {})).toBe("");
+      expect(renderTemplate("{{#if toString}}bad{{/if}}", {})).toBe("");
+    });
+
+    it("supports escaping braces with backslash", () => {
+      expect(renderTemplate("literal \\{{not_a_var}} and {{x}}", { x: "ok" })).toBe(
+        "literal {{not_a_var}} and ok",
+      );
+    });
+
+    it("renders unclosed brace without eating trailing text", () => {
+      expect(renderTemplate("Hello {{name world", { name: "Helm" })).toBe("Hello {{name world");
+    });
+
+    it("supports tab/newline in #if directive", () => {
+      expect(renderTemplate("{{#if\tshow}}yes{{/if}}", { show: "1" })).toBe("yes");
+    });
   });
 });

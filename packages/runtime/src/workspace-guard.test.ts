@@ -139,4 +139,47 @@ describe("WorkspaceGuard", () => {
       cleanup();
     }
   });
+
+  it("rejects dangling symlink pointing outside workspace", () => {
+    setup();
+    try {
+      const outsideMissing = path.join(os.tmpdir(), `helm-dangling-missing-${Date.now()}.txt`);
+      const danglingLink = path.join(tmpDir, "dangling-escape");
+      fs.symlinkSync(outsideMissing, danglingLink);
+
+      expect(() => guard.validate("dangling-escape")).toThrow(
+        "Workspace escape blocked",
+      );
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("rejects dangling symlink inside subdir pointing outside", () => {
+    setup();
+    try {
+      const outsideDir = path.join(os.tmpdir(), `helm-dangling-dir-${Date.now()}`);
+      fs.symlinkSync(outsideDir, path.join(tmpDir, "link-dir"));
+
+      expect(() => guard.validate("link-dir/new-file.txt")).toThrow(
+        "Workspace escape blocked",
+      );
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("rejects circular symlink loops", () => {
+    setup();
+    try {
+      const linkA = path.join(tmpDir, "loop-a");
+      const linkB = path.join(tmpDir, "loop-b");
+      fs.symlinkSync(linkB, linkA);
+      fs.symlinkSync(linkA, linkB);
+
+      expect(() => guard.validate("loop-a")).toThrow("symlink loop");
+    } finally {
+      cleanup();
+    }
+  });
 });
