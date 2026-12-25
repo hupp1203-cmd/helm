@@ -2,11 +2,12 @@ import { describe, it, expect } from "vitest";
 import {
   EvalRunner,
   evaluateAssertion,
+  formatEvalMarkdown,
   type EvalCase,
   type EvalAssertion,
   type EvalSuiteResult,
 } from "./index.js";
-import type { RunEvent, Message } from "@helm/core";
+import type { RunEvent, Message, Provider } from "@helm/core";
 
 // ── Test tools ────────────────────────────────────────────────────────────
 
@@ -751,5 +752,166 @@ describe("EvalRunner", () => {
       expect(stopped.failedCases).toBe(1);
       expect(stopped.cases[0]!.caseName).toBe("fail-1");
     });
+
+    it("supports custom/live Provider on EvalCase without script, forwards setTools, and records turns/duration/cost", async () => {
+      let receivedTools: string[] = [];
+      let callIndex = 0;
+
+      const liveLikeProvider: Provider = {
+        setTools(tools) {
+          receivedTools = tools.map((t) => t.name);
+        },
+        async send(_messages) {
+          callIndex += 1;
+          if (callIndex === 1) {
+            return {
+              role: "assistant",
+              content: "Using calc tool",
+              toolCalls: [{ id: "live-1", name: "calc", args: { expr: "6*7" } }],
+              usage: { inputTokens: 200, outputTokens: 50 },
+              finishReason: "tool_calls",
+            };
+          }
+          return {
+            role: "assistant",
+            content: "Final live answer: 42",
+            usage: { inputTokens: 300, outputTokens: 40 },
+            finishReason: "stop",
+          };
+        },
+      };
+
+      const evalCase: EvalCase = {
+        name: "live provider case",
+        provider: liveLikeProvider,
+        tools: [calcTool],
+        resolveUsageMeta: (u) => ({
+          provider: "custom-live",
+          model: "live-v1",
+          costUsd: (u.inputTokens + u.outputTokens) * 0.00001,
+        }),
+        assertions: [
+          { type: "tool:called", toolName: "calc", args: { expr: "6*7" } },
+          { type: "turns:max", maxTurns: 2 },
+          { type: "final:answer", contains: "42" },
+          { type: "no:error" },
+        ],
+      };
+
+      const res = await runner.runCase(evalCase);
+      expect(res.pass).toBe(true);
+      expect(receivedTools).toContain("calc");
+      expect(res.turns).toBe(2);
+      expect(res.durationMs).toBeGreaterThanOrEqual(0);
+      // (250 + 340) * 0.00001 = 0.0059
+      expect(res.costUsd).toBeCloseTo(0.0059, 6);
+    });
+
+    it("fails cleanly when neither provider nor script is specified", async () => {
+      const invalidCase: EvalCase = {
+        name: "missing-provider-and-script",
+        assertions: [{ type: "no:error" }],
+      };
+
+      await expect(runner.runCase(invalidCase)).rejects.toThrow(/provider.*script/i);
+
+      const suiteRes = await runner.runSuite([invalidCase]);
+      expect(suiteRes.failedCases).toBe(1);
+      expect(suiteRes.cases[0]!.pass).toBe(false);
+      expect(suiteRes.cases[0]!.turns).toBe(0);
+      expect(suiteRes.cases[0]!.results[0]!.message).toContain("provider");
+    });
+  });
+});
+
+// ── formatEvalMarkdown tests ──────────────────────────────────────────────
+
+describe("formatEvalMarkdown", () => {
+  const runner = new EvalRunner();
+
+  it("produces a clean Markdown pass/fail table with assertions, turns, duration, cost, and failed details", async () => {
+    const cases: EvalCase[] = [
+      {
+        name: "calc | pass",
+        script: [
+          {
+            role: "assistant",
+            content: "calling calc",
+            toolCalls: [{ id: "1", name: "calc", args: { expr: "2+2" } }],
+            usage: { inputTokens: 100, outputTokens: 20 },
+          },
+          {
+            role: "assistant",
+            content: "Answer is 42",
+            usage: { inputTokens: 150, outputTokens: 30 },
+          },
+        ],
+        tools: [calcTool],
+        resolveUsageMeta: () => ({ provider: "scripted", model: "m", costUsd: 0.001 }),
+        assertions: [
+          { type: "tool:called", toolName: "calc" },
+          { type: "final:answer", contains: "42" },
+        ],
+      },
+      {
+        name: "expected fail",
+        script: [{ role: "assistant", content: "wrong" }],
+        assertions: [{ type: "final:answer", contains: "right" }],
+      },
+    ];
+
+    const suiteResult = await runner.runSuite(cases);
+    const md = formatEvalMarkdown(suiteResult);
+
+    expect(md).toContain("# Eval Suite Results");
+    expect(md).toContain("**Status:** FAIL");
+    expect(md).toContain("**Cases:** 1/2 passed");
+    expect(md).toContain("**Assertions:** 2/3 passed");
+    expect(md).toContain("**Cost:** $0.002000");
+    expect(md).toContain("| Case | Status | Assertions | Turns | Duration | Cost |");
+    expect(md).toContain("| calc \\| pass | PASS | 2/2 | 2 |");
+    expect(md).toContain("$0.002000 |");
+    expect(md).toContain("| expected fail | FAIL | 0/1 | 1 |");
+    expect(md).toContain("| - |");
+    expect(md).toContain("## Failed Assertions");
+    expect(md).toContain("**expected fail** (`final:answer`)");
+  });
+
+  it("handles all-passing suites, empty suites, and legacy EvalSuiteResult without optional metrics", () => {
+    const legacyResult: EvalSuiteResult = {
+      cases: [
+        {
+          caseName: "legacy-case",
+          pass: true,
+          results: [
+            { assertion: { type: "no:error" }, pass: true, actual: [], expected: "no errors" },
+          ],
+        },
+      ],
+      totalCases: 1,
+      passedCases: 1,
+      failedCases: 0,
+      totalAssertions: 1,
+      passedAssertions: 1,
+      failedAssertions: 0,
+      summary: "Cases: 1/1 passed",
+    };
+
+    const md = formatEvalMarkdown(legacyResult);
+    expect(md).toContain("**Status:** PASS");
+    expect(md).toContain("| legacy-case | PASS | 1/1 | - | - | - |");
+    expect(md).not.toContain("## Failed Assertions");
+
+    const emptyMd = formatEvalMarkdown({
+      cases: [],
+      totalCases: 0,
+      passedCases: 0,
+      failedCases: 0,
+      totalAssertions: 0,
+      passedAssertions: 0,
+      failedAssertions: 0,
+      summary: "Cases: 0/0 passed",
+    });
+    expect(emptyMd).toContain("_No eval cases executed._");
   });
 });

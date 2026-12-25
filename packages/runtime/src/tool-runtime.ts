@@ -9,14 +9,41 @@ export type ApprovalHandler = (info: {
   reason: string;
 }) => Promise<boolean>;
 
+export interface ToolRuntimeOptions {
+  /** Optional default timeout in ms applied to every tool execution (unset = no timeout). */
+  defaultTimeoutMs?: number;
+}
+
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+function validateTimeoutMs(ms: number | undefined): number | undefined {
+  if (ms === undefined) return undefined;
+  if (!Number.isFinite(ms) || ms <= 0) {
+    throw new Error("defaultTimeoutMs must be a positive finite number");
+  }
+  return Math.min(ms, MAX_TIMEOUT_MS);
+}
+
 export class ToolRuntime {
   private tools: Map<string, Tool> = new Map();
   private approvalHandler?: ApprovalHandler;
+  private defaultTimeoutMs?: number;
 
   constructor(
     private permissionRuntime?: PermissionRuntime,
     private permissionPolicy?: PermissionPolicy,
-  ) {}
+    options?: ToolRuntimeOptions,
+  ) {
+    this.defaultTimeoutMs = validateTimeoutMs(options?.defaultTimeoutMs);
+  }
+
+  setDefaultTimeout(ms: number | undefined): void {
+    this.defaultTimeoutMs = validateTimeoutMs(ms);
+  }
+
+  getDefaultTimeout(): number | undefined {
+    return this.defaultTimeoutMs;
+  }
 
   setPermissionPolicy(policy: PermissionPolicy | undefined): void {
     this.permissionPolicy = policy;
@@ -114,7 +141,7 @@ export class ToolRuntime {
     name: string,
     args: Record<string, unknown>,
     signal?: AbortSignal,
-    opts?: { skipPermissionCheck?: boolean },
+    opts?: { skipPermissionCheck?: boolean; timeoutMs?: number },
   ): Promise<string> {
     const tool = this.tools.get(name);
     if (!tool) {
@@ -132,10 +159,71 @@ export class ToolRuntime {
       }
     }
 
+    const effectiveTimeoutMs =
+      opts?.timeoutMs !== undefined
+        ? validateTimeoutMs(opts.timeoutMs)
+        : this.defaultTimeoutMs;
+
+    if (effectiveTimeoutMs === undefined) {
+      try {
+        return await tool.execute(args, signal);
+      } catch (err) {
+        // Re-throw abort/cancellation errors so AgentLoop routes them to cancellation
+        if (
+          signal?.aborted ||
+          (err instanceof Error &&
+            (err.name === "AbortError" || (err as NodeJS.ErrnoException).code === "ABORT_ERR"))
+        ) {
+          throw err;
+        }
+        return `Error: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+
+    const linkedController = new AbortController();
+    let timedOut = false;
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+
+    const onExternalAbort = () => {
+      linkedController.abort(signal?.reason);
+    };
+    if (signal) {
+      if (signal.aborted) {
+        linkedController.abort(signal.reason);
+      } else {
+        signal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+
+    const timeoutSentinel = Symbol("tool-timeout");
+    const execPromise = Promise.resolve().then(() =>
+      tool.execute(args, linkedController.signal),
+    );
+    // Avoid unhandled rejection if tool rejects after timeout already resolved the race
+    execPromise.catch(() => {});
+
+    const timeoutPromise = new Promise<typeof timeoutSentinel>((resolve) => {
+      timeoutHandle = setTimeout(() => {
+        timedOut = true;
+        resolve(timeoutSentinel);
+        linkedController.abort(
+          new Error(`tool "${name}" timed out after ${effectiveTimeoutMs}ms`),
+        );
+      }, effectiveTimeoutMs);
+      timeoutHandle.unref?.();
+    });
+
     try {
-      return await tool.execute(args, signal);
+      const result = await Promise.race([execPromise, timeoutPromise]);
+      if (result === timeoutSentinel) {
+        return `Error: tool "${name}" timed out after ${effectiveTimeoutMs}ms`;
+      }
+      return result;
     } catch (err) {
-      // Re-throw abort/cancellation errors so AgentLoop routes them to cancellation
+      if (timedOut && !signal?.aborted) {
+        return `Error: tool "${name}" timed out after ${effectiveTimeoutMs}ms`;
+      }
+      // Re-throw external abort/cancellation errors so AgentLoop routes them to cancellation
       if (
         signal?.aborted ||
         (err instanceof Error &&
@@ -144,6 +232,13 @@ export class ToolRuntime {
         throw err;
       }
       return `Error: ${err instanceof Error ? err.message : String(err)}`;
+    } finally {
+      if (timeoutHandle !== undefined) {
+        clearTimeout(timeoutHandle);
+      }
+      if (signal) {
+        signal.removeEventListener("abort", onExternalAbort);
+      }
     }
   }
 }

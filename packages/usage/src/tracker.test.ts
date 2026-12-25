@@ -283,4 +283,91 @@ describe("UsageTracker", () => {
       expect(line.length).toBe(firstLen);
     }
   });
+
+  it("formats detailed cost breakdown with cache hit %, cache savings, and optional cache write row", () => {
+    const tracker = new UsageTracker("anthropic", "claude-sonnet-4-5", {
+      storageDir: tempDir,
+    });
+    // Turn 1: cache write (200k creation + 100k uncached = 300k total input), 50k output
+    const turn1 = tracker.recordTokens({
+      input_tokens: 300_000,
+      cached_tokens: 0,
+      cache_creation_tokens: 200_000,
+      output_tokens: 50_000,
+      reasoning_tokens: 10_000,
+    });
+    // uncached: 100k * 3.0 = 0.30; cacheWrite: 200k * 3.75 = 0.75; output: 50k * 15 = 0.75; reasoning: 10k * 15 = 0.15
+    expect(turn1.cache_write_cost).toBeCloseTo(0.75, 6);
+    expect(turn1.total_cost).toBeCloseTo(1.95, 6);
+
+    // Turn 2: cache read (200k cached + 100k uncached = 300k total input), 20k output
+    tracker.recordTokens({
+      input_tokens: 300_000,
+      cached_tokens: 200_000,
+      output_tokens: 20_000,
+      reasoning_tokens: 0,
+    });
+    // Total input = 600k, cached = 200k (33.3%), cache creation = 200k, uncached = 200k
+    // Cache savings: (200_000 / 1e6) * (3.0 - 0.3) = 0.540000
+    const breakdown = tracker.formatCostBreakdown();
+    expect(breakdown).toContain("Cost Breakdown");
+    expect(breakdown).toContain("anthropic/claude-sonnet-4-5");
+    expect(breakdown).toContain("Turns:         2");
+    expect(breakdown).toContain("Input:");
+    expect(breakdown).toContain("$0.600000");
+    expect(breakdown).toContain("Cached read:");
+    expect(breakdown).toContain("$0.060000");
+    expect(breakdown).toContain("Cache write:");
+    expect(breakdown).toContain("$0.750000");
+    expect(breakdown).toContain("Output:");
+    expect(breakdown).toContain("$1.050000");
+    expect(breakdown).toContain("Reasoning:");
+    expect(breakdown).toContain("$0.150000");
+    expect(breakdown).toContain("Total cost:    $2.610000");
+    expect(breakdown).toContain("Cache hit:     33.3%");
+    expect(breakdown).toContain("Cache savings: $0.540000");
+
+    // Verify box borders stay perfectly aligned
+    const lines = breakdown.split("\n");
+    const width = lines[0]!.length;
+    for (const line of lines) {
+      expect(line.length).toBe(width);
+    }
+  });
+
+  it("omits Cache write row in formatCostBreakdown() when cache_creation_tokens is 0 or absent", () => {
+    const tracker = new UsageTracker("cloudbase-anthropic", "hy4-flash", {
+      storageDir: tempDir,
+    });
+    tracker.recordTokens({
+      input_tokens: 1_000_000,
+      cached_tokens: 800_000,
+      output_tokens: 100_000,
+      reasoning_tokens: 0,
+    });
+    // Cache savings: (800_000 / 1e6) * (0.07 - 0.003) = 0.8 * 0.067 = 0.053600
+    const breakdown = tracker.formatCostBreakdown();
+    expect(breakdown).not.toContain("Cache write:");
+    expect(breakdown).toContain("Cache hit:     80.0%");
+    expect(breakdown).toContain("Cache savings: $0.053600");
+  });
+
+  it("persists cache_creation_tokens and cache_write_cost delta in saveSession()", () => {
+    const tracker = new UsageTracker("anthropic", "claude-haiku-4-5", {
+      storageDir: tempDir,
+    });
+    tracker.recordTokens({
+      input_tokens: 100_000,
+      cached_tokens: 0,
+      cache_creation_tokens: 100_000,
+      output_tokens: 10_000,
+      reasoning_tokens: 0,
+    });
+    tracker.saveSession();
+    expect(tracker.getSessionTokens().cache_creation_tokens).toBe(100_000);
+    expect(tracker.getSessionCost().cache_write_cost).toBeCloseTo(0.125, 6);
+    const daily = tracker.getDailyStats();
+    expect(daily.sessions).toBe(1);
+    expect(daily.total_cost).toBeCloseTo(0.175, 6);
+  });
 });

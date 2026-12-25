@@ -55,6 +55,8 @@ export class UsageTracker {
   private sessionId: string;
   /** Number of turns recorded in this session. */
   private turnCount = 0;
+  /** Accumulated unrounded cache savings in USD across turns. */
+  private rawCacheSavingsUsd = 0;
   /** Snapshot of session cost already persisted via saveSession() to avoid double counting. */
   private savedTokens: TokenUsage = {
     input_tokens: 0,
@@ -128,15 +130,30 @@ export class UsageTracker {
     this.turnCount += 1;
     this.sessionTokens.input_tokens += tokens.input_tokens;
     this.sessionTokens.cached_tokens += tokens.cached_tokens;
+    const cacheCreation = Math.max(0, tokens.cache_creation_tokens ?? 0);
+    if (cacheCreation > 0) {
+      this.sessionTokens.cache_creation_tokens =
+        (this.sessionTokens.cache_creation_tokens ?? 0) + cacheCreation;
+    }
     this.sessionTokens.output_tokens += tokens.output_tokens;
     this.sessionTokens.reasoning_tokens += tokens.reasoning_tokens;
 
-    const deltaCost = calculateCost(tokens, this.getPrice());
+    const price = this.getPrice();
+    const deltaCost = calculateCost(tokens, price);
     this.sessionCost.input_cost = roundCost(this.sessionCost.input_cost + deltaCost.input_cost);
     this.sessionCost.cached_cost = roundCost(this.sessionCost.cached_cost + deltaCost.cached_cost);
+    if (deltaCost.cache_write_cost !== undefined && deltaCost.cache_write_cost > 0) {
+      this.sessionCost.cache_write_cost = roundCost(
+        (this.sessionCost.cache_write_cost ?? 0) + deltaCost.cache_write_cost,
+      );
+    }
     this.sessionCost.output_cost = roundCost(this.sessionCost.output_cost + deltaCost.output_cost);
     this.sessionCost.reasoning_cost = roundCost(this.sessionCost.reasoning_cost + deltaCost.reasoning_cost);
     this.sessionCost.total_cost = roundCost(this.sessionCost.total_cost + deltaCost.total_cost);
+
+    if (tokens.cached_tokens > 0 && price.input > price.cached) {
+      this.rawCacheSavingsUsd += (tokens.cached_tokens / 1_000_000) * (price.input - price.cached);
+    }
 
     return { ...deltaCost };
   }
@@ -187,15 +204,23 @@ export class UsageTracker {
   saveSession(): void {
     if (!this.enabled) return;
 
+    const unsavedCacheCreation =
+      (this.sessionTokens.cache_creation_tokens ?? 0) -
+      (this.savedTokens.cache_creation_tokens ?? 0);
     const deltaTokens: TokenUsage = {
       input_tokens: this.sessionTokens.input_tokens - this.savedTokens.input_tokens,
       cached_tokens: this.sessionTokens.cached_tokens - this.savedTokens.cached_tokens,
+      ...(unsavedCacheCreation > 0 ? { cache_creation_tokens: unsavedCacheCreation } : {}),
       output_tokens: this.sessionTokens.output_tokens - this.savedTokens.output_tokens,
       reasoning_tokens: this.sessionTokens.reasoning_tokens - this.savedTokens.reasoning_tokens,
     };
+    const unsavedCacheWriteCost = roundCost(
+      (this.sessionCost.cache_write_cost ?? 0) - (this.savedCost.cache_write_cost ?? 0),
+    );
     const deltaCost: CostBreakdown = {
       input_cost: roundCost(this.sessionCost.input_cost - this.savedCost.input_cost),
       cached_cost: roundCost(this.sessionCost.cached_cost - this.savedCost.cached_cost),
+      ...(unsavedCacheWriteCost > 0 ? { cache_write_cost: unsavedCacheWriteCost } : {}),
       output_cost: roundCost(this.sessionCost.output_cost - this.savedCost.output_cost),
       reasoning_cost: roundCost(this.sessionCost.reasoning_cost - this.savedCost.reasoning_cost),
       total_cost: roundCost(this.sessionCost.total_cost - this.savedCost.total_cost),
@@ -204,6 +229,7 @@ export class UsageTracker {
     const hasDelta =
       deltaTokens.input_tokens > 0 ||
       deltaTokens.cached_tokens > 0 ||
+      unsavedCacheCreation > 0 ||
       deltaTokens.output_tokens > 0 ||
       deltaTokens.reasoning_tokens > 0 ||
       deltaCost.total_cost > 0;
@@ -251,6 +277,63 @@ export class UsageTracker {
     ];
 
     return lines.join("\n");
+  }
+
+  /**
+   * Format detailed per-component USD cost breakdown (input, cached, optional cache write,
+   * output, reasoning), cache hit percentage, and estimated prompt cache savings in USD.
+   */
+  formatCostBreakdown(): string {
+    const tokens = this.sessionTokens;
+    const cost = this.sessionCost;
+    const cacheCreation = tokens.cache_creation_tokens ?? 0;
+    const cacheWriteCost = cost.cache_write_cost ?? 0;
+    const uncachedInput = Math.max(0, tokens.input_tokens - tokens.cached_tokens - cacheCreation);
+    const cacheHitPct = `${(this.getCacheHitRate() * 100).toFixed(1)}%`;
+    const cacheSavings = roundCost(this.rawCacheSavingsUsd);
+
+    const fmtTok = (n: number) => `${n.toLocaleString("en-US")} tok`;
+    const componentRows: Array<[string, string, string]> = [
+      ["Input:", fmtTok(uncachedInput), `$${cost.input_cost.toFixed(6)}`],
+      ["Cached read:", fmtTok(tokens.cached_tokens), `$${cost.cached_cost.toFixed(6)}`],
+    ];
+    if (cacheCreation > 0 || cacheWriteCost > 0) {
+      componentRows.push(["Cache write:", fmtTok(cacheCreation), `$${cacheWriteCost.toFixed(6)}`]);
+    }
+    componentRows.push(
+      ["Output:", fmtTok(tokens.output_tokens), `$${cost.output_cost.toFixed(6)}`],
+      ["Reasoning:", fmtTok(tokens.reasoning_tokens), `$${cost.reasoning_cost.toFixed(6)}`],
+    );
+
+    const tokColWidth = Math.max(...componentRows.map(([, tok]) => tok.length));
+    const formattedComponents = componentRows.map(
+      ([label, tok, usd]) => `${label.padEnd(15)}${tok.padEnd(tokColWidth + 3)}${usd}`,
+    );
+
+    const headerRows = [
+      `Model:         ${this.provider}/${this.model}`,
+      `Turns:         ${this.turnCount}`,
+    ];
+    const summaryRows = [
+      `Total cost:    $${cost.total_cost.toFixed(6)}`,
+      `Cache hit:     ${cacheHitPct}`,
+      `Cache savings: $${cacheSavings.toFixed(6)}`,
+    ];
+
+    const allTextRows = [...headerRows, ...formattedComponents, ...summaryRows];
+    const width = Math.max(48, ...allTextRows.map((text) => text.length + 2));
+    const row = (text: string) => `│ ${text.padEnd(width - 2)} │`;
+    const divider = `│ ${"─".repeat(width - 2)} │`;
+
+    return [
+      `╭─ Cost Breakdown ${"─".repeat(width - 17)}╮`,
+      ...headerRows.map(row),
+      divider,
+      ...formattedComponents.map(row),
+      divider,
+      ...summaryRows.map(row),
+      `╰${"─".repeat(width)}╯`,
+    ].join("\n");
   }
 
   /** Format daily status for display using the daily limit ratio specifically. */

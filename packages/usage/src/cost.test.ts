@@ -84,6 +84,72 @@ describe("calculateCost", () => {
     // cached: 200/1M * 0.07
     expect(cost.cached_cost).toBeCloseTo(0.000014, 6);
   });
+
+  it("omits cache_write_cost when cache_creation_tokens is undefined", () => {
+    const cost = calculateCost(
+      { input_tokens: 1_000_000, cached_tokens: 0, output_tokens: 0, reasoning_tokens: 0 },
+      DEEPSEEK_PRICE,
+    );
+    expect(cost.cache_write_cost).toBeUndefined();
+    expect(cost.total_cost).toBeCloseTo(0.14, 6);
+  });
+
+  it("returns cache_write_cost of 0 when cache_creation_tokens is 0", () => {
+    const cost = calculateCost(
+      {
+        input_tokens: 1_000_000,
+        cached_tokens: 0,
+        cache_creation_tokens: 0,
+        output_tokens: 0,
+        reasoning_tokens: 0,
+      },
+      DEEPSEEK_PRICE,
+    );
+    expect(cost.cache_write_cost).toBe(0);
+    expect(cost.total_cost).toBeCloseTo(0.14, 6);
+  });
+
+  it("defaults cacheWrite rate to input * 1.25 when cacheWrite is omitted", () => {
+    const price: ModelPrice = { input: 3.0, cached: 0.3, output: 15.0 };
+    const cost = calculateCost(
+      {
+        input_tokens: 1_000_000,
+        cached_tokens: 200_000,
+        cache_creation_tokens: 400_000,
+        output_tokens: 100_000,
+        reasoning_tokens: 0,
+      },
+      price,
+    );
+    // uncached input: 400k / 1M * 3.0 = 1.20
+    // cached read: 200k / 1M * 0.3 = 0.06
+    // cache write: 400k / 1M * (3.0 * 1.25 = 3.75) = 1.50
+    // output: 100k / 1M * 15.0 = 1.50
+    // total: 4.26
+    expect(cost.input_cost).toBeCloseTo(1.2, 6);
+    expect(cost.cached_cost).toBeCloseTo(0.06, 6);
+    expect(cost.cache_write_cost).toBeCloseTo(1.5, 6);
+    expect(cost.output_cost).toBeCloseTo(1.5, 6);
+    expect(cost.total_cost).toBeCloseTo(4.26, 6);
+  });
+
+  it("uses explicit cacheWrite rate when provided on ModelPrice", () => {
+    const price: ModelPrice = { input: 3.0, cached: 0.3, cacheWrite: 6.0, output: 15.0 };
+    const cost = calculateCost(
+      {
+        input_tokens: 1_000_000,
+        cached_tokens: 0,
+        cache_creation_tokens: 500_000,
+        output_tokens: 0,
+        reasoning_tokens: 0,
+      },
+      price,
+    );
+    // uncached: 500k * 3.0 = 1.50; cacheWrite: 500k * 6.0 = 3.00 => 4.50
+    expect(cost.input_cost).toBeCloseTo(1.5, 6);
+    expect(cost.cache_write_cost).toBeCloseTo(3.0, 6);
+    expect(cost.total_cost).toBeCloseTo(4.5, 6);
+  });
 });
 
 describe("formatCost", () => {

@@ -1,8 +1,26 @@
+import type { Provider, StreamingBus } from "@helm/core";
 import {
   OpenAICompatibleProvider,
   normalizeModelId,
   type OpenAICompatibleProviderOptions,
 } from "./openai-compatible-provider.js";
+import {
+  AnthropicProvider,
+  type AnthropicAuthStyle,
+  type AnthropicProviderOptions,
+} from "./anthropic-provider.js";
+
+export type ProviderProtocol = "openai" | "anthropic";
+
+export interface ConfigurableProvider extends Provider {
+  getModel(): string;
+  setModel(model: string): void;
+  getRawModel(): string;
+  getContextWindowHint(): number | undefined;
+  getMaxTokens(): number;
+  setMaxTokens(maxTokens: number): void;
+  setStreamingBus(bus: StreamingBus | undefined): void;
+}
 
 export type ProviderPresetName =
   | "deepseek"
@@ -11,10 +29,14 @@ export type ProviderPresetName =
   | "ollama"
   | "groq"
   | "cloudbase"
+  | "anthropic"
+  | "cloudbase-anthropic"
   | "custom";
 
 export interface ProviderPreset {
   name: ProviderPresetName;
+  protocol: ProviderProtocol;
+  authStyle?: AnthropicAuthStyle;
   baseURL: string;
   defaultModel: string;
   apiKeyEnv: string;
@@ -25,6 +47,7 @@ export interface ProviderPreset {
 export const PROVIDER_PRESETS: Record<ProviderPresetName, ProviderPreset> = {
   deepseek: {
     name: "deepseek",
+    protocol: "openai",
     baseURL: "https://api.deepseek.com",
     defaultModel: "deepseek-v4-flash",
     apiKeyEnv: "DEEPSEEK_API_KEY",
@@ -32,6 +55,7 @@ export const PROVIDER_PRESETS: Record<ProviderPresetName, ProviderPreset> = {
   },
   openai: {
     name: "openai",
+    protocol: "openai",
     baseURL: "https://api.openai.com/v1",
     defaultModel: "gpt-4.1-mini",
     apiKeyEnv: "OPENAI_API_KEY",
@@ -39,6 +63,7 @@ export const PROVIDER_PRESETS: Record<ProviderPresetName, ProviderPreset> = {
   },
   openrouter: {
     name: "openrouter",
+    protocol: "openai",
     baseURL: "https://openrouter.ai/api/v1",
     defaultModel: "anthropic/claude-sonnet-4",
     apiKeyEnv: "OPENROUTER_API_KEY",
@@ -50,6 +75,7 @@ export const PROVIDER_PRESETS: Record<ProviderPresetName, ProviderPreset> = {
   },
   ollama: {
     name: "ollama",
+    protocol: "openai",
     baseURL: "http://localhost:11434/v1",
     defaultModel: "qwen2.5-coder",
     apiKeyEnv: "OLLAMA_API_KEY",
@@ -57,6 +83,7 @@ export const PROVIDER_PRESETS: Record<ProviderPresetName, ProviderPreset> = {
   },
   groq: {
     name: "groq",
+    protocol: "openai",
     baseURL: "https://api.groq.com/openai/v1",
     defaultModel: "llama-3.3-70b-versatile",
     apiKeyEnv: "GROQ_API_KEY",
@@ -64,6 +91,25 @@ export const PROVIDER_PRESETS: Record<ProviderPresetName, ProviderPreset> = {
   },
   cloudbase: {
     name: "cloudbase",
+    protocol: "openai",
+    baseURL: "",
+    defaultModel: "hy4-flash",
+    apiKeyEnv: "CLOUDBASE_API_KEY",
+    requiresApiKey: true,
+  },
+  anthropic: {
+    name: "anthropic",
+    protocol: "anthropic",
+    authStyle: "x-api-key",
+    baseURL: "https://api.anthropic.com",
+    defaultModel: "claude-sonnet-4",
+    apiKeyEnv: "ANTHROPIC_API_KEY",
+    requiresApiKey: true,
+  },
+  "cloudbase-anthropic": {
+    name: "cloudbase-anthropic",
+    protocol: "anthropic",
+    authStyle: "bearer",
     baseURL: "",
     defaultModel: "hy4-flash",
     apiKeyEnv: "CLOUDBASE_API_KEY",
@@ -71,6 +117,7 @@ export const PROVIDER_PRESETS: Record<ProviderPresetName, ProviderPreset> = {
   },
   custom: {
     name: "custom",
+    protocol: "openai",
     baseURL: "",
     defaultModel: "gpt-4.1-mini",
     apiKeyEnv: "HELM_API_KEY",
@@ -85,6 +132,8 @@ export const VALID_PROVIDER_PRESETS: readonly ProviderPresetName[] = [
   "ollama",
   "groq",
   "cloudbase",
+  "anthropic",
+  "cloudbase-anthropic",
   "custom",
 ];
 
@@ -141,7 +190,7 @@ export function resolvePresetConfig(
   const apiKey = rawKey || (presetName === "custom" ? "custom" : "ollama");
 
   let baseURL: string;
-  if (presetName === "cloudbase") {
+  if (presetName === "cloudbase" || presetName === "cloudbase-anthropic") {
     const envId = env.CLOUDBASE_ENV_ID?.trim();
     baseURL =
       overrides.baseURL?.trim() ||
@@ -149,7 +198,7 @@ export function resolvePresetConfig(
       (envId ? `https://${envId}.api.tcloudbasegateway.com/v1/ai/cloudbase` : "");
     if (!baseURL) {
       throw new Error(
-        'Provider "cloudbase" requires a base URL. Pass --base-url, or set CLOUDBASE_BASE_URL or CLOUDBASE_ENV_ID.',
+        `Provider "${preset.name}" requires a base URL. Pass --base-url, or set CLOUDBASE_BASE_URL or CLOUDBASE_ENV_ID.`,
       );
     }
   } else if (presetName === "custom") {
@@ -200,11 +249,45 @@ export function resolvePresetConfig(
   };
 }
 
+export type CreateProviderOptions = PresetOverrides &
+  Omit<
+    OpenAICompatibleProviderOptions,
+    "apiKey" | "model" | "baseURL" | "defaultHeaders" | "maxTokens"
+  > &
+  Omit<
+    AnthropicProviderOptions,
+    "apiKey" | "model" | "baseURL" | "defaultHeaders" | "maxTokens"
+  >;
+
 export function createProviderFromPreset(
   presetName: ProviderPresetName,
-  opts: PresetOverrides & Omit<OpenAICompatibleProviderOptions, "apiKey" | "model" | "baseURL" | "defaultHeaders" | "maxTokens"> = {},
-): OpenAICompatibleProvider {
-  const { apiKey, model, baseURL, maxTokens, defaultHeaders, env, ...rest } = opts;
+  opts: CreateProviderOptions = {},
+): ConfigurableProvider {
+  const {
+    apiKey,
+    model,
+    baseURL,
+    maxTokens,
+    defaultHeaders,
+    env,
+    // Shared options
+    temperature,
+    timeout,
+    onText,
+    streamingBus,
+    // OpenAI-only options
+    maxRetries,
+    includeUsage,
+    stream,
+    reasoningEffort,
+    // Anthropic-only options
+    anthropicVersion,
+    authStyle,
+    promptCaching,
+    thinkingBudgetTokens,
+    fetchFn,
+  } = opts;
+
   const resolved = resolvePresetConfig(presetName, {
     apiKey,
     model,
@@ -213,12 +296,39 @@ export function createProviderFromPreset(
     defaultHeaders,
     env,
   });
+
+  if (resolved.preset.protocol === "anthropic") {
+    return new AnthropicProvider({
+      apiKey: resolved.apiKey,
+      model: resolved.rawModel ?? resolved.model,
+      baseURL: resolved.baseURL,
+      ...(resolved.maxTokens !== undefined ? { maxTokens: resolved.maxTokens } : {}),
+      ...(resolved.defaultHeaders ? { defaultHeaders: resolved.defaultHeaders } : {}),
+      ...(temperature !== undefined ? { temperature } : {}),
+      ...(timeout !== undefined ? { timeout } : {}),
+      ...(onText ? { onText } : {}),
+      ...(streamingBus ? { streamingBus } : {}),
+      ...(anthropicVersion !== undefined ? { anthropicVersion } : {}),
+      authStyle: authStyle ?? resolved.preset.authStyle ?? "auto",
+      ...(promptCaching !== undefined ? { promptCaching } : {}),
+      ...(thinkingBudgetTokens !== undefined ? { thinkingBudgetTokens } : {}),
+      ...(fetchFn ? { fetchFn } : {}),
+    });
+  }
+
   return new OpenAICompatibleProvider({
-    ...rest,
     apiKey: resolved.apiKey,
     model: resolved.rawModel ?? resolved.model,
     baseURL: resolved.baseURL,
     ...(resolved.maxTokens !== undefined ? { maxTokens: resolved.maxTokens } : {}),
     ...(resolved.defaultHeaders ? { defaultHeaders: resolved.defaultHeaders } : {}),
+    ...(temperature !== undefined ? { temperature } : {}),
+    ...(timeout !== undefined ? { timeout } : {}),
+    ...(onText ? { onText } : {}),
+    ...(streamingBus ? { streamingBus } : {}),
+    ...(maxRetries !== undefined ? { maxRetries } : {}),
+    ...(includeUsage !== undefined ? { includeUsage } : {}),
+    ...(stream !== undefined ? { stream } : {}),
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
   });
 }

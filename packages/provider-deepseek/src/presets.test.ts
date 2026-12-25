@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
   PROVIDER_PRESETS,
   VALID_PROVIDER_PRESETS,
@@ -6,9 +6,11 @@ import {
   resolvePresetConfig,
   createProviderFromPreset,
 } from "./presets.js";
+import { AnthropicProvider } from "./anthropic-provider.js";
+import { OpenAICompatibleProvider } from "./openai-compatible-provider.js";
 
 describe("provider presets", () => {
-  it("lists all 7 supported presets", () => {
+  it("lists all 9 supported presets with protocol metadata", () => {
     expect(VALID_PROVIDER_PRESETS).toEqual([
       "deepseek",
       "openai",
@@ -16,13 +18,23 @@ describe("provider presets", () => {
       "ollama",
       "groq",
       "cloudbase",
+      "anthropic",
+      "cloudbase-anthropic",
       "custom",
     ]);
     expect(isProviderPresetName("openrouter")).toBe(true);
     expect(isProviderPresetName("cloudbase")).toBe(true);
+    expect(isProviderPresetName("anthropic")).toBe(true);
+    expect(isProviderPresetName("cloudbase-anthropic")).toBe(true);
     expect(isProviderPresetName("custom")).toBe(true);
     expect(isProviderPresetName("unknown")).toBe(false);
     expect(PROVIDER_PRESETS.openrouter.defaultHeaders?.["X-Title"]).toBe("Helm");
+    expect(PROVIDER_PRESETS.deepseek.protocol).toBe("openai");
+    expect(PROVIDER_PRESETS.cloudbase.protocol).toBe("openai");
+    expect(PROVIDER_PRESETS.anthropic.protocol).toBe("anthropic");
+    expect(PROVIDER_PRESETS.anthropic.authStyle).toBe("x-api-key");
+    expect(PROVIDER_PRESETS["cloudbase-anthropic"].protocol).toBe("anthropic");
+    expect(PROVIDER_PRESETS["cloudbase-anthropic"].authStyle).toBe("bearer");
   });
 
   it("allows ollama without an API key and requires keys for hosted presets", () => {
@@ -40,52 +52,72 @@ describe("provider presets", () => {
     expect(openai.apiKey).toBe("test-key");
   });
 
-  it("resolves cloudbase preset via overrides.baseURL, CLOUDBASE_BASE_URL, or CLOUDBASE_ENV_ID", () => {
-    // Missing API key
-    expect(() =>
-      resolvePresetConfig("cloudbase", { env: { CLOUDBASE_ENV_ID: "env-123" } }),
-    ).toThrow(/CLOUDBASE_API_KEY/);
+  it("resolves anthropic preset with ANTHROPIC_API_KEY and model normalization", () => {
+    expect(() => resolvePresetConfig("anthropic", { env: {} })).toThrow(/ANTHROPIC_API_KEY/);
 
-    // Missing baseURL / env id
-    expect(() =>
-      resolvePresetConfig("cloudbase", { env: { CLOUDBASE_API_KEY: "cb-key" } }),
-    ).toThrow(/CLOUDBASE_BASE_URL.*CLOUDBASE_ENV_ID/);
-
-    // Resolved from CLOUDBASE_ENV_ID
-    const fromEnvId = resolvePresetConfig("cloudbase", {
-      env: { CLOUDBASE_API_KEY: "cb-key", CLOUDBASE_ENV_ID: "my-env-123" },
+    const resolved = resolvePresetConfig("anthropic", {
+      env: { ANTHROPIC_API_KEY: "sk-ant-test" },
+      model: "claude-sonnet-4[1m]",
+      maxTokens: 16384,
     });
-    expect(fromEnvId.baseURL).toBe(
-      "https://my-env-123.api.tcloudbasegateway.com/v1/ai/cloudbase",
-    );
-    expect(fromEnvId.model).toBe("hy4-flash");
-    expect(fromEnvId.apiKey).toBe("cb-key");
+    expect(resolved.preset.protocol).toBe("anthropic");
+    expect(resolved.preset.authStyle).toBe("x-api-key");
+    expect(resolved.baseURL).toBe("https://api.anthropic.com");
+    expect(resolved.apiKey).toBe("sk-ant-test");
+    expect(resolved.model).toBe("claude-sonnet-4");
+    expect(resolved.rawModel).toBe("claude-sonnet-4[1m]");
+    expect(resolved.contextWindowHint).toBe(1_000_000);
+    expect(resolved.maxTokens).toBe(16384);
+  });
 
-    // CLOUDBASE_BASE_URL takes precedence over CLOUDBASE_ENV_ID
-    const fromBaseEnv = resolvePresetConfig("cloudbase", {
-      env: {
-        CLOUDBASE_API_KEY: "cb-key",
-        CLOUDBASE_ENV_ID: "ignored-id",
-        CLOUDBASE_BASE_URL: "https://custom.cb.example/v1",
-      },
-    });
-    expect(fromBaseEnv.baseURL).toBe("https://custom.cb.example/v1");
+  it("resolves cloudbase and cloudbase-anthropic presets via overrides.baseURL, CLOUDBASE_BASE_URL, or CLOUDBASE_ENV_ID", () => {
+    for (const presetName of ["cloudbase", "cloudbase-anthropic"] as const) {
+      // Missing API key
+      expect(() =>
+        resolvePresetConfig(presetName, { env: { CLOUDBASE_ENV_ID: "env-123" } }),
+      ).toThrow(/CLOUDBASE_API_KEY/);
 
-    // Explicit override takes precedence over env + normalizes model suffix
-    const fromOverride = resolvePresetConfig("cloudbase", {
-      env: {
-        CLOUDBASE_API_KEY: "cb-key",
-        CLOUDBASE_BASE_URL: "https://env.cb.example/v1",
-      },
-      baseURL: "https://override.cb.example/v1",
-      model: "hy4-flash[1m]",
-      maxTokens: 32768,
-    });
-    expect(fromOverride.baseURL).toBe("https://override.cb.example/v1");
-    expect(fromOverride.model).toBe("hy4-flash");
-    expect(fromOverride.rawModel).toBe("hy4-flash[1m]");
-    expect(fromOverride.contextWindowHint).toBe(1_000_000);
-    expect(fromOverride.maxTokens).toBe(32768);
+      // Missing baseURL / env id
+      expect(() =>
+        resolvePresetConfig(presetName, { env: { CLOUDBASE_API_KEY: "cb-key" } }),
+      ).toThrow(/CLOUDBASE_BASE_URL.*CLOUDBASE_ENV_ID/);
+
+      // Resolved from CLOUDBASE_ENV_ID
+      const fromEnvId = resolvePresetConfig(presetName, {
+        env: { CLOUDBASE_API_KEY: "cb-key", CLOUDBASE_ENV_ID: "my-env-123" },
+      });
+      expect(fromEnvId.baseURL).toBe(
+        "https://my-env-123.api.tcloudbasegateway.com/v1/ai/cloudbase",
+      );
+      expect(fromEnvId.model).toBe("hy4-flash");
+      expect(fromEnvId.apiKey).toBe("cb-key");
+
+      // CLOUDBASE_BASE_URL takes precedence over CLOUDBASE_ENV_ID
+      const fromBaseEnv = resolvePresetConfig(presetName, {
+        env: {
+          CLOUDBASE_API_KEY: "cb-key",
+          CLOUDBASE_ENV_ID: "ignored-id",
+          CLOUDBASE_BASE_URL: "https://custom.cb.example/v1",
+        },
+      });
+      expect(fromBaseEnv.baseURL).toBe("https://custom.cb.example/v1");
+
+      // Explicit override takes precedence over env + normalizes model suffix
+      const fromOverride = resolvePresetConfig(presetName, {
+        env: {
+          CLOUDBASE_API_KEY: "cb-key",
+          CLOUDBASE_BASE_URL: "https://env.cb.example/v1",
+        },
+        baseURL: "https://override.cb.example/v1",
+        model: "hy4-flash[1m]",
+        maxTokens: 32768,
+      });
+      expect(fromOverride.baseURL).toBe("https://override.cb.example/v1");
+      expect(fromOverride.model).toBe("hy4-flash");
+      expect(fromOverride.rawModel).toBe("hy4-flash[1m]");
+      expect(fromOverride.contextWindowHint).toBe(1_000_000);
+      expect(fromOverride.maxTokens).toBe(32768);
+    }
   });
 
   it("resolves custom preset with strict baseURL requirement and flexible optional API key", () => {
@@ -127,8 +159,9 @@ describe("provider presets", () => {
     expect(helmKey.apiKey).toBe("helm-key");
   });
 
-  it("creates OpenAICompatibleProvider supporting live getModel/setModel, maxTokens, and contextWindowHint", () => {
+  it("creates OpenAICompatibleProvider for openai protocol presets and AnthropicProvider for anthropic protocol presets", async () => {
     const provider = createProviderFromPreset("ollama", { env: {}, maxTokens: 8192 });
+    expect(provider).toBeInstanceOf(OpenAICompatibleProvider);
     expect(provider.getModel()).toBe("qwen2.5-coder");
     expect(provider.getMaxTokens()).toBe(8192);
     provider.setModel("deepseek-r1:7b");
@@ -140,9 +173,53 @@ describe("provider presets", () => {
       model: "hy4-flash[1m]",
       maxTokens: 24576,
     });
+    expect(cbProvider).toBeInstanceOf(OpenAICompatibleProvider);
     expect(cbProvider.getModel()).toBe("hy4-flash");
     expect(cbProvider.getRawModel()).toBe("hy4-flash[1m]");
     expect(cbProvider.getContextWindowHint()).toBe(1_000_000);
     expect(cbProvider.getMaxTokens()).toBe(24576);
+
+    const seenCalls: Array<{ url: string; headers: Record<string, string> }> = [];
+    const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      seenCalls.push({
+        url: String(input),
+        headers: (init?.headers ?? {}) as Record<string, string>,
+      });
+      return new Response('event: message_stop\ndata: {"type":"message_stop"}\n\n', {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    }) as unknown as typeof fetch;
+
+    const anthropicProvider = createProviderFromPreset("anthropic", {
+      env: { ANTHROPIC_API_KEY: "sk-ant-live" },
+      model: "claude-sonnet-4[1m]",
+      maxTokens: 12000,
+      fetchFn: mockFetch,
+    });
+    expect(anthropicProvider).toBeInstanceOf(AnthropicProvider);
+    expect(anthropicProvider.getModel()).toBe("claude-sonnet-4");
+    expect(anthropicProvider.getRawModel()).toBe("claude-sonnet-4[1m]");
+    expect(anthropicProvider.getContextWindowHint()).toBe(1_000_000);
+    expect(anthropicProvider.getMaxTokens()).toBe(12000);
+    await anthropicProvider.send([{ role: "user", content: "hi" }]);
+    expect(seenCalls[0]?.url).toBe("https://api.anthropic.com/v1/messages");
+    expect(seenCalls[0]?.headers["x-api-key"]).toBe("sk-ant-live");
+
+    const cbAnthropicProvider = createProviderFromPreset("cloudbase-anthropic", {
+      env: { CLOUDBASE_API_KEY: "cb-token", CLOUDBASE_ENV_ID: "env-42" },
+      model: "hy4-flash[1m]",
+      fetchFn: mockFetch,
+    });
+    expect(cbAnthropicProvider).toBeInstanceOf(AnthropicProvider);
+    expect(cbAnthropicProvider.getModel()).toBe("hy4-flash");
+    expect(cbAnthropicProvider.getRawModel()).toBe("hy4-flash[1m]");
+    expect(cbAnthropicProvider.getContextWindowHint()).toBe(1_000_000);
+    await cbAnthropicProvider.send([{ role: "user", content: "hi" }]);
+    expect(seenCalls[1]?.url).toBe(
+      "https://env-42.api.tcloudbasegateway.com/v1/ai/cloudbase/v1/messages",
+    );
+    expect(seenCalls[1]?.headers["Authorization"]).toBe("Bearer cb-token");
+    expect(seenCalls[1]?.headers["x-api-key"]).toBeUndefined();
   });
 });

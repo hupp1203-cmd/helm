@@ -1429,5 +1429,184 @@ describe("OpenAICompatibleProvider", () => {
         }
       }
     });
+
+    it("falls back gracefully on HTTP 400 mentioning stream_options and persists includeUsage=false", async () => {
+      const streamOptionsErr = Object.assign(
+        new Error("400 Unrecognized request argument supplied: stream_options"),
+        { status: 400 },
+      );
+      const mockClient = createMockClient([]);
+      vi.mocked(mockClient.chat.completions.create)
+        .mockRejectedValueOnce(streamOptionsErr)
+        .mockResolvedValueOnce(mockStream([textChunk("Recovered!", "stop")]))
+        .mockResolvedValueOnce(mockStream([textChunk("Second turn", "stop")]));
+
+      const provider = makeProvider();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (provider as any).client = mockClient;
+
+      // Turn 1: tries with stream_options, gets 400, immediately retries without stream_options
+      const res1 = asAssistant(await provider.send([{ role: "user", content: "Hi" }]));
+      expect(res1.content).toBe("Recovered!");
+      expect(mockClient.chat.completions.create).toHaveBeenCalledTimes(2);
+      const call1 = mockClient.chat.completions.create.mock.calls[0][0] as MockCreateArgs;
+      const call2 = mockClient.chat.completions.create.mock.calls[1][0] as MockCreateArgs;
+      expect(call1.stream_options).toEqual({ include_usage: true });
+      expect(call2.stream_options).toBeUndefined();
+
+      // Turn 2: skips stream_options directly (only 1 call)
+      const res2 = asAssistant(await provider.send([{ role: "user", content: "Again" }]));
+      expect(res2.content).toBe("Second turn");
+      expect(mockClient.chat.completions.create).toHaveBeenCalledTimes(3);
+      const call3 = mockClient.chat.completions.create.mock.calls[2][0] as MockCreateArgs;
+      expect(call3.stream_options).toBeUndefined();
+    });
+
+    it("triggers stream_options fallback on nested error.param and does not retry on HTTP 500", async () => {
+      const nestedErr = Object.assign(new Error("Bad Request"), {
+        status: 400,
+        error: { param: "stream_options", message: "Unsupported parameter" },
+      });
+      const mockClient = createMockClient([]);
+      vi.mocked(mockClient.chat.completions.create)
+        .mockRejectedValueOnce(nestedErr)
+        .mockResolvedValueOnce(mockStream([textChunk("OK", "stop")]));
+
+      const provider = makeProvider();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (provider as any).client = mockClient;
+
+      const res = asAssistant(await provider.send([{ role: "user", content: "Hi" }]));
+      expect(res.content).toBe("OK");
+      expect(mockClient.chat.completions.create).toHaveBeenCalledTimes(2);
+
+      // HTTP 500 mentioning stream_options must NOT trigger fallback
+      const serverErr = Object.assign(new Error("Internal error near stream_options"), {
+        status: 500,
+      });
+      const mockClient500 = createMockClient([], { throwOnCreate: serverErr });
+      const provider500 = makeProvider();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (provider500 as any).client = mockClient500;
+
+      await expect(provider500.send([{ role: "user", content: "Hi" }])).rejects.toMatchObject({
+        agentError: { category: "server_error", statusCode: 500 },
+      });
+      expect(mockClient500.chat.completions.create).toHaveBeenCalledTimes(1);
+    });
+
+    it("supports non-streaming mode (stream: false) while emitting text, thinking, and tool calls to onText/streamingBus", async () => {
+      const completionResponse = {
+        choices: [
+          {
+            index: 0,
+            finish_reason: "tool_calls",
+            message: {
+              role: "assistant",
+              content: "Checking file now.",
+              reasoning_content: "I should read package.json first.",
+              tool_calls: [
+                {
+                  id: "call_ns_1",
+                  type: "function",
+                  function: { name: "read", arguments: '{"filePath":"package.json"}' },
+                },
+                {
+                  id: "call_ns_bad",
+                  type: "function",
+                  function: { name: "bash", arguments: "{invalid" },
+                },
+              ],
+            },
+          },
+        ],
+        usage: {
+          prompt_tokens: 150,
+          completion_tokens: 45,
+          prompt_tokens_details: { cached_tokens: 50 },
+          completion_tokens_details: { reasoning_tokens: 12 },
+        },
+      };
+
+      const createMock = vi.fn().mockResolvedValueOnce(completionResponse);
+      const mockClient = { chat: { completions: { create: createMock } } };
+
+      const bus = new StreamingBus();
+      const events: StreamingEvent[] = [];
+      bus.on((e) => events.push(e));
+      const textChunks: string[] = [];
+
+      const provider = makeProvider({
+        stream: false,
+        reasoningEffort: "high",
+        onText: (t) => textChunks.push(t),
+        streamingBus: bus,
+      });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (provider as any).client = mockClient;
+
+      const msg = await provider.send([{ role: "user", content: "Inspect" }]);
+      expect(createMock).toHaveBeenCalledTimes(1);
+      const callArg = createMock.mock.calls[0][0] as MockCreateArgs;
+      expect(callArg.stream).toBe(false);
+      expect(callArg.stream_options).toBeUndefined();
+      expect(callArg.reasoning_effort).toBe("high");
+
+      expect(msg.role).toBe("assistant");
+      if (msg.role === "assistant") {
+        expect(msg.content).toBe("Checking file now.");
+        expect(msg.reasoningContent).toBe("I should read package.json first.");
+        expect(msg.finishReason).toBe("tool_calls");
+        expect(msg.toolCalls).toEqual([
+          { id: "call_ns_1", name: "read", args: { filePath: "package.json" } },
+          {
+            id: "call_ns_bad",
+            name: "bash",
+            args: { __parseError: "Invalid JSON arguments", __rawArguments: "{invalid" },
+          },
+        ]);
+        expect(msg.usage).toEqual({
+          inputTokens: 150,
+          outputTokens: 45,
+          cachedTokens: 50,
+          reasoningTokens: 12,
+        });
+      }
+
+      expect(textChunks).toEqual(["Checking file now."]);
+      expect(events).toEqual([
+        { type: "thinking_delta", text: "I should read package.json first." },
+        { type: "text_delta", text: "Checking file now." },
+        {
+          type: "tool_call_delta",
+          id: "call_ns_1",
+          name: "read",
+          argumentsDelta: '{"filePath":"package.json"}',
+        },
+        {
+          type: "tool_call_delta",
+          id: "call_ns_bad",
+          name: "bash",
+          argumentsDelta: "{invalid",
+        },
+      ]);
+    });
+
+    it("forwards reasoningEffort in streaming mode and omits reasoning_effort when unset", async () => {
+      const mockClient = createMockClient([textChunk("Done", "stop")]);
+      const withEffort = makeProvider({ reasoningEffort: "medium" });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (withEffort as any).client = mockClient;
+      await withEffort.send([{ role: "user", content: "Think" }]);
+      const arg1 = mockClient.chat.completions.create.mock.calls[0][0] as MockCreateArgs;
+      expect(arg1.reasoning_effort).toBe("medium");
+
+      const withoutEffort = makeProvider();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (withoutEffort as any).client = mockClient;
+      await withoutEffort.send([{ role: "user", content: "Quick" }]);
+      const arg2 = mockClient.chat.completions.create.mock.calls[1][0] as MockCreateArgs;
+      expect("reasoning_effort" in arg2).toBe(false);
+    });
   });
 });

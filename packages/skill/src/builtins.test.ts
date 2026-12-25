@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { SkillRegistry } from "./registry.js";
-import { createBuiltinSkills } from "./builtins.js";
+import { createBuiltinSkills, createCostSkill } from "./builtins.js";
 import type { BuiltinDeps } from "./builtins.js";
 import type { SkillContext } from "./types.js";
 
@@ -42,6 +42,8 @@ describe("builtin skills", () => {
     expect(result).toContain("/exit");
     expect(result).toContain("/stats");
     expect(result).toContain("/plugins");
+    expect(result).toContain("/usage");
+    expect(result).toContain("/cost");
   });
 
   it("/tools lists all tool names", async () => {
@@ -239,5 +241,35 @@ describe("builtin skills", () => {
     expect(await deps.registry.execute("clear", "", makeCtx())).toContain("0 messages removed");
     const show = await deps.registry.execute("memory", "show", makeCtx());
     expect(show.startsWith("── Auto Memory ──")).toBe(true);
+  });
+
+  it("/cost returns detailed cost breakdown and cache savings when getCostBreakdown is provided", async () => {
+    const sampleBreakdown = [
+      "╭─ Cost Breakdown ───────────────────────────────╮",
+      "│ Total cost:    $0.042000                       │",
+      "│ Cache hit:     75.0%                           │",
+      "│ Cache savings: $0.054000                       │",
+      "╰────────────────────────────────────────────────╯",
+    ].join("\n");
+    const deps = makeDeps({
+      getCostBreakdown: () => sampleBreakdown,
+    });
+    for (const s of createBuiltinSkills(deps)) deps.registry.register(s);
+
+    const result = await deps.registry.execute("cost", "", makeCtx());
+    expect(result).toBe(sampleBreakdown);
+    expect(result).toContain("Cache savings:");
+  });
+
+  it("/cost reports unavailable when getCostBreakdown is omitted or returns empty string", async () => {
+    const depsOmitted = makeDeps();
+    for (const s of createBuiltinSkills(depsOmitted)) depsOmitted.registry.register(s);
+    expect(await depsOmitted.registry.execute("cost", "", makeCtx())).toBe(
+      "Cost breakdown not available.",
+    );
+
+    const standalone = createCostSkill(makeDeps({ getCostBreakdown: () => "" }));
+    expect(standalone.name).toBe("cost");
+    expect(await standalone.handler("", makeCtx())).toBe("Cost breakdown not available.");
   });
 });

@@ -95,7 +95,9 @@ export function renderStatusBar(opts: StatusBarOptions): string {
     ? theme.error(`⚠ ${mode}`)
     : mode === "auto-deny"
       ? theme.warning(`⊘ ${mode}`)
-      : theme.textMuted(mode);
+      : mode === "plan"
+        ? theme.info(`📋 ${mode}`)
+        : theme.textMuted(mode);
   const sep = theme.borderMuted(" │ ");
   const trimmedBudget = budgetLabel?.trim() || "";
   const hasThinking = typeof thinkingChars === "number" && Number.isFinite(thinkingChars) && thinkingChars > 0;
@@ -118,6 +120,7 @@ export function renderStatusBar(opts: StatusBarOptions): string {
     if (trimmedBudget && trimmedBudget.length <= 16) parts.push(theme.textMuted(trimmedBudget));
     if (hasThinking) parts.push(theme.info(`think ${fmtCompactChars(thinkingChars)}`));
     if (currentTool) parts.push(theme.tool(`⚙ ${currentTool}`));
+    if (bgTasks > 0) parts.push(theme.textMuted(`${bgTasks}bg`));
     parts.push(durStr);
     return parts.join(sep);
   }

@@ -4,6 +4,19 @@ export {
   type OpenAICompatibleProviderOptions,
   type NormalizedModelId,
 } from "./openai-compatible-provider.js";
+export {
+  AnthropicProvider,
+  helmToAnthropicMessages,
+  normalizeAnthropicURL,
+  type AnthropicProviderOptions,
+  type AnthropicAuthStyle,
+  type AnthropicCacheControl,
+  type AnthropicContentBlock,
+  type AnthropicSystemBlock,
+  type AnthropicMessage,
+  type AnthropicToolDef,
+  type ConvertedAnthropicMessages,
+} from "./anthropic-provider.js";
 export { OpenAITokenCounter } from "./token-counter.js";
 export {
   PROVIDER_PRESETS,
@@ -11,8 +24,11 @@ export {
   isProviderPresetName,
   resolvePresetConfig,
   createProviderFromPreset,
+  type ConfigurableProvider,
+  type ProviderProtocol,
   type ProviderPreset,
   type ProviderPresetName,
   type PresetOverrides,
   type ResolvedPresetConfig,
+  type CreateProviderOptions,
 } from "./presets.js";

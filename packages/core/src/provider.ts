@@ -2,6 +2,7 @@ export interface TokenUsageSummary {
   inputTokens: number;
   outputTokens: number;
   cachedTokens?: number;
+  cacheCreationTokens?: number;
   reasoningTokens?: number;
 }
 
@@ -13,6 +14,7 @@ export type Message =
       content: string;
       toolCalls?: ToolCall[];
       reasoningContent?: string;
+      thinkingSignature?: string;
       usage?: TokenUsageSummary;
       finishReason?: string;
     }

@@ -33,9 +33,20 @@ describe("@helm/core", () => {
     const assistantMsg: Message = {
       role: "assistant",
       content: "done",
+      reasoningContent: "step by step",
+      thinkingSignature: "sig_abc123",
+      usage: {
+        inputTokens: 100,
+        outputTokens: 50,
+        cachedTokens: 20,
+        cacheCreationTokens: 10,
+        reasoningTokens: 15,
+      },
       finishReason: "stop",
     };
     expect(assistantMsg.finishReason).toBe("stop");
+    expect(assistantMsg.thinkingSignature).toBe("sig_abc123");
+    expect(assistantMsg.usage?.cacheCreationTokens).toBe(10);
   });
 
   it("should export ToolCall as a type (compile-time check)", () => {

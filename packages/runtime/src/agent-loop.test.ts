@@ -2226,4 +2226,191 @@ describe("AgentLoop", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  // ── thinkingSignature preservation ────────────────────────────────────
+
+  it("preserves thinkingSignature on assistant messages across multi-turn tool loops", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "helm-think-sig-"));
+    const journalPath = join(dir, "run.jsonl");
+    const journal = new JsonlJournal(journalPath);
+    await journal.open();
+
+    const toolRuntime = new ToolRuntime();
+    toolRuntime.register({
+      name: "lookup",
+      description: "read-only lookup",
+      riskLevel: RiskLevel.LOW,
+      parameters: {},
+      async execute() {
+        return "value=42";
+      },
+    });
+
+    const seenMessages: unknown[][] = [];
+    let callCount = 0;
+    const provider = {
+      async send(messages: unknown[]) {
+        seenMessages.push(JSON.parse(JSON.stringify(messages)));
+        callCount++;
+        if (callCount === 1) {
+          return {
+            role: "assistant" as const,
+            content: "Checking...",
+            reasoningContent: "Let me look this up first.",
+            thinkingSignature: "sig_turn_1_opaque",
+            toolCalls: [{ id: "tc-1", name: "lookup", args: {} }],
+          };
+        }
+        return {
+          role: "assistant" as const,
+          content: "Answer is 42.",
+          reasoningContent: "Got the value.",
+          thinkingSignature: "sig_turn_2_opaque",
+        };
+      },
+    };
+
+    try {
+      const loop = new AgentLoop(provider, toolRuntime, journal, { maxTurns: 5 });
+      const result = await loop.run("sig-run", "What is the value?");
+      await journal.close();
+
+      expect(result.exitCode).toBe(0);
+      // Turn 2 provider call received turn 1 assistant message WITH thinkingSignature intact
+      const turn2Assistant = (seenMessages[1] as Array<Record<string, unknown>>).find(
+        (m) => m.role === "assistant",
+      );
+      expect(turn2Assistant?.thinkingSignature).toBe("sig_turn_1_opaque");
+      expect(turn2Assistant?.reasoningContent).toBe("Let me look this up first.");
+
+      // Final messages preserve both signatures
+      const assistants = result.messages.filter((m) => m.role === "assistant");
+      expect(assistants).toHaveLength(2);
+      expect(assistants[0]?.thinkingSignature).toBe("sig_turn_1_opaque");
+      expect(assistants[1]?.thinkingSignature).toBe("sig_turn_2_opaque");
+    } finally {
+      await journal.close().catch(() => {});
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  // ── Plan mode enforcement ─────────────────────────────────────────────
+
+  it("blocks non-LOW tools in planMode, allows LOW tools, and journals permission:denied with reason 'plan mode'", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "helm-plan-mode-"));
+    const journalPath = join(dir, "run.jsonl");
+    const journal = new JsonlJournal(journalPath);
+    await journal.open();
+
+    const perm = new PermissionRuntime();
+    perm.allow({ pattern: "*", riskLevel: RiskLevel.CRITICAL, description: "allow all" });
+    const toolRuntime = new ToolRuntime(perm);
+    let approvalCalled = false;
+    toolRuntime.setApprovalHandler(async () => {
+      approvalCalled = true;
+      return true;
+    });
+
+    const executed: string[] = [];
+    toolRuntime.register({
+      name: "read_only",
+      description: "read tool",
+      riskLevel: RiskLevel.LOW,
+      parameters: {},
+      async execute() {
+        executed.push("read_only");
+        return "read ok";
+      },
+    });
+    toolRuntime.register({
+      name: "write_file",
+      description: "write tool",
+      riskLevel: RiskLevel.HIGH,
+      parameters: {},
+      async execute() {
+        executed.push("write_file");
+        return "wrote";
+      },
+    });
+    toolRuntime.register({
+      name: "run_shell",
+      description: "shell tool",
+      riskLevel: RiskLevel.CRITICAL,
+      parameters: {},
+      async execute() {
+        executed.push("run_shell");
+        return "ran";
+      },
+    });
+    toolRuntime.register({
+      name: "unspecified_risk",
+      description: "no riskLevel set",
+      parameters: {},
+      async execute() {
+        executed.push("unspecified_risk");
+        return "ran";
+      },
+    });
+
+    const provider = new ScriptedProvider([
+      {
+        role: "assistant",
+        content: "inspecting and editing",
+        toolCalls: [
+          { id: "tc-low", name: "read_only", args: {} },
+          { id: "tc-high", name: "write_file", args: {} },
+          { id: "tc-crit", name: "run_shell", args: {} },
+          { id: "tc-unset", name: "unspecified_risk", args: {} },
+        ],
+      },
+      { role: "assistant", content: "Plan ready." },
+    ]);
+
+    try {
+      const loop = new AgentLoop(provider, toolRuntime, journal, {
+        maxTurns: 4,
+        planMode: true,
+      });
+      expect(loop.isPlanMode()).toBe(true);
+      const result = await loop.run("plan-run", "Make a plan");
+      await journal.close();
+
+      expect(result.exitCode).toBe(0);
+      expect(result.permissionDenied).toBe(true);
+      expect(approvalCalled).toBe(false);
+      expect(executed).toEqual(["read_only"]);
+
+      const toolOutputs = new Map(
+        result.messages
+          .filter((m) => m.role === "tool")
+          .map((m) => [m.toolCallId, m.content]),
+      );
+      expect(toolOutputs.get("tc-low")).toBe("read ok");
+      const expectedErr =
+        "Error: blocked by plan mode — read-only tools only while plan mode is active";
+      expect(toolOutputs.get("tc-high")).toBe(expectedErr);
+      expect(toolOutputs.get("tc-crit")).toBe(expectedErr);
+      expect(toolOutputs.get("tc-unset")).toBe(expectedErr);
+
+      const events = (await readFile(journalPath, "utf-8"))
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      const denied = events.filter((e) => e.type === "permission:denied");
+      expect(denied).toHaveLength(3);
+      expect(denied.map((e) => e.toolName)).toEqual([
+        "write_file",
+        "run_shell",
+        "unspecified_risk",
+      ]);
+      expect(denied.every((e) => e.reason === "plan mode")).toBe(true);
+
+      // Toggling plan mode off allows execution again
+      loop.setPlanMode(false);
+      expect(loop.isPlanMode()).toBe(false);
+    } finally {
+      await journal.close().catch(() => {});
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

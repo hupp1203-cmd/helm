@@ -46,6 +46,26 @@ export class JsonlJournal {
     return next;
   }
 
+  isOpen(): boolean {
+    return this.handle !== null;
+  }
+
+  getPath(): string {
+    return this.filePath;
+  }
+
+  async flush(): Promise<void> {
+    const run = async (): Promise<void> => {
+      const h = this.handle;
+      if (h) {
+        await h.datasync();
+      }
+    };
+    const next = this.writeQueue.then(run, run);
+    this.writeQueue = next.catch(() => {});
+    return next;
+  }
+
   async close(): Promise<void> {
     try {
       await this.writeQueue;

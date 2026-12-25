@@ -128,6 +128,12 @@ export interface AgentLoopOptions {
     args: Record<string, unknown>;
     toolCallId: string;
   }) => void | Promise<void>;
+  /**
+   * When true, restricts tool execution to read-only tools (`RiskLevel.LOW`).
+   * Any tool whose `riskLevel !== RiskLevel.LOW` is blocked before execution,
+   * returning an error and journaling `permission:denied` with reason `"plan mode"`.
+   */
+  planMode?: boolean;
   /** Optional callback fired right after a tool finishes executing. */
   onToolComplete?: (info: {
     turnIndex: number;
@@ -160,6 +166,7 @@ export interface MessageRecord {
   toolCalls?: unknown;
   toolCallId?: string;
   reasoningContent?: string;
+  thinkingSignature?: string;
   usage?: TokenUsageSummary;
   finishReason?: string;
 }
@@ -184,12 +191,22 @@ interface ToolCallItem {
 }
 
 export class AgentLoop {
+  private planModeOverride?: boolean;
+
   constructor(
     private provider: Provider,
     private toolRuntime: ToolRuntime,
     private journal: JsonlJournal,
     private options: AgentLoopOptions = { maxTurns: 10 },
   ) {}
+
+  setPlanMode(enabled: boolean): void {
+    this.planModeOverride = enabled;
+  }
+
+  isPlanMode(): boolean {
+    return this.planModeOverride ?? (this.options.planMode === true);
+  }
 
   async run(
     runId: string,
@@ -798,6 +815,30 @@ export class AgentLoop {
                   output: `Error: unknown tool "${tc.name}"`,
                   preSystemMessages,
                 };
+              }
+
+              // Plan mode: block any non-read-only tool (riskLevel !== RiskLevel.LOW)
+              if (this.isPlanMode()) {
+                const tool = this.toolRuntime.get(tc.name);
+                if (tool?.riskLevel !== RiskLevel.LOW) {
+                  permissionDenied = true;
+                  await this.journal.append({
+                    type: "permission:denied",
+                    runId,
+                    turnIndex,
+                    toolName: tc.name,
+                    reason: "plan mode",
+                    timestamp: Date.now(),
+                  });
+                  return {
+                    tc,
+                    currentArgs,
+                    skipExec: true,
+                    output:
+                      "Error: blocked by plan mode — read-only tools only while plan mode is active",
+                    preSystemMessages,
+                  };
+                }
               }
 
               // Permission check (with optional interactive approval)

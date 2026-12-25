@@ -367,6 +367,7 @@ const ARG_PRIORITY = [
   "filePath",
   "file_path",
   "file",
+  "taskId",
   "pattern",
   "command",
   "url",
@@ -376,10 +377,30 @@ const ARG_PRIORITY = [
   "dir",
   "todos",
   "edits",
+  "patch",
   "content",
 ] as const;
 
 const PATH_KEYS = new Set(["path", "filePath", "file_path", "file"]);
+
+function extractPatchPreview(patchText: string): string {
+  const targets: string[] = [];
+  const seen = new Set<string>();
+  for (const rawLine of patchText.split(/\r?\n/)) {
+    if (rawLine.startsWith("+++ ") || rawLine.startsWith("--- ")) {
+      const rest = rawLine.slice(4).split("\t")[0]?.trim() ?? "";
+      if (!rest || rest === "/dev/null") continue;
+      const cleaned = rest.replace(/^[ab]\//, "");
+      if (cleaned && !seen.has(cleaned)) {
+        seen.add(cleaned);
+        targets.push(cleaned);
+      }
+    }
+  }
+  if (targets.length === 0) return patchText;
+  if (targets.length === 1) return targets[0]!;
+  return `${targets[0]!} (+${targets.length - 1} more)`;
+}
 
 function safeCompactJson(value: unknown): string | null {
   try {
@@ -422,7 +443,9 @@ function formatArrayArg(key: string, arr: unknown[]): string {
 
 function formatArgValue(key: string, value: unknown): string {
   if (value === null || value === undefined) return "";
-  if (typeof value === "string") return value;
+  if (typeof value === "string") {
+    return key === "patch" ? extractPatchPreview(value) : value;
+  }
   if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
     return String(value);
   }
@@ -480,10 +503,11 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 
 /**
  * Produce a crisp, human-readable 1-line summary for a completed tool call.
- * Understands Helm's built-in tool JSON payloads (`bash`, `git_status`,
- * `git_diff`, `git_log`, `todo_write`, `todo_read`, `read`, `write`, `edit`,
- * `multi_edit`, `delete_file`, `ls`, `glob`, `grep`, `web_fetch`) and falls
- * back gracefully for custom/MCP/plain-text outputs.
+ * Understands Helm's built-in tool JSON payloads (`bash`, `bash_output`,
+ * `bash_kill`, `apply_patch`, `git_status`, `git_diff`, `git_log`,
+ * `todo_write`, `todo_read`, `read`, `write`, `edit`, `multi_edit`,
+ * `delete_file`, `ls`, `glob`, `grep`, `web_fetch`) and falls back gracefully
+ * for custom/MCP/plain-text outputs.
  */
 export function formatToolSummary(toolName: string, cleanedOutput: string): string {
   const trimmed = cleanedOutput.trim();
@@ -504,6 +528,11 @@ export function formatToolSummary(toolName: string, cleanedOutput: string): stri
   if (isRecord(parsed)) {
     switch (toolName) {
       case "bash": {
+        if (parsed.background === true && typeof parsed.taskId === "string") {
+          const pidPart = typeof parsed.pid === "number" ? ` (pid ${parsed.pid})` : "";
+          const statusPart = typeof parsed.status === "string" ? ` [${parsed.status}]` : "";
+          return truncateSummary(`started ${parsed.taskId}${pidPart}${statusPart}`);
+        }
         if (typeof parsed.exitCode === "number") {
           const exitCode = parsed.exitCode;
           const stdout = typeof parsed.stdout === "string" ? parsed.stdout : "";
@@ -518,6 +547,50 @@ export function formatToolSummary(toolName: string, cleanedOutput: string): stri
               : "";
           const prefix = `exit ${exitCode}${tag}`;
           return truncateSummary(preview ? `${prefix}: ${preview}` : prefix);
+        }
+        break;
+      }
+
+      case "bash_output": {
+        if (typeof parsed.id === "string" && typeof parsed.status === "string") {
+          const statusDetail =
+            typeof parsed.exitCode === "number"
+              ? `${parsed.status}, exit ${parsed.exitCode}`
+              : parsed.status;
+          const stdout = typeof parsed.stdout === "string" ? parsed.stdout : "";
+          const stderr = typeof parsed.stderr === "string" ? parsed.stderr : "";
+          const preview = firstNonEmptyLine(stdout) || firstNonEmptyLine(stderr);
+          const prefix = `${parsed.id} [${statusDetail}]`;
+          return truncateSummary(preview ? `${prefix}: ${preview}` : prefix);
+        }
+        break;
+      }
+
+      case "bash_kill": {
+        if (typeof parsed.taskId === "string" && typeof parsed.status === "string") {
+          const pidPart = typeof parsed.pid === "number" ? ` (pid ${parsed.pid})` : "";
+          return truncateSummary(`${parsed.taskId} ${parsed.status}${pidPart}`);
+        }
+        break;
+      }
+
+      case "apply_patch": {
+        if (parsed.applied === true && Array.isArray(parsed.files)) {
+          const files = parsed.files.filter(isRecord);
+          const n = typeof parsed.filesChanged === "number" ? parsed.filesChanged : files.length;
+          const base = `${n} ${n === 1 ? "file" : "files"} patched`;
+          if (files.length === 0) return base;
+          const details = files.slice(0, 3).map((f) => {
+            const p = typeof f.path === "string" ? f.path : "?";
+            const added = typeof f.linesAdded === "number" ? f.linesAdded : 0;
+            const removed = typeof f.linesRemoved === "number" ? f.linesRemoved : 0;
+            const action = typeof f.action === "string" ? f.action : "modified";
+            if (action === "created") return `${p} (new +${added})`;
+            if (action === "deleted") return `${p} (deleted -${removed})`;
+            return `${p} +${added}/-${removed}`;
+          });
+          if (files.length > 3) details.push(`+${files.length - 3} more`);
+          return truncateSummary(`${base}: ${details.join(", ")}`);
         }
         break;
       }
@@ -716,6 +789,15 @@ export function formatToolSummary(toolName: string, cleanedOutput: string): stri
       }
 
       case "grep": {
+        if (parsed.filesOnly === true && Array.isArray(parsed.files)) {
+          const fileCount = typeof parsed.count === "number" ? parsed.count : parsed.files.length;
+          const totalMatches = typeof parsed.totalMatches === "number" ? parsed.totalMatches : 0;
+          const suffix = parsed.truncated === true ? " (truncated)" : "";
+          if (fileCount === 0) return "0 files";
+          return truncateSummary(
+            `${fileCount} ${fileCount === 1 ? "file" : "files"} (${totalMatches} ${totalMatches === 1 ? "match" : "matches"})${suffix}`,
+          );
+        }
         if (Array.isArray(parsed.matches) || typeof parsed.count === "number") {
           const matches = Array.isArray(parsed.matches) ? parsed.matches : [];
           const n = typeof parsed.count === "number" ? parsed.count : matches.length;

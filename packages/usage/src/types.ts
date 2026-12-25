@@ -6,6 +6,8 @@ export interface TokenUsage {
   input_tokens: number;
   /** Cached input tokens (have discount). */
   cached_tokens: number;
+  /** Cache creation (write) input tokens (optional, e.g. Anthropic prompt caching). */
+  cache_creation_tokens?: number;
   /** Output tokens. */
   output_tokens: number;
   /** Reasoning/thinking tokens (hidden cost). */
@@ -18,6 +20,8 @@ export interface CostBreakdown {
   input_cost: number;
   /** Cached token cost (with discount). */
   cached_cost: number;
+  /** Cache creation (write) token cost (present when cache_creation_tokens is provided). */
+  cache_write_cost?: number;
   /** Output token cost. */
   output_cost: number;
   /** Reasoning token cost. */
@@ -32,6 +36,8 @@ export interface ModelPrice {
   input: number;
   /** Price per 1M cached input tokens. */
   cached: number;
+  /** Price per 1M cache-write (creation) input tokens (defaults to input * 1.25 when omitted). */
+  cacheWrite?: number;
   /** Price per 1M output tokens. */
   output: number;
 }

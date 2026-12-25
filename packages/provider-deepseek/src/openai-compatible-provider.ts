@@ -1,7 +1,8 @@
-import type { Message, Provider, ToolCall, TokenUsageSummary } from "@helm/core";
+import type { Message, ToolCall, TokenUsageSummary } from "@helm/core";
 import { HelmError, providerError, type StreamingBus } from "@helm/core";
 import OpenAI from "openai";
 import type { ChatCompletionMessageParam } from "openai/resources/chat/completions";
+import type { ConfigurableProvider } from "./presets.js";
 
 // ── Configuration ──────────────────────────────────────────────────────────
 
@@ -24,6 +25,10 @@ export interface OpenAICompatibleProviderOptions {
   defaultHeaders?: Record<string, string>;
   /** Request token usage in SSE streams via stream_options.include_usage. Default: true. */
   includeUsage?: boolean;
+  /** Whether to use SSE streaming (`stream: true`). Default: true. */
+  stream?: boolean;
+  /** Optional reasoning effort level forwarded as `reasoning_effort` when set. */
+  reasoningEffort?: "low" | "medium" | "high";
   /**
    * Streaming text callback. When set, each text delta from the SSE
    * stream is passed here before assembly.
@@ -385,9 +390,34 @@ function extractUsage(chunk: unknown): TokenUsageSummary | undefined {
   };
 }
 
+function isStreamOptionsUnsupportedError(err: unknown): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  const apiErr = err as Record<string, unknown>;
+  if (apiErr.status !== 400) return false;
+  if (getErrorMessage(err).toLowerCase().includes("stream_options")) {
+    return true;
+  }
+  if (typeof apiErr.error === "object" && apiErr.error !== null) {
+    const nested = apiErr.error as Record<string, unknown>;
+    if (
+      typeof nested.param === "string" &&
+      nested.param.toLowerCase().includes("stream_options")
+    ) {
+      return true;
+    }
+    if (
+      typeof nested.message === "string" &&
+      nested.message.toLowerCase().includes("stream_options")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // ── Provider ───────────────────────────────────────────────────────────────
 
-export class OpenAICompatibleProvider implements Provider {
+export class OpenAICompatibleProvider implements ConfigurableProvider {
   private client: OpenAI;
   private model: string;
   private rawModel: string;
@@ -395,6 +425,8 @@ export class OpenAICompatibleProvider implements Provider {
   private maxTokens: number;
   private temperature: number;
   private includeUsage: boolean;
+  private stream: boolean;
+  private reasoningEffort?: "low" | "medium" | "high";
   private onText?: (text: string) => void;
   private _streamingBus?: StreamingBus;
 
@@ -427,6 +459,8 @@ export class OpenAICompatibleProvider implements Provider {
     }
     this.temperature = options.temperature ?? DEFAULT_TEMPERATURE;
     this.includeUsage = options.includeUsage ?? true;
+    this.stream = options.stream ?? true;
+    this.reasoningEffort = options.reasoningEffort;
     this.onText = options.onText;
     this._streamingBus = options.streamingBus;
   }
@@ -505,22 +539,132 @@ export class OpenAICompatibleProvider implements Provider {
 
     const openaiMessages = helmToOpenAIMessages(messages);
     const openaiTools = helmToOpenAITools(this._tools);
+    const baseParams = {
+      model: this.model,
+      messages: openaiMessages,
+      max_tokens: this.maxTokens,
+      temperature: this.temperature,
+      tools: openaiTools,
+      ...(this.reasoningEffort ? { reasoning_effort: this.reasoningEffort } : {}),
+    };
 
     try {
-      const stream = await this.client.chat.completions.create(
-        {
-          model: this.model,
-          messages: openaiMessages,
-          max_tokens: this.maxTokens,
-          temperature: this.temperature,
-          tools: openaiTools,
-          stream: true,
-          ...(this.includeUsage ? { stream_options: { include_usage: true } } : {}),
-        },
-        {
-          signal,
-        },
-      );
+      if (!this.stream) {
+        const completion = await this.client.chat.completions.create(
+          {
+            ...baseParams,
+            stream: false,
+          },
+          {
+            signal,
+          },
+        );
+
+        if (signal?.aborted) {
+          const err = new Error("The operation was aborted");
+          err.name = "AbortError";
+          throw err;
+        }
+
+        const acc = createAccumulator();
+        const usage = extractUsage(completion);
+        if (usage) {
+          acc.usage = usage;
+        }
+
+        const choice = completion.choices?.[0];
+        if (choice?.finish_reason) {
+          acc.finishReason = choice.finish_reason;
+        }
+
+        const msg = choice?.message;
+        if (msg) {
+          const msgRecord = msg as unknown as Record<string, unknown>;
+          const reasoningContent =
+            typeof msgRecord.reasoning_content === "string" && msgRecord.reasoning_content
+              ? msgRecord.reasoning_content
+              : typeof msgRecord.reasoning === "string" && msgRecord.reasoning
+                ? msgRecord.reasoning
+                : undefined;
+          if (reasoningContent) {
+            acc.reasoningContent = reasoningContent;
+            this._streamingBus?.emit({ type: "thinking_delta", text: reasoningContent });
+          }
+
+          if (typeof msg.content === "string" && msg.content) {
+            acc.content = msg.content;
+            this.onText?.(msg.content);
+            this._streamingBus?.emit({ type: "text_delta", text: msg.content });
+          }
+
+          if (Array.isArray(msg.tool_calls)) {
+            for (let idx = 0; idx < msg.tool_calls.length; idx++) {
+              const tc = msg.tool_calls[idx] as {
+                id?: string;
+                function?: { name?: string; arguments?: string };
+              };
+              const id = tc.id || `call_${idx}`;
+              const name = tc.function?.name ?? "";
+              const argsStr = tc.function?.arguments ?? "";
+              acc.toolCalls.set(idx, {
+                id,
+                index: idx,
+                name,
+                arguments: argsStr,
+              });
+              this._streamingBus?.emit({
+                type: "tool_call_delta",
+                id,
+                name,
+                argumentsDelta: argsStr,
+              });
+            }
+          }
+        }
+
+        const toolCalls = assembleToolCalls(acc);
+        return {
+          role: "assistant",
+          content: acc.content,
+          ...(toolCalls ? { toolCalls } : {}),
+          ...(acc.reasoningContent ? { reasoningContent: acc.reasoningContent } : {}),
+          ...(acc.usage ? { usage: acc.usage } : {}),
+          ...(acc.finishReason ? { finishReason: acc.finishReason } : {}),
+        };
+      }
+
+      let stream: AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>;
+      try {
+        stream = await this.client.chat.completions.create(
+          {
+            ...baseParams,
+            stream: true,
+            ...(this.includeUsage ? { stream_options: { include_usage: true } } : {}),
+          },
+          {
+            signal,
+          },
+        );
+      } catch (createErr) {
+        if (
+          this.includeUsage &&
+          !isAbortLikeError(createErr, signal) &&
+          isStreamOptionsUnsupportedError(createErr)
+        ) {
+          this.includeUsage = false;
+          stream = await this.client.chat.completions.create(
+            {
+              ...baseParams,
+              stream: true,
+            },
+            {
+              signal,
+            },
+          );
+        } else {
+          throw createErr;
+        }
+      }
 
       const acc = createAccumulator();
 

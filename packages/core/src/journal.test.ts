@@ -170,4 +170,52 @@ describe("JsonlJournal", () => {
     const lines = (await readFile(filePath, "utf-8")).trim().split("\n");
     expect(lines).toHaveLength(2);
   });
+
+  it("should report getPath() and isOpen() accurately across lifecycle", async () => {
+    const journal = new JsonlJournal(filePath);
+    expect(journal.getPath()).toBe(filePath);
+    expect(journal.isOpen()).toBe(false);
+
+    await journal.open();
+    expect(journal.isOpen()).toBe(true);
+
+    await journal.close();
+    expect(journal.isOpen()).toBe(false);
+    expect(journal.getPath()).toBe(filePath);
+  });
+
+  it("should flush queued writes to disk while keeping the journal open", async () => {
+    const journal = new JsonlJournal(filePath);
+    await journal.open();
+
+    // Queue writes without awaiting each individually, then flush
+    const p1 = journal.append({ type: "run:start", runId: "flush-1", timestamp: 1 });
+    const p2 = journal.append({ type: "turn:start", runId: "flush-1", turnIndex: 0, timestamp: 2 });
+    await journal.flush();
+    await Promise.all([p1, p2]);
+
+    expect(journal.isOpen()).toBe(true);
+    const contents = await readFile(filePath, "utf-8");
+    const lines = contents.trim().split("\n");
+    expect(lines).toHaveLength(2);
+    expect(JSON.parse(lines[0]!).type).toBe("run:start");
+    expect(JSON.parse(lines[1]!).type).toBe("turn:start");
+
+    // Can continue appending after flush
+    await journal.append({ type: "run:end", runId: "flush-1", timestamp: 3, exitCode: 0 });
+    await journal.flush();
+    await journal.close();
+
+    const afterClose = (await readFile(filePath, "utf-8")).trim().split("\n");
+    expect(afterClose).toHaveLength(3);
+  });
+
+  it("should treat flush() as a no-op when journal is not open", async () => {
+    const journal = new JsonlJournal(filePath);
+    await expect(journal.flush()).resolves.toBeUndefined();
+
+    await journal.open();
+    await journal.close();
+    await expect(journal.flush()).resolves.toBeUndefined();
+  });
 });

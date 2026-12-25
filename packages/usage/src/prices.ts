@@ -10,6 +10,13 @@ export const DEFAULT_PRICES: PriceTable = {
   cloudbase: {
     // Approx 0.5 / 0.02 / 2 CNY per 1M tokens in USD
     "hy4-flash": { input: 0.07, cached: 0.003, output: 0.28 },
+    "hy4.1-flash": { input: 0.07, cached: 0.003, output: 0.28 },
+    hy4: { input: 0.85, cached: 0.04, output: 2.5 },
+    hy3: { input: 0.4, cached: 0.04, output: 1.6 },
+  },
+  "cloudbase-anthropic": {
+    "hy4-flash": { input: 0.07, cached: 0.003, output: 0.28 },
+    "hy4.1-flash": { input: 0.07, cached: 0.003, output: 0.28 },
     hy4: { input: 0.85, cached: 0.04, output: 2.5 },
     hy3: { input: 0.4, cached: 0.04, output: 1.6 },
   },
@@ -25,9 +32,10 @@ export const DEFAULT_PRICES: PriceTable = {
     "claude-sonnet-4": { input: 3.0, cached: 1.5, output: 15.0 },
     "claude-opus-4": { input: 15.0, cached: 7.5, output: 75.0 },
     "claude-haiku-4": { input: 0.25, cached: 0.125, output: 1.25 },
-    "claude-sonnet-4-5": { input: 3.0, cached: 0.3, output: 15.0 },
-    "claude-opus-4-5": { input: 15.0, cached: 1.5, output: 75.0 },
-    "claude-haiku-4-5": { input: 1.0, cached: 0.1, output: 5.0 },
+    "claude-sonnet-4-5": { input: 3.0, cached: 0.3, cacheWrite: 3.75, output: 15.0 },
+    "claude-opus-4-5": { input: 15.0, cached: 1.5, cacheWrite: 18.75, output: 75.0 },
+    "claude-opus-4-1": { input: 15.0, cached: 1.5, cacheWrite: 18.75, output: 75.0 },
+    "claude-haiku-4-5": { input: 1.0, cached: 0.1, cacheWrite: 1.25, output: 5.0 },
     "claude-3-7-sonnet": { input: 3.0, cached: 0.3, output: 15.0 },
     "claude-3-5-sonnet": { input: 3.0, cached: 0.3, output: 15.0 },
     "claude-3-5-haiku": { input: 0.8, cached: 0.08, output: 4.0 },
@@ -135,8 +143,16 @@ export function loadPriceTable(customPath?: string): PriceTable {
         const cached = isValidPriceNum(price.cached)
           ? price.cached
           : (existing?.cached ?? input);
+        const cacheWrite = isValidPriceNum(price.cacheWrite)
+          ? price.cacheWrite
+          : existing?.cacheWrite;
         const output = isValidPriceNum(price.output) ? price.output : (existing?.output ?? 0);
-        next[provider]![model] = { input, cached, output };
+        next[provider]![model] = {
+          input,
+          cached,
+          ...(cacheWrite !== undefined ? { cacheWrite } : {}),
+          output,
+        };
       }
     }
     return next;

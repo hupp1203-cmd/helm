@@ -36,6 +36,8 @@ export interface BuiltinDeps {
   extraCommands?: Array<{ name: string; description: string }>;
   /** Get usage status (session and daily). */
   getUsageStatus?: () => { session: string; daily: string };
+  /** Get detailed cost breakdown & cache savings (for `/cost`). */
+  getCostBreakdown?: () => string;
   /** Get real API token totals for the current session (for `/stats`). */
   getTokenUsage?: () => TokenUsageSnapshot | undefined;
   /** Get memory store (if available). */
@@ -61,6 +63,7 @@ export function createBuiltinSkills(deps: BuiltinDeps): Skill[] {
     createPluginsSkill(deps),
     createHooksSkill(deps),
     createUsageSkill(deps),
+    createCostSkill(deps),
     createMemorySkill(deps),
   ];
 }
@@ -236,6 +239,19 @@ function createUsageSkill(deps: BuiltinDeps): Skill {
       const usage = deps.getUsageStatus?.();
       if (!usage) return "Usage tracking not available.";
       return `${usage.session}\n\n${usage.daily}`;
+    },
+  };
+}
+
+/** Create the `/cost` built-in skill displaying detailed cost breakdown & cache savings. */
+export function createCostSkill(deps: BuiltinDeps): Skill {
+  return {
+    name: "cost",
+    description: "Show detailed cost breakdown and cache savings",
+    handler: async (_input, _ctx) => {
+      const breakdown = deps.getCostBreakdown?.();
+      if (!breakdown) return "Cost breakdown not available.";
+      return breakdown;
     },
   };
 }

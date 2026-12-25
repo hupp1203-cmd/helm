@@ -122,3 +122,118 @@ describe("ToolRuntime with PermissionRuntime", () => {
     await expect(rt.execute("abortable", {})).rejects.toMatchObject({ code: "ABORT_ERR" });
   });
 });
+
+describe("ToolRuntime timeout guard", () => {
+  it("supports constructor option and setDefaultTimeout/getDefaultTimeout validation", () => {
+    const rt = new ToolRuntime(undefined, undefined, { defaultTimeoutMs: 500 });
+    expect(rt.getDefaultTimeout()).toBe(500);
+
+    rt.setDefaultTimeout(1000);
+    expect(rt.getDefaultTimeout()).toBe(1000);
+
+    rt.setDefaultTimeout(undefined);
+    expect(rt.getDefaultTimeout()).toBeUndefined();
+
+    expect(() => rt.setDefaultTimeout(0)).toThrow("positive finite number");
+    expect(() => rt.setDefaultTimeout(-10)).toThrow("positive finite number");
+    expect(() => rt.setDefaultTimeout(NaN)).toThrow("positive finite number");
+    expect(() => new ToolRuntime(undefined, undefined, { defaultTimeoutMs: Infinity })).toThrow(
+      "positive finite number",
+    );
+  });
+
+  it("allows fast tools to complete normally before timeout", async () => {
+    const rt = new ToolRuntime(undefined, undefined, { defaultTimeoutMs: 500 });
+    rt.register(makeEchoTool());
+    expect(await rt.execute("echo", { text: "fast" })).toBe("echo: fast");
+  });
+
+  it("aborts a slow tool via linked AbortSignal and returns a clean timeout error", async () => {
+    let observedAbort = false;
+    const rt = new ToolRuntime();
+    rt.setDefaultTimeout(60);
+    rt.register({
+      name: "slow_abortable",
+      description: "waits until aborted",
+      parameters: {},
+      async execute(_args, signal) {
+        return await new Promise<string>((_resolve, reject) => {
+          signal?.addEventListener(
+            "abort",
+            () => {
+              observedAbort = true;
+              const err = new Error("aborted");
+              err.name = "AbortError";
+              reject(err);
+            },
+            { once: true },
+          );
+        });
+      },
+    });
+
+    const result = await rt.execute("slow_abortable", {});
+    expect(result).toBe('Error: tool "slow_abortable" timed out after 60ms');
+    expect(observedAbort).toBe(true);
+  });
+
+  it("returns timeout error even if a hung tool completely ignores AbortSignal", async () => {
+    const rt = new ToolRuntime(undefined, undefined, { defaultTimeoutMs: 50 });
+    rt.register({
+      name: "completely_hung",
+      description: "never resolves",
+      parameters: {},
+      execute() {
+        return new Promise<string>(() => {});
+      },
+    });
+
+    const t0 = Date.now();
+    const result = await rt.execute("completely_hung", {});
+    expect(Date.now() - t0).toBeLessThan(1000);
+    expect(result).toBe('Error: tool "completely_hung" timed out after 50ms');
+  });
+
+  it("rethrows external AbortSignal cancellation instead of misreporting timeout", async () => {
+    const rt = new ToolRuntime(undefined, undefined, { defaultTimeoutMs: 5000 });
+    rt.register({
+      name: "waiter",
+      description: "respects signal",
+      parameters: {},
+      execute(_args, signal) {
+        return new Promise<string>((_resolve, reject) => {
+          signal?.addEventListener(
+            "abort",
+            () => {
+              const err = new Error("user cancelled");
+              err.name = "AbortError";
+              reject(err);
+            },
+            { once: true },
+          );
+        });
+      },
+    });
+
+    const ac = new AbortController();
+    setTimeout(() => ac.abort("cancelled by user"), 30);
+    await expect(rt.execute("waiter", {}, ac.signal)).rejects.toMatchObject({
+      name: "AbortError",
+    });
+  });
+
+  it("supports per-call timeoutMs override", async () => {
+    const rt = new ToolRuntime(); // default unset
+    rt.register({
+      name: "hung_override",
+      description: "never resolves",
+      parameters: {},
+      execute() {
+        return new Promise<string>(() => {});
+      },
+    });
+
+    const res = await rt.execute("hung_override", {}, undefined, { timeoutMs: 40 });
+    expect(res).toBe('Error: tool "hung_override" timed out after 40ms');
+  });
+});

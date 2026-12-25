@@ -33,6 +33,15 @@ export interface RunSummary {
   totalCostUsd?: number;
 }
 
+export interface ToolLatencyStats {
+  count: number;
+  errorCount: number;
+  avgMs: number;
+  p50Ms: number;
+  p95Ms: number;
+  maxMs: number;
+}
+
 export type ReplayObserver = (event: RunEvent, index: number) => void;
 
 // ── Known event types (synced with @helm/core RunEvent) ───────────────────
@@ -562,6 +571,96 @@ function formatMs(ms: number): string {
   return `${(ms / 1000).toFixed(2)}s`;
 }
 
+function roundMs(ms: number): number {
+  return Math.round(ms * 100) / 100;
+}
+
+function nearestRankPercentile(sorted: number[], p: number): number {
+  if (sorted.length === 0) return 0;
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(p * sorted.length) - 1));
+  return sorted[idx]!;
+}
+
+/**
+ * Compute per-tool call counts, error counts, and latency statistics (avg/p50/p95/max ms)
+ * by matching `tool:call` -> `tool:result` pairs on `${runId}:${toolCallId ?? toolName}`.
+ */
+export function computeToolMetrics(events: RunEvent[]): Record<string, ToolLatencyStats> {
+  const accumulators = new Map<
+    string,
+    { count: number; errorCount: number; latencies: number[] }
+  >();
+  const pendingStarts = new Map<string, number[]>();
+
+  const getAcc = (toolName: string) => {
+    let acc = accumulators.get(toolName);
+    if (!acc) {
+      acc = { count: 0, errorCount: 0, latencies: [] };
+      accumulators.set(toolName, acc);
+    }
+    return acc;
+  };
+
+  for (const ev of events) {
+    if (ev.type === "tool:call") {
+      const acc = getAcc(ev.toolName);
+      acc.count += 1;
+      const key = `${ev.runId}:${ev.toolCallId ?? ev.toolName}`;
+      let queue = pendingStarts.get(key);
+      if (!queue) {
+        queue = [];
+        pendingStarts.set(key, queue);
+      }
+      queue.push(ev.timestamp);
+    } else if (ev.type === "tool:result") {
+      const acc = getAcc(ev.toolName);
+      if (typeof ev.output === "string" && ev.output.startsWith("Error:")) {
+        acc.errorCount += 1;
+      }
+      const key = `${ev.runId}:${ev.toolCallId ?? ev.toolName}`;
+      const queue = pendingStarts.get(key);
+      const startTs = queue?.shift();
+      if (queue && queue.length === 0) {
+        pendingStarts.delete(key);
+      }
+      if (startTs !== undefined) {
+        acc.latencies.push(Math.max(0, ev.timestamp - startTs));
+      } else {
+        // Orphan tool:result without a preceding tool:call in the slice
+        acc.count += 1;
+      }
+    }
+  }
+
+  const metrics: Record<string, ToolLatencyStats> = {};
+  for (const [toolName, acc] of accumulators.entries()) {
+    const sorted = [...acc.latencies].sort((a, b) => a - b);
+    const n = sorted.length;
+    if (n === 0) {
+      metrics[toolName] = {
+        count: acc.count,
+        errorCount: acc.errorCount,
+        avgMs: 0,
+        p50Ms: 0,
+        p95Ms: 0,
+        maxMs: 0,
+      };
+      continue;
+    }
+    const sum = sorted.reduce((a, b) => a + b, 0);
+    metrics[toolName] = {
+      count: acc.count,
+      errorCount: acc.errorCount,
+      avgMs: roundMs(sum / n),
+      p50Ms: roundMs(nearestRankPercentile(sorted, 0.5)),
+      p95Ms: roundMs(nearestRankPercentile(sorted, 0.95)),
+      maxMs: roundMs(sorted[n - 1]!),
+    };
+  }
+
+  return metrics;
+}
+
 function truncateInline(s: string, max = 72): string {
   const single = s.replace(/\s+/g, " ").trim();
   return single.length > max ? single.slice(0, max - 1) + "…" : single;
@@ -580,15 +679,35 @@ function formatUsageLineParts(rec: CanonicalUsageRecord): string {
   return `$ usage ${inPart} ${outPart}${costPart}`;
 }
 
-/** Render a chronological execution tree with subagent nesting, tool timing, and summary footer. */
-export function formatTimeline(events: RunEvent[]): string {
-  if (events.length === 0) return "No events.";
+type TimelineKind =
+  | "lifecycle"
+  | "turn"
+  | "tool-call"
+  | "tool-ok"
+  | "tool-error"
+  | "assistant"
+  | "retry"
+  | "compaction"
+  | "checkpoint"
+  | "subagent"
+  | "error"
+  | "usage";
+
+interface TimelineEntry {
+  rel: string;
+  indent: string;
+  text: string;
+  kind: TimelineKind;
+}
+
+function buildTimelineEntries(events: RunEvent[]): TimelineEntry[] {
+  if (events.length === 0) return [];
 
   const usageAnalysis = analyzeUsageEvents(events);
   const depthByRun = new Map<string, number>();
   const parentByRun = new Map<string, string>();
   const toolStartTs = new Map<string, number>();
-  const lines: string[] = [];
+  const entries: TimelineEntry[] = [];
   const baseTs = events[0]!.timestamp;
 
   const getDepth = (runId?: string): number => {
@@ -623,22 +742,47 @@ export function formatTimeline(events: RunEvent[]): string {
 
     switch (ev.type) {
       case "run:start":
-        lines.push(`${rel} ${indent}▶ run:start ${ev.runId}${ev.parentRunId ? ` (parent=${ev.parentRunId})` : ""}`);
+        entries.push({
+          rel,
+          indent,
+          kind: "lifecycle",
+          text: `▶ run:start ${ev.runId}${ev.parentRunId ? ` (parent=${ev.parentRunId})` : ""}`,
+        });
         break;
       case "run:end":
-        lines.push(`${rel} ${indent}■ run:end ${ev.runId} exit=${ev.exitCode}${ev.truncated ? " (truncated)" : ""}`);
+        entries.push({
+          rel,
+          indent,
+          kind: "lifecycle",
+          text: `■ run:end ${ev.runId} exit=${ev.exitCode}${ev.truncated ? " (truncated)" : ""}`,
+        });
         break;
       case "run:cancelled":
-        lines.push(`${rel} ${indent}⏹ run:cancelled reason=${ev.reason}`);
+        entries.push({
+          rel,
+          indent,
+          kind: "error",
+          text: `⏹ run:cancelled reason=${ev.reason}`,
+        });
         break;
       case "turn:start":
-        lines.push(`${rel} ${indent}── turn ${ev.turnIndex} ──`);
+        entries.push({
+          rel,
+          indent,
+          kind: "turn",
+          text: `── turn ${ev.turnIndex} ──`,
+        });
         break;
       case "tool:call": {
         const key = `${ev.runId}:${ev.toolCallId ?? ev.toolName}`;
         toolStartTs.set(key, ev.timestamp);
-        const args = truncateInline(JSON.stringify(ev.args), 56);
-        lines.push(`${rel} ${indent}  ⚙ ${ev.toolName}(${args})`);
+        const args = truncateInline(JSON.stringify(ev.args ?? {}), 56);
+        entries.push({
+          rel,
+          indent,
+          kind: "tool-call",
+          text: `  ⚙ ${ev.toolName}(${args})`,
+        });
         break;
       }
       case "tool:result": {
@@ -646,46 +790,107 @@ export function formatTimeline(events: RunEvent[]): string {
         const start = toolStartTs.get(key);
         const dur = start !== undefined ? ` [${formatMs(Math.max(0, ev.timestamp - start))}]` : "";
         if (start !== undefined) toolStartTs.delete(key);
-        const isErr = ev.output.startsWith("Error:");
+        const outputStr = typeof ev.output === "string" ? ev.output : String(ev.output ?? "");
+        const isErr = outputStr.startsWith("Error:");
         const icon = isErr ? "✗" : "✓";
-        lines.push(`${rel} ${indent}    ${icon} ${ev.toolName}${dur}: ${truncateInline(ev.output, 64)}`);
+        entries.push({
+          rel,
+          indent,
+          kind: isErr ? "tool-error" : "tool-ok",
+          text: `    ${icon} ${ev.toolName}${dur}: ${truncateInline(outputStr, 64)}`,
+        });
         break;
       }
       case "assistant:text":
-        lines.push(`${rel} ${indent}  ● ${truncateInline(ev.content, 72)}`);
+        entries.push({
+          rel,
+          indent,
+          kind: "assistant",
+          text: `  ● ${truncateInline(ev.content ?? "", 72)}`,
+        });
         break;
       case "retry":
-        lines.push(`${rel} ${indent}  ↻ retry ${ev.phase} (${ev.attemptNumber}/${ev.maxAttempts}) ${truncateInline(ev.errorMessage, 48)}`);
+        entries.push({
+          rel,
+          indent,
+          kind: "retry",
+          text: `  ↻ retry ${ev.phase} (${ev.attemptNumber}/${ev.maxAttempts}) ${truncateInline(ev.errorMessage ?? "", 48)}`,
+        });
         break;
       case "compaction":
-        lines.push(`${rel} ${indent}  🗜 compaction (${ev.strategy}) msgs ${ev.messageCountBefore}→${ev.messageCountAfter}`);
+        entries.push({
+          rel,
+          indent,
+          kind: "compaction",
+          text: `  🗜 compaction (${ev.strategy}) msgs ${ev.messageCountBefore}→${ev.messageCountAfter}`,
+        });
         break;
       case "checkpoint:create":
-        lines.push(`${rel} ${indent}  📸 checkpoint ${ev.checkpointId} (${ev.checkpointType})`);
+        entries.push({
+          rel,
+          indent,
+          kind: "checkpoint",
+          text: `  📸 checkpoint ${ev.checkpointId} (${ev.checkpointType})`,
+        });
         break;
       case "checkpoint:restore":
-        lines.push(`${rel} ${indent}  ⏪ restore ${ev.checkpointId} (${ev.action})`);
+        entries.push({
+          rel,
+          indent,
+          kind: "checkpoint",
+          text: `  ⏪ restore ${ev.checkpointId} (${ev.action})`,
+        });
         break;
       case "checkpoint:summarize":
-        lines.push(`${rel} ${indent}  📝 summarize ${ev.checkpointId} (${ev.direction}) ${ev.messageCountBefore}→${ev.messageCountAfter}`);
+        entries.push({
+          rel,
+          indent,
+          kind: "checkpoint",
+          text: `  📝 summarize ${ev.checkpointId} (${ev.direction}) ${ev.messageCountBefore}→${ev.messageCountAfter}`,
+        });
         break;
       case "subagent:spawn":
-        lines.push(`${rel} ${indent}  🤖 spawn subagent ${ev.childRunId}`);
+        entries.push({
+          rel,
+          indent,
+          kind: "subagent",
+          text: `  🤖 spawn subagent ${ev.childRunId}`,
+        });
         break;
       case "subagent:complete":
-        lines.push(`${rel} ${indent}  🏁 subagent ${ev.runId} done exit=${ev.exitCode}`);
+        entries.push({
+          rel,
+          indent,
+          kind: "subagent",
+          text: `  🏁 subagent ${ev.runId} done exit=${ev.exitCode}`,
+        });
         break;
       case "permission:denied":
-        lines.push(`${rel} ${indent}  ⊘ perm denied ${ev.toolName}: ${ev.reason}`);
+        entries.push({
+          rel,
+          indent,
+          kind: "error",
+          text: `  ⊘ perm denied ${ev.toolName}: ${ev.reason ?? ""}`,
+        });
         break;
       case "error":
-        lines.push(`${rel} ${indent}  ✗ error (${ev.errorCategory ?? ev.errorType}): ${truncateInline(ev.message, 64)}`);
+        entries.push({
+          rel,
+          indent,
+          kind: "error",
+          text: `  ✗ error (${ev.errorCategory ?? ev.errorType}): ${truncateInline(ev.message ?? "", 64)}`,
+        });
         break;
       case "usage:record": {
         if (usageAnalysis.suppressedIndices.has(idx)) break;
         const canonical = usageAnalysis.canonicalByIndex.get(idx);
         if (canonical) {
-          lines.push(`${rel} ${indent}  ${formatUsageLineParts(canonical)}`);
+          entries.push({
+            rel,
+            indent,
+            kind: "usage",
+            text: `  ${formatUsageLineParts(canonical)}`,
+          });
         }
         break;
       }
@@ -694,7 +899,10 @@ export function formatTimeline(events: RunEvent[]): string {
     }
   }
 
-  const stats = computeStats(events);
+  return entries;
+}
+
+function formatSummaryLine(events: RunEvent[], stats: RunSummary): string {
   const summaryParts = [
     `${events.length} events`,
     `${stats.turnCount} turn(s)`,
@@ -716,9 +924,501 @@ export function formatTimeline(events: RunEvent[]): string {
   if (stats.totalCostUsd !== undefined) {
     summaryParts.push(`cost $${stats.totalCostUsd.toFixed(6)}`);
   }
-  lines.push(`Summary: ${summaryParts.join(" · ")}`);
+  return `Summary: ${summaryParts.join(" · ")}`;
+}
+
+/** Render a chronological execution tree with subagent nesting, tool timing, and summary footer. */
+export function formatTimeline(events: RunEvent[]): string {
+  if (events.length === 0) return "No events.";
+
+  const entries = buildTimelineEntries(events);
+  const lines = entries.map((e) => `${e.rel} ${e.indent}${e.text}`);
+  const stats = computeStats(events);
+  lines.push(formatSummaryLine(events, stats));
 
   return lines.join("\n");
+}
+
+// ── Reports (Markdown & HTML5) ────────────────────────────────────────────
+
+function findRootRunId(events: RunEvent[]): string | null {
+  for (const ev of events) {
+    if (ev.type === "run:start" && !ev.parentRunId) return ev.runId;
+  }
+  for (const ev of events) {
+    if ("runId" in ev && typeof ev.runId === "string" && ev.runId.length > 0) {
+      return ev.runId;
+    }
+  }
+  return null;
+}
+
+function escapeMarkdownCell(value: string): string {
+  return value.replace(/\r?\n/g, " ").replace(/\|/g, "\\|");
+}
+
+function formatInt(n: number): string {
+  return n.toLocaleString("en-US");
+}
+
+function sortToolMetrics(
+  metrics: Record<string, ToolLatencyStats>,
+): Array<[string, ToolLatencyStats]> {
+  return Object.entries(metrics).sort((a, b) => {
+    if (b[1].count !== a[1].count) return b[1].count - a[1].count;
+    return a[0].localeCompare(b[0]);
+  });
+}
+
+function makeCodeFence(content: string): string {
+  let maxRun = 0;
+  for (const match of content.matchAll(/`+/g)) {
+    if (match[0].length > maxRun) maxRun = match[0].length;
+  }
+  return "`".repeat(Math.max(3, maxRun + 1));
+}
+
+/**
+ * Render a structured Markdown execution report containing a run summary table,
+ * per-tool latency & error table, and chronological execution timeline code block.
+ */
+export function formatMarkdownReport(events: RunEvent[]): string {
+  const stats = computeStats(events);
+  const toolMetrics = sortToolMetrics(computeToolMetrics(events));
+  const timeline = formatTimeline(events);
+  const runId = findRootRunId(events);
+
+  const lines: string[] = ["# Helm Execution Report", ""];
+
+  lines.push("## Run Summary", "");
+  lines.push("| Metric | Value |");
+  lines.push("| --- | --- |");
+  if (runId !== null) {
+    lines.push(`| Run ID | \`${escapeMarkdownCell(runId)}\` |`);
+  }
+  lines.push(`| Events | ${formatInt(events.length)} |`);
+  lines.push(`| Turns | ${formatInt(stats.turnCount)} |`);
+  lines.push(
+    `| Duration | ${stats.durationMs !== null ? formatMs(stats.durationMs) : "N/A"} |`,
+  );
+  const exitLabel =
+    stats.exitCode !== null
+      ? stats.cancelled
+        ? `${stats.exitCode} (cancelled: ${stats.cancelledReason ?? "unknown"})`
+        : String(stats.exitCode)
+      : stats.cancelled
+        ? `N/A (cancelled: ${stats.cancelledReason ?? "unknown"})`
+        : "N/A";
+  lines.push(`| Exit Code | ${escapeMarkdownCell(exitLabel)} |`);
+  if (stats.subagentCount !== undefined && stats.subagentCount > 0) {
+    lines.push(`| Subagents | ${formatInt(stats.subagentCount)} |`);
+  }
+
+  if (stats.totalInputTokens !== undefined || stats.totalOutputTokens !== undefined) {
+    const inTok = stats.totalInputTokens ?? 0;
+    const outTok = stats.totalOutputTokens ?? 0;
+    lines.push(`| Input Tokens | ${formatInt(inTok)} |`);
+    if (stats.totalCachedTokens !== undefined) {
+      const hitPct =
+        inTok > 0
+          ? ` (${(Math.min(1, Math.max(0, stats.totalCachedTokens / inTok)) * 100).toFixed(1)}%)`
+          : "";
+      lines.push(`| Cached Tokens | ${formatInt(stats.totalCachedTokens)}${hitPct} |`);
+    }
+    lines.push(`| Output Tokens | ${formatInt(outTok)} |`);
+    if (stats.totalReasoningTokens !== undefined) {
+      lines.push(`| Reasoning Tokens | ${formatInt(stats.totalReasoningTokens)} |`);
+    }
+  } else {
+    lines.push("| Tokens | N/A |");
+  }
+
+  lines.push(
+    `| Cost | ${stats.totalCostUsd !== undefined ? `$${stats.totalCostUsd.toFixed(6)}` : "N/A"} |`,
+  );
+
+  const errCats = Object.entries(stats.errorsByCategory)
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([cat, count]) => `${cat}: ${count}`);
+  const errLabel =
+    errCats.length > 0 ? `${stats.errorCount} (${errCats.join(", ")})` : String(stats.errorCount);
+  lines.push(`| Errors | ${escapeMarkdownCell(errLabel)} |`);
+
+  const retryLabel = stats.retryExhausted
+    ? `${stats.retryAttemptCount} (exhausted)`
+    : String(stats.retryAttemptCount);
+  lines.push(`| Retries | ${retryLabel} |`);
+
+  lines.push("", "## Tool Latency & Errors", "");
+  if (toolMetrics.length === 0) {
+    lines.push("_No tool calls recorded._");
+  } else {
+    lines.push("| Tool | Calls | Errors | Avg | P50 | P95 | Max |");
+    lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: |");
+    for (const [toolName, m] of toolMetrics) {
+      lines.push(
+        `| \`${escapeMarkdownCell(toolName)}\` | ${formatInt(m.count)} | ${formatInt(m.errorCount)} | ${formatMs(m.avgMs)} | ${formatMs(m.p50Ms)} | ${formatMs(m.p95Ms)} | ${formatMs(m.maxMs)} |`,
+      );
+    }
+  }
+
+  lines.push("", "## Execution Timeline", "");
+  const fence = makeCodeFence(timeline);
+  lines.push(`${fence}text`, timeline, fence);
+
+  return lines.join("\n");
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/**
+ * Render a self-contained, zero-external-dependency HTML5 execution report
+ * with embedded CSS, KPI cards, token/cache/cost breakdown, per-tool latency
+ * & error table, and color-coded execution timeline. All dynamic fields are
+ * strictly HTML-escaped against XSS.
+ */
+export function formatHtmlReport(events: RunEvent[]): string {
+  const stats = computeStats(events);
+  const toolMetrics = sortToolMetrics(computeToolMetrics(events));
+  const timelineEntries = buildTimelineEntries(events);
+  const runId = findRootRunId(events);
+
+  const totalToolCalls = Object.values(stats.toolCallCounts).reduce((a, b) => a + b, 0);
+  const totalToolErrors = toolMetrics.reduce((sum, [, m]) => sum + m.errorCount, 0);
+
+  let statusClass = "badge-neutral";
+  let statusText = "INCOMPLETE";
+  if (stats.cancelled) {
+    statusClass = "badge-warn";
+    statusText = `CANCELLED (${stats.cancelledReason ?? "unknown"})`;
+  } else if (stats.exitCode === 0) {
+    statusClass = "badge-ok";
+    statusText = "EXIT 0";
+  } else if (stats.exitCode !== null) {
+    statusClass = "badge-err";
+    statusText = `EXIT ${stats.exitCode}`;
+  }
+
+  const titleSuffix = runId ? ` — ${escapeHtml(runId)}` : "";
+  const durationLabel = stats.durationMs !== null ? formatMs(stats.durationMs) : "N/A";
+  const costLabel = stats.totalCostUsd !== undefined ? `$${stats.totalCostUsd.toFixed(6)}` : "N/A";
+  const exitCardVal = stats.exitCode !== null ? String(stats.exitCode) : "N/A";
+  const retrySub = stats.retryExhausted
+    ? `${stats.retryAttemptCount} retries (exhausted)`
+    : `${stats.retryAttemptCount} retries`;
+
+  const hasTokens =
+    stats.totalInputTokens !== undefined || stats.totalOutputTokens !== undefined;
+  const inTok = stats.totalInputTokens ?? 0;
+  const cachedTok = stats.totalCachedTokens ?? 0;
+  const uncachedIn = Math.max(0, inTok - cachedTok);
+  const outTok = stats.totalOutputTokens ?? 0;
+  const reasonTok = stats.totalReasoningTokens ?? 0;
+  const cacheHitPct =
+    inTok > 0 && cachedTok > 0
+      ? Math.min(100, Math.max(0, (cachedTok / inTok) * 100))
+      : 0;
+
+  const tokenSectionHtml = hasTokens
+    ? `<div class="token-grid">
+        <div class="token-stat"><span class="label">Input Tokens</span><span class="val">${escapeHtml(formatInt(inTok))}</span></div>
+        <div class="token-stat"><span class="label">Uncached Input</span><span class="val">${escapeHtml(formatInt(uncachedIn))}</span></div>
+        <div class="token-stat"><span class="label">Cached Input</span><span class="val">${escapeHtml(formatInt(cachedTok))} (${cacheHitPct.toFixed(1)}%)</span></div>
+        <div class="token-stat"><span class="label">Output Tokens</span><span class="val">${escapeHtml(formatInt(outTok))}</span></div>
+        <div class="token-stat"><span class="label">Reasoning Tokens</span><span class="val">${escapeHtml(formatInt(reasonTok))}</span></div>
+        <div class="token-stat"><span class="label">Total Cost</span><span class="val">${escapeHtml(costLabel)}</span></div>
+      </div>
+      <div class="cache-meter" aria-label="Prompt cache hit ratio">
+        <div class="cache-meter-header"><span>Cache Hit Ratio</span><span>${cacheHitPct.toFixed(1)}%</span></div>
+        <div class="cache-bar"><div class="cache-bar-fill" style="width:${cacheHitPct.toFixed(1)}%"></div></div>
+      </div>`
+    : `<p class="empty">No token usage recorded.</p>`;
+
+  const toolSectionHtml =
+    toolMetrics.length === 0
+      ? `<p class="empty">No tool calls recorded.</p>`
+      : `<div class="table-wrap"><table class="data-table">
+          <thead>
+            <tr>
+              <th>Tool</th>
+              <th class="num">Calls</th>
+              <th class="num">Errors</th>
+              <th class="num">Error Rate</th>
+              <th class="num">Avg</th>
+              <th class="num">P50</th>
+              <th class="num">P95</th>
+              <th class="num">Max</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${toolMetrics
+              .map(([name, m]) => {
+                const errRate = m.count > 0 ? `${((m.errorCount / m.count) * 100).toFixed(1)}%` : "0.0%";
+                const errCell =
+                  m.errorCount > 0
+                    ? `<span class="badge badge-err">${escapeHtml(formatInt(m.errorCount))}</span>`
+                    : `<span class="muted">0</span>`;
+                return `<tr>
+              <td><code>${escapeHtml(name)}</code></td>
+              <td class="num">${escapeHtml(formatInt(m.count))}</td>
+              <td class="num">${errCell}</td>
+              <td class="num">${escapeHtml(errRate)}</td>
+              <td class="num">${escapeHtml(formatMs(m.avgMs))}</td>
+              <td class="num">${escapeHtml(formatMs(m.p50Ms))}</td>
+              <td class="num">${escapeHtml(formatMs(m.p95Ms))}</td>
+              <td class="num">${escapeHtml(formatMs(m.maxMs))}</td>
+            </tr>`;
+              })
+              .join("\n")}
+          </tbody>
+        </table></div>`;
+
+  const timelineHtml =
+    timelineEntries.length === 0
+      ? `<p class="empty">No events.</p>`
+      : `<div class="timeline">
+          ${timelineEntries
+            .map(
+              (entry) =>
+                `<div class="tl-row tl-${entry.kind}"><span class="tl-time">${escapeHtml(entry.rel)}</span><span class="tl-msg">${escapeHtml(entry.indent + entry.text)}</span></div>`,
+            )
+            .join("\n")}
+          <div class="tl-summary">${escapeHtml(formatSummaryLine(events, stats))}</div>
+        </div>`;
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Helm Execution Report${titleSuffix}</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --surface: #1e293b;
+    --surface-alt: #0b1220;
+    --border: #334155;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --err: #f87171;
+    --purple: #c084fc;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-alt: #f1f5f9;
+      --border: #cbd5e1;
+      --text: #0f172a;
+      --muted: #475569;
+      --accent: #0284c7;
+      --ok: #059669;
+      --warn: #d97706;
+      --err: #dc2626;
+      --purple: #7c3aed;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.5;
+  }
+  .container { max-width: 1120px; margin: 0 auto; }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 24px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  h1 { margin: 0; font-size: 1.5rem; font-weight: 700; letter-spacing: -0.01em; }
+  h2 { margin: 0 0 12px 0; font-size: 1.05rem; font-weight: 600; }
+  .header-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .run-id {
+    font-family: var(--mono);
+    font-size: 0.85rem;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+  }
+  .badge {
+    display: inline-block;
+    font-size: 0.75rem;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-family: var(--mono);
+  }
+  .badge-ok { background: rgba(52, 211, 153, 0.16); color: var(--ok); border: 1px solid rgba(52, 211, 153, 0.35); }
+  .badge-err { background: rgba(248, 113, 113, 0.16); color: var(--err); border: 1px solid rgba(248, 113, 113, 0.35); }
+  .badge-warn { background: rgba(251, 191, 36, 0.16); color: var(--warn); border: 1px solid rgba(251, 191, 36, 0.35); }
+  .badge-neutral { background: rgba(148, 163, 184, 0.16); color: var(--muted); border: 1px solid var(--border); }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+    gap: 12px;
+    margin-bottom: 24px;
+  }
+  .kpi-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+  }
+  .kpi-label { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+  .kpi-value { font-size: 1.35rem; font-weight: 700; margin-top: 4px; font-family: var(--mono); }
+  .kpi-sub { font-size: 0.78rem; color: var(--muted); margin-top: 2px; }
+  section {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 18px;
+    margin-bottom: 20px;
+  }
+  .token-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .token-stat {
+    background: var(--surface-alt);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .token-stat .label { font-size: 0.75rem; color: var(--muted); }
+  .token-stat .val { font-family: var(--mono); font-weight: 600; font-size: 0.95rem; }
+  .cache-meter-header { display: flex; justify-content: space-between; font-size: 0.8rem; color: var(--muted); margin-bottom: 6px; }
+  .cache-bar { height: 8px; background: var(--surface-alt); border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
+  .cache-bar-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--ok)); }
+  .table-wrap { overflow-x: auto; }
+  .data-table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+  .data-table th, .data-table td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: left; }
+  .data-table th { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+  .data-table th.num, .data-table td.num { text-align: right; font-family: var(--mono); }
+  .data-table code { font-family: var(--mono); font-size: 0.85rem; }
+  .muted { color: var(--muted); }
+  .empty { margin: 0; color: var(--muted); font-style: italic; font-size: 0.9rem; }
+  .timeline {
+    font-family: var(--mono);
+    font-size: 0.82rem;
+    background: var(--surface-alt);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 0;
+    overflow-x: auto;
+  }
+  .tl-row {
+    display: flex;
+    gap: 12px;
+    padding: 2px 12px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    border-left: 3px solid transparent;
+  }
+  .tl-time { color: var(--muted); flex: 0 0 auto; user-select: none; }
+  .tl-msg { flex: 1 1 auto; }
+  .tl-lifecycle { border-left-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .tl-turn { border-left-color: var(--purple); color: var(--purple); }
+  .tl-tool-call { border-left-color: var(--accent); }
+  .tl-tool-ok { border-left-color: var(--ok); color: var(--ok); }
+  .tl-tool-error { border-left-color: var(--err); color: var(--err); background: rgba(248, 113, 113, 0.08); }
+  .tl-assistant { border-left-color: var(--text); }
+  .tl-retry { border-left-color: var(--warn); color: var(--warn); }
+  .tl-compaction { border-left-color: var(--purple); color: var(--purple); }
+  .tl-checkpoint { border-left-color: var(--muted); color: var(--muted); }
+  .tl-subagent { border-left-color: var(--purple); color: var(--purple); }
+  .tl-error { border-left-color: var(--err); color: var(--err); background: rgba(248, 113, 113, 0.1); }
+  .tl-usage { border-left-color: var(--ok); color: var(--muted); }
+  .tl-summary {
+    margin-top: 8px;
+    padding: 8px 12px 2px;
+    border-top: 1px solid var(--border);
+    color: var(--muted);
+    font-weight: 600;
+  }
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <h1>Helm Execution Report</h1>
+    <div class="header-meta">
+      ${runId ? `<span class="run-id">${escapeHtml(runId)}</span>` : ""}
+      <span class="badge ${statusClass}">${escapeHtml(statusText)}</span>
+      <span class="badge badge-neutral">${escapeHtml(formatInt(events.length))} events</span>
+    </div>
+  </header>
+
+  <div class="kpi-grid">
+    <div class="kpi-card">
+      <div class="kpi-label">Turns</div>
+      <div class="kpi-value">${escapeHtml(formatInt(stats.turnCount))}</div>
+      <div class="kpi-sub">${stats.subagentCount ? `${escapeHtml(formatInt(stats.subagentCount))} subagent(s)` : "single agent"}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Duration</div>
+      <div class="kpi-value">${escapeHtml(durationLabel)}</div>
+      <div class="kpi-sub">Exit code: ${escapeHtml(exitCardVal)}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Tool Calls</div>
+      <div class="kpi-value">${escapeHtml(formatInt(totalToolCalls))}</div>
+      <div class="kpi-sub">${escapeHtml(formatInt(totalToolErrors))} tool error(s)</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Total Cost</div>
+      <div class="kpi-value">${escapeHtml(costLabel)}</div>
+      <div class="kpi-sub">${hasTokens ? `${escapeHtml(formatInt(inTok))} in / ${escapeHtml(formatInt(outTok))} out` : "no usage"}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Errors</div>
+      <div class="kpi-value">${escapeHtml(formatInt(stats.errorCount))}</div>
+      <div class="kpi-sub">${escapeHtml(retrySub)}</div>
+    </div>
+  </div>
+
+  <section>
+    <h2>Token, Cache &amp; Cost Breakdown</h2>
+    ${tokenSectionHtml}
+  </section>
+
+  <section>
+    <h2>Tool Latency &amp; Errors</h2>
+    ${toolSectionHtml}
+  </section>
+
+  <section>
+    <h2>Execution Timeline</h2>
+    ${timelineHtml}
+  </section>
+</div>
+</body>
+</html>`;
 }
 
 // ── ReadError ─────────────────────────────────────────────────────────────

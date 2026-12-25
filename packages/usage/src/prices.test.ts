@@ -180,4 +180,63 @@ describe("lookupPrice", () => {
     p.input = 999;
     expect(DEFAULT_PRICES.cloudbase?.["hy4-flash"]?.input).toBe(0.07);
   });
+
+  it("includes cloudbase-anthropic rates matching cloudbase (including hy4.1-flash)", () => {
+    for (const model of ["hy4-flash", "hy4.1-flash", "hy4", "hy3"]) {
+      expect(lookupPrice(DEFAULT_PRICES, "cloudbase-anthropic", model)).toEqual(
+        lookupPrice(DEFAULT_PRICES, "cloudbase", model),
+      );
+    }
+    expect(lookupPrice(DEFAULT_PRICES, "cloudbase-anthropic", "hy4.1-flash[1m]")).toEqual({
+      input: 0.07,
+      cached: 0.003,
+      output: 0.28,
+    });
+  });
+
+  it("includes latest Anthropic models (claude-sonnet-4-5, claude-opus-4-1, claude-haiku-4-5)", () => {
+    expect(lookupPrice(DEFAULT_PRICES, "anthropic", "claude-sonnet-4-5")).toEqual({
+      input: 3.0,
+      cached: 0.3,
+      cacheWrite: 3.75,
+      output: 15.0,
+    });
+    expect(lookupPrice(DEFAULT_PRICES, "anthropic", "claude-opus-4-1")).toEqual({
+      input: 15.0,
+      cached: 1.5,
+      cacheWrite: 18.75,
+      output: 75.0,
+    });
+    expect(lookupPrice(DEFAULT_PRICES, "anthropic", "claude-haiku-4-5")).toEqual({
+      input: 1.0,
+      cached: 0.1,
+      cacheWrite: 1.25,
+      output: 5.0,
+    });
+  });
+
+  it("merges custom cacheWrite price overrides in loadPriceTable", () => {
+    const dir = mkdtempSync(join(tmpdir(), "helm-prices-cw-"));
+    const customPath = join(dir, "prices.json");
+    try {
+      writeFileSync(
+        customPath,
+        JSON.stringify({
+          anthropic: {
+            "claude-custom": { input: 4.0, cached: 0.4, cacheWrite: 5.0, output: 20.0 },
+          },
+        }),
+        "utf-8",
+      );
+      const table = loadPriceTable(customPath);
+      expect(lookupPrice(table, "anthropic", "claude-custom")).toEqual({
+        input: 4.0,
+        cached: 0.4,
+        cacheWrite: 5.0,
+        output: 20.0,
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

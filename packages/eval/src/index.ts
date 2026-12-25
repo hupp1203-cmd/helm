@@ -38,7 +38,10 @@ export type EvalAssertion =
 export interface EvalCase {
   name: string;
   description?: string;
-  script: ScriptedResponse[];
+  /** Scripted responses (used with ScriptedProvider when `provider` is omitted). */
+  script?: ScriptedResponse[];
+  /** Optional custom or live Provider; falls back to `ScriptedProvider(script)` when omitted. */
+  provider?: Provider;
   tools?: Tool[];
   assertions: EvalAssertion[];
   userMessage?: string;
@@ -70,6 +73,12 @@ export interface EvalCaseResult {
   caseName: string;
   pass: boolean;
   results: EvalResult[];
+  /** Number of turns executed (`turn:start` count). */
+  turns?: number;
+  /** Case execution duration in milliseconds. */
+  durationMs?: number;
+  /** Total recorded USD cost across `usage:record` events (if any). */
+  costUsd?: number;
 }
 
 export interface EvalSuiteResult {
@@ -649,12 +658,52 @@ export function evaluateAssertion(
 
 // ── Runner ────────────────────────────────────────────────────────────────
 
+function extractCaseMetrics(
+  events: RunEvent[],
+  wallDurationMs: number,
+): { turns: number; durationMs: number; costUsd?: number } {
+  let turns = 0;
+  let rootRunId: string | null = null;
+  let startTs: number | null = null;
+  let endTs: number | null = null;
+  let totalCost = 0;
+  let sawCost = false;
+
+  for (const e of events) {
+    if (e.type === "turn:start") {
+      turns++;
+    } else if (e.type === "run:start" && !e.parentRunId && rootRunId === null) {
+      rootRunId = e.runId;
+      startTs = e.timestamp;
+    } else if (e.type === "run:end" && (rootRunId === null || e.runId === rootRunId)) {
+      endTs = e.timestamp;
+    } else if (e.type === "usage:record" && e.costUsd !== undefined && Number.isFinite(e.costUsd)) {
+      totalCost += e.costUsd;
+      sawCost = true;
+    }
+  }
+
+  const durationMs =
+    startTs !== null && endTs !== null && endTs >= startTs
+      ? endTs - startTs
+      : Math.max(0, wallDurationMs);
+
+  return {
+    turns,
+    durationMs,
+    ...(sawCost
+      ? { costUsd: Math.round(totalCost * 1_000_000_000_000) / 1_000_000_000_000 }
+      : {}),
+  };
+}
+
 export class EvalRunner {
   private runSeq = 0;
 
   async runCase(evalCase: EvalCase, suiteSignal?: AbortSignal): Promise<EvalCaseResult> {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "helm-eval-"));
     const journalPath = path.join(tmpDir, "journal.jsonl");
+    const wallStart = Date.now();
 
     try {
       const toolRuntime =
@@ -670,8 +719,17 @@ export class EvalRunner {
         }
       }
 
-      const scriptedProvider = new ScriptedProvider(evalCase.script);
-      const capturingProvider = new CapturingProvider(scriptedProvider);
+      let baseProvider: Provider;
+      if (evalCase.provider) {
+        baseProvider = evalCase.provider;
+      } else if (evalCase.script) {
+        baseProvider = new ScriptedProvider(evalCase.script);
+      } else {
+        throw new Error(
+          `EvalCase "${evalCase.name}" must specify either "provider" or "script"`,
+        );
+      }
+      const capturingProvider = new CapturingProvider(baseProvider);
 
       const journal = new JsonlJournal(journalPath);
 
@@ -703,6 +761,7 @@ export class EvalRunner {
         }
       }
 
+      const wallDurationMs = Math.max(0, Date.now() - wallStart);
       const { events, parseErrors } = readJournal(journalPath);
 
       const results = evalCase.assertions.map((assertion) =>
@@ -719,8 +778,16 @@ export class EvalRunner {
       }
 
       const pass = results.every((r) => r.pass);
+      const metrics = extractCaseMetrics(events, wallDurationMs);
 
-      return { caseName: evalCase.name, pass, results };
+      return {
+        caseName: evalCase.name,
+        pass,
+        results,
+        turns: metrics.turns,
+        durationMs: metrics.durationMs,
+        ...(metrics.costUsd !== undefined ? { costUsd: metrics.costUsd } : {}),
+      };
     } finally {
       try {
         fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -758,6 +825,7 @@ export class EvalRunner {
         const idx = nextIndex++;
         if (idx >= cases.length) return;
         const evalCase = cases[idx]!;
+        const caseStart = Date.now();
         let result: EvalCaseResult;
         try {
           result = await this.runCase(evalCase, options.signal);
@@ -766,6 +834,8 @@ export class EvalRunner {
           result = {
             caseName: evalCase.name,
             pass: false,
+            turns: 0,
+            durationMs: Math.max(0, Date.now() - caseStart),
             results: [
               {
                 assertion: { type: "no:error" },
@@ -826,4 +896,98 @@ export class EvalRunner {
       summary: lines.join("\n"),
     };
   }
+}
+
+// ── Markdown formatting ───────────────────────────────────────────────────
+
+function escapeMarkdownCell(value: string): string {
+  return value.replace(/\r?\n/g, " ").replace(/\|/g, "\\|");
+}
+
+function formatEvalDuration(ms: number | undefined): string {
+  if (ms === undefined || !Number.isFinite(ms)) return "-";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(2)}s`;
+}
+
+function formatEvalCost(costUsd: number | undefined): string {
+  if (costUsd === undefined || !Number.isFinite(costUsd)) return "-";
+  return `$${costUsd.toFixed(6)}`;
+}
+
+/**
+ * Format an EvalSuiteResult as a clean Markdown pass/fail table showing
+ * per-case assertions, turns, duration, and cost (plus failed assertion details).
+ */
+export function formatEvalMarkdown(result: EvalSuiteResult): string {
+  const overall = result.failedCases === 0 ? "PASS" : "FAIL";
+  const summaryParts = [
+    `**Status:** ${overall}`,
+    `**Cases:** ${result.passedCases}/${result.totalCases} passed`,
+    `**Assertions:** ${result.passedAssertions}/${result.totalAssertions} passed`,
+  ];
+
+  const durations = result.cases
+    .map((c) => c.durationMs)
+    .filter((d): d is number => d !== undefined && Number.isFinite(d));
+  if (durations.length > 0) {
+    const totalDuration = durations.reduce((a, b) => a + b, 0);
+    summaryParts.push(`**Duration:** ${formatEvalDuration(totalDuration)}`);
+  }
+
+  const costs = result.cases
+    .map((c) => c.costUsd)
+    .filter((c): c is number => c !== undefined && Number.isFinite(c));
+  if (costs.length > 0) {
+    const totalCost = costs.reduce((a, b) => a + b, 0);
+    summaryParts.push(`**Cost:** ${formatEvalCost(totalCost)}`);
+  }
+
+  const lines: string[] = [
+    "# Eval Suite Results",
+    "",
+    summaryParts.join(" · "),
+    "",
+  ];
+
+  if (result.cases.length === 0) {
+    lines.push("_No eval cases executed._");
+    return lines.join("\n");
+  }
+
+  lines.push("| Case | Status | Assertions | Turns | Duration | Cost |");
+  lines.push("| --- | :---: | :---: | ---: | ---: | ---: |");
+
+  for (const cr of result.cases) {
+    const passed = cr.results.filter((r) => r.pass).length;
+    const total = cr.results.length;
+    const status = cr.pass ? "PASS" : "FAIL";
+    const turnsCell =
+      cr.turns !== undefined && Number.isFinite(cr.turns) ? String(cr.turns) : "-";
+    lines.push(
+      `| ${escapeMarkdownCell(cr.caseName)} | ${status} | ${passed}/${total} | ${turnsCell} | ${formatEvalDuration(cr.durationMs)} | ${formatEvalCost(cr.costUsd)} |`,
+    );
+  }
+
+  const failures: Array<{ caseName: string; type: string; message: string }> = [];
+  for (const cr of result.cases) {
+    for (const r of cr.results) {
+      if (!r.pass) {
+        failures.push({
+          caseName: cr.caseName,
+          type: r.assertion.type,
+          message: r.message ?? "assertion failed",
+        });
+      }
+    }
+  }
+
+  if (failures.length > 0) {
+    lines.push("", "## Failed Assertions", "");
+    for (const f of failures) {
+      lines.push(`- **${escapeMarkdownCell(f.caseName)}** (\`${f.type}\`): ${f.message}`);
+    }
+  }
+
+  return lines.join("\n");
 }

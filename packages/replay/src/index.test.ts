@@ -3,9 +3,13 @@ import {
   readJournal,
   replayEvents,
   computeStats,
+  computeToolMetrics,
+  formatMarkdownReport,
+  formatHtmlReport,
   ReadError,
   type ReadResult,
   type RunSummary,
+  type ToolLatencyStats,
 } from "./index.js";
 import { JsonlJournal, type RunEvent } from "@helm/core";
 import * as fs from "node:fs";
@@ -910,5 +914,276 @@ describe("computeStats", () => {
     expect(timeline).toContain("■ run:end sess exit=0 (truncated)");
     expect(timeline).toContain("tokens 17756/10938 (cached 13760, reason 10359)");
     expect(timeline).toContain("cost $0.003500");
+  });
+});
+
+// ── computeToolMetrics tests ──────────────────────────────────────────────
+
+describe("computeToolMetrics", () => {
+  it("returns an empty object for empty events", () => {
+    expect(computeToolMetrics([])).toEqual({});
+  });
+
+  it("computes accurate avg, p50, p95, max latencies and error counts across 20 samples", () => {
+    const events: RunEvent[] = [];
+    // 20 durations: 10, 20, 30, ..., 200 ms (shuffled arrival order via distinct toolCallIds)
+    const durations = [
+      120, 10, 200, 50, 90, 170, 30, 140, 60, 190,
+      20, 110, 80, 150, 40, 180, 70, 130, 100, 160,
+    ];
+    durations.forEach((dur, idx) => {
+      const startTs = 10_000 + idx * 1000;
+      const id = `call-${idx}`;
+      events.push({
+        type: "tool:call",
+        runId: "r1",
+        turnIndex: 0,
+        toolName: "read",
+        toolCallId: id,
+        args: { file: `f${idx}.ts` },
+        timestamp: startTs,
+      });
+      events.push({
+        type: "tool:result",
+        runId: "r1",
+        turnIndex: 0,
+        toolName: "read",
+        toolCallId: id,
+        output: idx % 5 === 0 ? "Error: ENOENT" : "ok",
+        timestamp: startTs + dur,
+      });
+    });
+
+    const metrics: Record<string, ToolLatencyStats> = computeToolMetrics(events);
+    expect(metrics.read).toBeDefined();
+    // Mean of 10..200 step 10 = 105; p50 (ceil(0.5*20)=10th) = 100; p95 (ceil(0.95*20)=19th) = 190; max = 200
+    expect(metrics.read).toEqual({
+      count: 20,
+      errorCount: 4,
+      avgMs: 105,
+      p50Ms: 100,
+      p95Ms: 190,
+      maxMs: 200,
+    });
+  });
+
+  it("matches concurrent calls by runId:toolCallId and falls back to runId:toolName when toolCallId is omitted", () => {
+    const events: RunEvent[] = [
+      // Interleaved calls with distinct toolCallIds in same run + same toolCallId in subagent
+      { type: "tool:call", runId: "root", turnIndex: 0, toolName: "bash", toolCallId: "c1", args: {}, timestamp: 1000 },
+      { type: "tool:call", runId: "root", turnIndex: 0, toolName: "bash", toolCallId: "c2", args: {}, timestamp: 1010 },
+      { type: "tool:call", runId: "sub1", turnIndex: 0, toolName: "bash", toolCallId: "c1", args: {}, timestamp: 1020 },
+      // c2 finishes first (40ms), sub1:c1 finishes second (80ms), root:c1 finishes last (200ms)
+      { type: "tool:result", runId: "root", turnIndex: 0, toolName: "bash", toolCallId: "c2", output: "ok", timestamp: 1050 },
+      { type: "tool:result", runId: "sub1", turnIndex: 0, toolName: "bash", toolCallId: "c1", output: "Error: exit 1", timestamp: 1100 },
+      { type: "tool:result", runId: "root", turnIndex: 0, toolName: "bash", toolCallId: "c1", output: "ok", timestamp: 1200 },
+      // Tool without toolCallId matched by runId:toolName
+      { type: "tool:call", runId: "root", turnIndex: 1, toolName: "grep", args: {}, timestamp: 2000 },
+      { type: "tool:result", runId: "root", turnIndex: 1, toolName: "grep", output: "hit", timestamp: 2075 },
+    ];
+
+    const metrics = computeToolMetrics(events);
+    // bash latencies: [40, 80, 200] -> avg = 320/3 = 106.67, p50 = 80, p95 = 200, max = 200
+    expect(metrics.bash).toEqual({
+      count: 3,
+      errorCount: 1,
+      avgMs: 106.67,
+      p50Ms: 80,
+      p95Ms: 200,
+      maxMs: 200,
+    });
+    expect(metrics.grep).toEqual({
+      count: 1,
+      errorCount: 0,
+      avgMs: 75,
+      p50Ms: 75,
+      p95Ms: 75,
+      maxMs: 75,
+    });
+  });
+
+  it("handles unmatched tool:call and clamps negative clock skew to 0", () => {
+    const events: RunEvent[] = [
+      { type: "tool:call", runId: "r1", turnIndex: 0, toolName: "hung", toolCallId: "h1", args: {}, timestamp: 1000 },
+      { type: "tool:call", runId: "r1", turnIndex: 0, toolName: "skew", toolCallId: "s1", args: {}, timestamp: 2000 },
+      { type: "tool:result", runId: "r1", turnIndex: 0, toolName: "skew", toolCallId: "s1", output: "ok", timestamp: 1950 },
+    ];
+    const metrics = computeToolMetrics(events);
+    expect(metrics.hung).toEqual({ count: 1, errorCount: 0, avgMs: 0, p50Ms: 0, p95Ms: 0, maxMs: 0 });
+    expect(metrics.skew).toEqual({ count: 1, errorCount: 0, avgMs: 0, p50Ms: 0, p95Ms: 0, maxMs: 0 });
+  });
+});
+
+// ── formatMarkdownReport tests ────────────────────────────────────────────
+
+describe("formatMarkdownReport", () => {
+  it("renders summary table, per-tool latency/error table, and timeline code block", () => {
+    const events: RunEvent[] = [
+      { type: "run:start", runId: "rep-1", timestamp: 1000 },
+      { type: "turn:start", runId: "rep-1", turnIndex: 0, timestamp: 1050 },
+      { type: "tool:call", runId: "rep-1", turnIndex: 0, toolName: "read", toolCallId: "t1", args: { filePath: "a.ts" }, timestamp: 1100 },
+      { type: "tool:result", runId: "rep-1", turnIndex: 0, toolName: "read", toolCallId: "t1", output: "contents", timestamp: 1140 },
+      { type: "tool:call", runId: "rep-1", turnIndex: 0, toolName: "bash", toolCallId: "t2", args: { cmd: "test" }, timestamp: 1150 },
+      { type: "tool:result", runId: "rep-1", turnIndex: 0, toolName: "bash", toolCallId: "t2", output: "Error: exit 1", timestamp: 1350 },
+      { type: "retry", runId: "rep-1", turnIndex: 0, phase: "attempt", attemptNumber: 2, maxAttempts: 3, errorMessage: "429", delayMs: 50, timestamp: 1400 },
+      { type: "error", runId: "rep-1", message: "rate limit", errorType: "provider", errorCategory: "rate_limit", timestamp: 1410 },
+      {
+        type: "usage:record",
+        runId: "rep-1",
+        turnIndex: 0,
+        inputTokens: 10_000,
+        outputTokens: 2_000,
+        cachedTokens: 6_000,
+        reasoningTokens: 400,
+        costUsd: 0.012345,
+        timestamp: 1450,
+      },
+      { type: "run:end", runId: "rep-1", exitCode: 0, timestamp: 2500 },
+    ];
+
+    const md = formatMarkdownReport(events);
+    expect(md).toContain("# Helm Execution Report");
+    expect(md).toContain("## Run Summary");
+    expect(md).toContain("| Run ID | `rep-1` |");
+    expect(md).toContain("| Turns | 1 |");
+    expect(md).toContain("| Duration | 1.50s |");
+    expect(md).toContain("| Exit Code | 0 |");
+    expect(md).toContain("| Input Tokens | 10,000 |");
+    expect(md).toContain("| Cached Tokens | 6,000 (60.0%) |");
+    expect(md).toContain("| Output Tokens | 2,000 |");
+    expect(md).toContain("| Reasoning Tokens | 400 |");
+    expect(md).toContain("| Cost | $0.012345 |");
+    expect(md).toContain("| Errors | 1 (rate_limit: 1) |");
+    expect(md).toContain("| Retries | 1 |");
+    expect(md).toContain("## Tool Latency & Errors");
+    expect(md).toContain("| `read` | 1 | 0 | 40ms | 40ms | 40ms | 40ms |");
+    expect(md).toContain("| `bash` | 1 | 1 | 200ms | 200ms | 200ms | 200ms |");
+    expect(md).toContain("## Execution Timeline");
+    expect(md).toContain("```text");
+    expect(md).toContain("▶ run:start rep-1");
+  });
+
+  it("handles empty events and escapes pipes and triple backticks safely", () => {
+    const emptyMd = formatMarkdownReport([]);
+    expect(emptyMd).toContain("# Helm Execution Report");
+    expect(emptyMd).toContain("_No tool calls recorded._");
+    expect(emptyMd).toContain("No events.");
+
+    const tricky: RunEvent[] = [
+      { type: "run:start", runId: "run|pipe", timestamp: 1000 },
+      { type: "tool:call", runId: "run|pipe", turnIndex: 0, toolName: "tool|name", toolCallId: "1", args: {}, timestamp: 1010 },
+      { type: "tool:result", runId: "run|pipe", turnIndex: 0, toolName: "tool|name", toolCallId: "1", output: "```js\ncode\n```", timestamp: 1020 },
+      { type: "run:end", runId: "run|pipe", exitCode: 0, timestamp: 1030 },
+    ];
+    const md = formatMarkdownReport(tricky);
+    expect(md).toContain("run\\|pipe");
+    expect(md).toContain("tool\\|name");
+    expect(md).toContain("````text");
+  });
+});
+
+// ── formatHtmlReport tests ────────────────────────────────────────────────
+
+describe("formatHtmlReport", () => {
+  it("generates a self-contained HTML5 report with zero external dependencies", () => {
+    const events: RunEvent[] = [
+      { type: "run:start", runId: "html-run", timestamp: 1000 },
+      { type: "turn:start", runId: "html-run", turnIndex: 0, timestamp: 1010 },
+      { type: "tool:call", runId: "html-run", turnIndex: 0, toolName: "read", toolCallId: "t1", args: { file: "a.ts" }, timestamp: 1020 },
+      { type: "tool:result", runId: "html-run", turnIndex: 0, toolName: "read", toolCallId: "t1", output: "ok", timestamp: 1070 },
+      { type: "tool:call", runId: "html-run", turnIndex: 0, toolName: "bash", toolCallId: "t2", args: { cmd: "fail" }, timestamp: 1080 },
+      { type: "tool:result", runId: "html-run", turnIndex: 0, toolName: "bash", toolCallId: "t2", output: "Error: boom", timestamp: 1180 },
+      {
+        type: "usage:record",
+        runId: "html-run",
+        turnIndex: 0,
+        inputTokens: 5000,
+        outputTokens: 1000,
+        cachedTokens: 4000,
+        reasoningTokens: 300,
+        costUsd: 0.0055,
+        timestamp: 1200,
+      },
+      { type: "run:end", runId: "html-run", exitCode: 0, timestamp: 1500 },
+    ];
+
+    const html = formatHtmlReport(events);
+    expect(html.startsWith("<!DOCTYPE html>")).toBe(true);
+    expect(html).toContain("<style>");
+    expect(html).toContain("kpi-grid");
+    expect(html).toContain("Token, Cache &amp; Cost Breakdown");
+    expect(html).toContain("80.0%");
+    expect(html).toContain("$0.005500");
+    expect(html).toContain("Tool Latency &amp; Errors");
+    expect(html).toContain("<code>read</code>");
+    expect(html).toContain("<code>bash</code>");
+    expect(html).toContain("tl-tool-ok");
+    expect(html).toContain("tl-tool-error");
+    expect(html).toContain("tl-usage");
+    // Zero external resources or inline scripts
+    expect(html).not.toMatch(/https?:\/\//i);
+    expect(html).not.toContain("<script");
+    expect(html).not.toContain("<link");
+  });
+
+  it("strictly HTML-escapes all dynamic fields against XSS payloads", () => {
+    const xss = `</title><script>alert("xss")</script><img src=x onerror='alert(1)'>`;
+    const events: RunEvent[] = [
+      { type: "run:start", runId: xss, timestamp: 1000 },
+      { type: "turn:start", runId: xss, turnIndex: 0, timestamp: 1010 },
+      {
+        type: "tool:call",
+        runId: xss,
+        turnIndex: 0,
+        toolName: `<b>${xss}</b>`,
+        toolCallId: "x1",
+        args: { payload: xss },
+        timestamp: 1020,
+      },
+      {
+        type: "tool:result",
+        runId: xss,
+        turnIndex: 0,
+        toolName: `<b>${xss}</b>`,
+        toolCallId: "x1",
+        output: `Error: ${xss}`,
+        timestamp: 1040,
+      },
+      {
+        type: "assistant:text",
+        runId: xss,
+        turnIndex: 0,
+        content: `Hello ${xss}`,
+        timestamp: 1050,
+      },
+      {
+        type: "error",
+        runId: xss,
+        message: xss,
+        errorType: "provider",
+        errorCategory: xss,
+        timestamp: 1060,
+      },
+      { type: "run:end", runId: xss, exitCode: 1, timestamp: 1100 },
+    ];
+
+    const html = formatHtmlReport(events);
+    // Raw unescaped dangerous tags/attributes must NEVER appear anywhere in HTML
+    expect(html).not.toContain("<script>");
+    expect(html).not.toContain("<img ");
+    expect(html).not.toContain("onerror='");
+    expect(html).not.toContain("<b>");
+    // Escaped entities MUST be present
+    expect(html).toContain("&lt;script&gt;");
+    expect(html).toContain("&lt;/title&gt;");
+    expect(html).toContain("&quot;xss&quot;");
+  });
+
+  it("renders cleanly for empty events", () => {
+    const html = formatHtmlReport([]);
+    expect(html).toContain("<!DOCTYPE html>");
+    expect(html).toContain("No token usage recorded.");
+    expect(html).toContain("No tool calls recorded.");
+    expect(html).toContain("No events.");
   });
 });

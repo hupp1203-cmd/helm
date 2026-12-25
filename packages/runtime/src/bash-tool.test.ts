@@ -266,4 +266,168 @@ describe("bash tool", () => {
       cleanup(dir);
     }
   });
+
+  it("populates timedOut boolean accurately for normal, timeout, and abort outcomes", async () => {
+    const { dir, guard, safety } = setupWorkspace();
+    try {
+      const tool = createBashTool({
+        guard,
+        safety,
+        workspaceRoot: dir,
+        forceKillDelayMs: 150,
+      });
+
+      const okRes = JSON.parse(await tool.execute({ command: "echo ok" }));
+      expect(okRes.timedOut).toBe(false);
+      expect(okRes.killed).toBe(false);
+
+      const toRes = JSON.parse(await tool.execute({ command: "sleep 10", timeout: 150 }));
+      expect(toRes.timedOut).toBe(true);
+      expect(toRes.killed).toBe(true);
+
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 100);
+      const abRes = JSON.parse(await tool.execute({ command: "sleep 10", timeout: 5000 }, ac.signal));
+      expect(abRes.killed).toBe(true);
+      expect(abRes.timedOut).toBe(false);
+    } finally {
+      cleanup(dir);
+    }
+  });
+
+  it("escalates to SIGKILL and destroys streams so SIGTERM-trapping commands and stdio-inheriting grandchildren never hang", async () => {
+    const { dir, guard, safety } = setupWorkspace();
+    try {
+      fs.writeFileSync(
+        path.join(dir, "stubborn.mjs"),
+        'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);\n',
+      );
+      fs.writeFileSync(
+        path.join(dir, "grandchild.mjs"),
+        [
+          'import { spawn } from "node:child_process";',
+          'spawn("sleep", ["3"], { detached: true, stdio: "inherit" }).unref();',
+          'setInterval(() => {}, 1000);',
+        ].join("\n"),
+      );
+
+      const tool = createBashTool({
+        guard,
+        safety,
+        workspaceRoot: dir,
+        forceKillDelayMs: 120,
+        forceSettleDelayMs: 80,
+      });
+
+      const t0 = Date.now();
+      const stubborn = JSON.parse(
+        await tool.execute({
+          command: "node stubborn.mjs",
+          timeout: 150,
+        }),
+      );
+      expect(Date.now() - t0).toBeLessThan(3000);
+      expect(stubborn.timedOut).toBe(true);
+      expect(stubborn.killed).toBe(true);
+
+      // Detached grandchild inheriting stdio must not hang bash after timeout
+      const t1 = Date.now();
+      const grandchild = JSON.parse(
+        await tool.execute({
+          command: "node grandchild.mjs",
+          timeout: 200,
+        }),
+      );
+      expect(Date.now() - t1).toBeLessThan(1500);
+      expect(grandchild.timedOut).toBe(true);
+      expect(grandchild.killed).toBe(true);
+    } finally {
+      cleanup(dir);
+    }
+  });
+
+  it("supports background: true with full guard/safety checks and bash_output/bash_kill tools", async () => {
+    const { BackgroundTaskManager } = await import("./background-tasks.js");
+    const { registerBackgroundTools, BASH_TOOL_RISK_LEVEL, BACKGROUND_TOOL_RISK_LEVELS } =
+      await import("./bash-tool.js");
+
+    const { dir } = setupWorkspace();
+    const bgManager = new BackgroundTaskManager({ forceKillDelayMs: 120 });
+    try {
+      // Without bgManager, background: true returns a clear error
+      const trNoBg = new ToolRuntime();
+      registerBashTool(trNoBg, dir);
+      expect(
+        await trNoBg.execute("bash", { command: "echo hi", background: true }),
+      ).toContain("background execution is not enabled");
+
+      // With bgManager + registerBackgroundTools
+      const tr = new ToolRuntime();
+      registerBashTool(tr, dir, bgManager);
+      registerBackgroundTools(tr, bgManager);
+
+      expect(tr.has("bash")).toBe(true);
+      expect(tr.has("bash_output")).toBe(true);
+      expect(tr.has("bash_kill")).toBe(true);
+      expect(tr.get("bash_output")?.riskLevel).toBe(RiskLevel.LOW);
+      expect(tr.get("bash_kill")?.riskLevel).toBe(RiskLevel.HIGH);
+      expect(BACKGROUND_TOOL_RISK_LEVELS).toEqual({
+        bash_output: RiskLevel.LOW,
+        bash_kill: RiskLevel.HIGH,
+      });
+      expect(BASH_TOOL_RISK_LEVEL.bash).toBe(RiskLevel.CRITICAL);
+
+      // Guard and safety checks still block dangerous background commands
+      expect(
+        await tr.execute("bash", { command: "sudo rm -rf /", background: true }),
+      ).toContain("command blocked by safety");
+      expect(
+        await tr.execute("bash", { command: "ls", cwd: "../outside", background: true }),
+      ).toContain("Workspace escape blocked");
+      expect(bgManager.list()).toHaveLength(0);
+
+      // Start a quick background task and wait for its output
+      const started = JSON.parse(
+        await tr.execute("bash", {
+          command: "echo a && echo b && echo c",
+          background: true,
+        }),
+      );
+      expect(started.background).toBe(true);
+      expect(started.taskId).toBe("bg-1");
+
+      const out = JSON.parse(
+        await tr.execute("bash_output", {
+          taskId: started.taskId,
+          waitMs: 3000,
+          tailLines: 2,
+        }),
+      );
+      expect(out.status).toBe("exited");
+      expect(out.exitCode).toBe(0);
+      expect(out.stdout).toBe("b\nc\n");
+
+      // Start a long-running background task and kill it via bash_kill
+      const sleeper = JSON.parse(
+        await tr.execute("bash", { command: "sleep 30", background: true }),
+      );
+      expect(bgManager.runningCount()).toBe(1);
+
+      const killed = JSON.parse(
+        await tr.execute("bash_kill", { taskId: sleeper.taskId }),
+      );
+      expect(killed.taskId).toBe(sleeper.taskId);
+      expect(killed.status).toBe("killed");
+      expect(bgManager.runningCount()).toBe(0);
+
+      // Validation & unknown task errors
+      expect(await tr.execute("bash_output", { taskId: "bg-nope" })).toContain("not found");
+      expect(await tr.execute("bash_output", { taskId: "bg-1", tailLines: -1 })).toContain("non-negative integer");
+      expect(await tr.execute("bash_output", { taskId: "bg-1", waitMs: -5 })).toContain("non-negative number");
+      expect(await tr.execute("bash_kill", { taskId: "bg-nope" })).toContain("not found");
+    } finally {
+      await bgManager.killAll();
+      cleanup(dir);
+    }
+  });
 });
