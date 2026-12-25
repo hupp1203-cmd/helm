@@ -11,8 +11,24 @@ interface Provider {
 }
 ```
 
-- `send()` — sends conversation history to the LLM and returns the assistant `Message` (optionally including `toolCalls`, `reasoningContent`, `usage`, and `finishReason`).
+- `send()` — sends conversation history to the LLM and returns the assistant `Message` (optionally including `toolCalls`, `reasoningContent`, `thinkingSignature`, `usage`, and `finishReason`).
 - `setTools()` — optional; notifies the provider of available tool definitions before each turn.
+
+### `ConfigurableProvider` (`@helm/provider-deepseek`)
+
+Common interface implemented by both `OpenAICompatibleProvider` and `AnthropicProvider` and returned by `createProviderFromPreset(...)`:
+
+```typescript
+interface ConfigurableProvider extends Provider {
+  getModel(): string;
+  setModel(model: string): void;
+  getRawModel(): string;
+  getContextWindowHint(): number | undefined;
+  getMaxTokens(): number;
+  setMaxTokens(maxTokens: number): void;
+  setStreamingBus(bus: StreamingBus | undefined): void;
+}
+```
 
 ## Built-in Providers
 
@@ -33,9 +49,46 @@ const provider = new ScriptedProvider([
 ]);
 ```
 
+### `AnthropicProvider` (`@helm/provider-deepseek`)
+
+Zero-dependency native Anthropic Messages API provider built directly on Node 22 `fetch` with an incremental UTF-8/CRLF SSE parser. Used automatically by the `anthropic` and `cloudbase-anthropic` presets.
+
+```typescript
+import {
+  AnthropicProvider,
+  createProviderFromPreset,
+  helmToAnthropicMessages,
+  normalizeAnthropicURL,
+} from '@helm/provider-deepseek';
+
+const anthropic = new AnthropicProvider({
+  apiKey: process.env.ANTHROPIC_API_KEY!,
+  model: 'claude-sonnet-4-5',          // default: 'claude-sonnet-4'; supports [1m]/[200k] suffixes
+  baseURL: 'https://api.anthropic.com', // normalized via normalizeAnthropicURL()
+  maxTokens: 16384,
+  anthropicVersion: '2023-06-01',
+  authStyle: 'auto',                    // 'x-api-key' | 'bearer' | 'auto' (auto -> bearer on tcloudbasegateway.com)
+  promptCaching: true,                  // adds ephemeral cache_control on system block & last tool
+  thinkingBudgetTokens: 4096,           // optional extended thinking budget
+  streamingBus,
+});
+
+// Or via preset:
+const cbAnthropic = createProviderFromPreset('cloudbase-anthropic', {
+  model: 'hy4-flash[1m]',
+  streamingBus,
+});
+```
+
+Key capabilities:
+- **URL & Auth normalization**: `normalizeAnthropicURL(baseURL)` handles `api.anthropic.com`, `/v1`, `/messages`, and CloudBase `/v1/ai/cloudbase` → `/v1/ai/cloudbase/v1/messages`. `authStyle: "auto"` sends `Authorization: Bearer` for `tcloudbasegateway.com` hosts and `x-api-key` otherwise.
+- **Role alternation & thinking round-trips**: `helmToAnthropicMessages()` extracts system messages, merges consecutive `tool` results into `user` `tool_result` blocks, preserves `{ type: "thinking", thinking, signature }` when both `reasoningContent` and `thinkingSignature` are present, and optionally applies `cache_control: { type: "ephemeral" }`.
+- **Normalized usage & stop reasons**: normalizes `usage.inputTokens` to total input (`input_tokens + cache_read_input_tokens + cache_creation_input_tokens`) while populating `cachedTokens`, `cacheCreationTokens`, and `reasoningTokens` (`output_tokens_details.thinking_tokens`); maps `stop_reason` (`max_tokens` → `"length"`, `end_turn`/`stop_sequence` → `"stop"`, `tool_use` → `"tool_calls"`).
+- **SSE streaming & errors**: emits `text_delta`, `thinking_delta`, and `tool_call_delta` on `StreamingBus`, flags invalid tool JSON with `__parseError`, classifies HTTP/SSE errors into `HelmError`, and rethrows `AbortError` cleanly.
+
 ### `OpenAICompatibleProvider` & Presets (`@helm/provider-deepseek`)
 
-Works with DeepSeek and any OpenAI-compatible Chat Completions SSE endpoint. Includes 7 built-in presets: `deepseek`, `openai`, `openrouter`, `ollama`, `groq`, `cloudbase`, and `custom`.
+Works with DeepSeek and any OpenAI-compatible Chat Completions endpoint. Together with `AnthropicProvider`, `@helm/provider-deepseek` ships 9 built-in presets: `deepseek`, `openai`, `openrouter`, `ollama`, `groq`, `cloudbase`, `anthropic`, `cloudbase-anthropic`, and `custom`.
 
 ```typescript
 import {
@@ -50,13 +103,15 @@ const provider = new OpenAICompatibleProvider({
   model: 'deepseek-v4-flash',
   baseURL: 'https://api.deepseek.com', // optional override
   maxTokens: 16384,                    // default: 16384
+  stream: true,                        // default: true; set false for non-streaming requests
+  reasoningEffort: 'medium',           // optional: 'low' | 'medium' | 'high'
   defaultHeaders: { 'X-Title': 'Helm' },
-  includeUsage: true,                  // default: true
+  includeUsage: true,                  // default: true (auto-falls back on HTTP 400 stream_options error)
   maxRetries: 0,                       // let AgentLoop retryPolicy own retries
   streamingBus,                        // optional StreamingBus
 });
 
-// Or construct directly from a preset (reads provider env var automatically):
+// Or construct directly from any preset (dispatches OpenAICompatibleProvider vs AnthropicProvider by protocol):
 const openrouter = createProviderFromPreset('openrouter', { maxTokens: 16384, streamingBus });
 openrouter.getModel();
 openrouter.setModel('openai/gpt-4.1-mini');
@@ -69,20 +124,23 @@ normalizeModelId('hy4-flash[1m]');
 const tokenCounter = new OpenAITokenCounter();
 ```
 
-| Preset | Default Base URL | Default Model | API Key Env |
-|--------|------------------|---------------|-------------|
-| `deepseek` | `https://api.deepseek.com` | `deepseek-v4-flash` | `DEEPSEEK_API_KEY` |
-| `openai` | `https://api.openai.com/v1` | `gpt-4.1-mini` | `OPENAI_API_KEY` |
-| `openrouter` | `https://openrouter.ai/api/v1` | `anthropic/claude-sonnet-4` | `OPENROUTER_API_KEY` |
-| `ollama` | `http://localhost:11434/v1` | `qwen2.5-coder` | optional (`OLLAMA_API_KEY`) |
-| `groq` | `https://api.groq.com/openai/v1` | `llama-3.3-70b-versatile` | `GROQ_API_KEY` |
-| `cloudbase` | `CLOUDBASE_BASE_URL` or `https://${CLOUDBASE_ENV_ID}.api.tcloudbasegateway.com/v1/ai/cloudbase` | `hy4-flash` | `CLOUDBASE_API_KEY` |
-| `custom` | `HELM_BASE_URL` or `OPENAI_BASE_URL` (required via `--base-url` or env) | `gpt-4.1-mini` | optional (`HELM_API_KEY` / `OPENAI_API_KEY`) |
+| Preset | Protocol | Default Base URL | Default Model | API Key Env |
+|--------|----------|------------------|---------------|-------------|
+| `deepseek` | `openai` | `https://api.deepseek.com` | `deepseek-v4-flash` | `DEEPSEEK_API_KEY` |
+| `openai` | `openai` | `https://api.openai.com/v1` | `gpt-4.1-mini` | `OPENAI_API_KEY` |
+| `openrouter` | `openai` | `https://openrouter.ai/api/v1` | `anthropic/claude-sonnet-4` | `OPENROUTER_API_KEY` |
+| `ollama` | `openai` | `http://localhost:11434/v1` | `qwen2.5-coder` | optional (`OLLAMA_API_KEY`) |
+| `groq` | `openai` | `https://api.groq.com/openai/v1` | `llama-3.3-70b-versatile` | `GROQ_API_KEY` |
+| `cloudbase` | `openai` | `CLOUDBASE_BASE_URL` or `https://${CLOUDBASE_ENV_ID}.api.tcloudbasegateway.com/v1/ai/cloudbase` | `hy4-flash` | `CLOUDBASE_API_KEY` |
+| `anthropic` | `anthropic` (`x-api-key`) | `https://api.anthropic.com` | `claude-sonnet-4` | `ANTHROPIC_API_KEY` |
+| `cloudbase-anthropic` | `anthropic` (`bearer`) | `CLOUDBASE_BASE_URL` or `https://${CLOUDBASE_ENV_ID}.api.tcloudbasegateway.com/v1/ai/cloudbase` | `hy4-flash` | `CLOUDBASE_API_KEY` |
+| `custom` | `openai` | `HELM_BASE_URL` or `OPENAI_BASE_URL` (required via `--base-url` or env) | `gpt-4.1-mini` | optional (`HELM_API_KEY` / `OPENAI_API_KEY`) |
 
 Key capabilities:
 - Default output limit `maxTokens: 16384` with live `getMaxTokens()` / `setMaxTokens(n)` (validates positive finite integer).
 - `normalizeModelId(model)` strips trailing context-window annotations like `[1m]`, `[200k]`, `[128k]`, `[512k]`, `[2m]` (case-insensitive) when sending requests (`apiModel`), while exposing `getRawModel()` and `getContextWindowHint()` (used by the CLI to auto-size `tokenBudget` when not explicitly configured).
-- Requests SSE token usage via `stream_options.include_usage` (default `true`) and handles final usage-only chunks without `choices`.
+- Requests SSE token usage via `stream_options.include_usage` (default `true`) with automatic HTTP 400 `stream_options` fallback (disables `includeUsage` and retries once without `stream_options`) and handles final usage-only chunks without `choices`.
+- Supports non-streaming `stream: false` (still emitting assembled text/thinking/tool deltas to `onText`/`streamingBus`) and `reasoningEffort: "low" | "medium" | "high"` (`reasoning_effort`).
 - Returns `finishReason` on the assembled assistant `Message` so `AgentLoop` can detect and handle `finishReason === "length"` truncation.
 - Preserves `reasoningContent` across multi-turn tool-call round-trips and falls back to `delta.reasoning` when `delta.reasoning_content` is absent (for OpenRouter/proxy compatibility).
 - Sorts streamed tool call deltas by index, synthesizes deterministic `call_${index}` IDs when an endpoint omits `tool_call.id`, flags malformed JSON via `__parseError`, and preserves HTTP status codes on fallback `"unknown"` errors.
@@ -112,11 +170,15 @@ See [examples/basic/provider.ts](../examples/basic/provider.ts) for a complete r
 # Default scripted provider (no API key required)
 pnpm repl
 
-# Built-in provider presets
+# Native Anthropic Messages API presets
+ANTHROPIC_API_KEY=sk-ant-... pnpm repl --provider=anthropic --model=claude-sonnet-4-5
+CLOUDBASE_API_KEY=... pnpm repl --provider=cloudbase-anthropic --model=hy4-flash[1m]
+
+# OpenAI-compatible provider presets
 pnpm repl:deepseek --api-key=YOUR_KEY
 pnpm repl --provider=cloudbase --model=hy4-flash[1m] --max-tokens=16384
-pnpm repl --provider=openai --model=gpt-4.1-mini
-pnpm repl --provider=openrouter --fallback-provider=groq
+pnpm repl --provider=openai --model=o4-mini --reasoning-effort=medium
+pnpm repl --provider=openrouter --fallback-provider=groq --no-stream
 pnpm repl --provider=ollama --model=qwen2.5-coder
 
 # Custom OpenAI-compatible endpoint

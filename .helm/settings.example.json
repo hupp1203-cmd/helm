@@ -4,6 +4,8 @@
   "theme": "dark",
   "maxTurns": 20,
   "maxTokens": 16384,
+  "stream": true,
+  "toolTimeoutMs": 60000,
   "tokenBudget": 128000,
   "budgetMode": "context-window",
   "showThinking": false,

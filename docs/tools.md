@@ -14,24 +14,35 @@ interface Tool {
 }
 ```
 
-## Built-in File Tools (8 Tools)
+## Built-in File Tools (9 Tools)
 
-`registerFileTools(toolRuntime, workspaceRoot)` registers 8 workspace-guarded tools and returns the `WorkspaceGuard`:
+`registerFileTools(toolRuntime, workspaceRoot)` registers 9 workspace-guarded tools and returns the `WorkspaceGuard`:
 
 | Tool | Risk | Description |
 |------|------|-------------|
-| `read` | `LOW` | Read file contents with optional offset/limit (capped by `MAX_READ_BYTES`) |
+| `read` | `LOW` | Read file contents with optional `offset`/`limit` and `withLineNumbers?: boolean` (`1: ...`, default `false`, capped by `MAX_READ_BYTES`) |
 | `write` | `HIGH` | Create or overwrite a file |
-| `edit` | `HIGH` | Find and replace text in a file (supports optional `replaceAll?: boolean`, default `false`) |
+| `edit` | `HIGH` | Find and replace text in a file (`replaceAll?: boolean`, default `false`); appends closest whitespace-normalized/fuzzy match line hint on miss |
 | `multi_edit` | `HIGH` | Apply multiple edits atomically in memory before renaming into place |
+| `apply_patch` | `HIGH` | Atomically apply unified diffs (`--- a/...`, `+++ b/...`, `@@ ... @@`; modify, create from `/dev/null`, delete to `/dev/null`; LF & CRLF) across one or more workspace-guarded files, validating all hunks and paths before writing to disk |
 | `delete_file` | `HIGH` | Safely delete a file, symlink, or empty/recursive directory inside the workspace |
 | `ls` | `LOW` | List directory contents |
-| `glob` | `LOW` | Find files matching a glob pattern |
-| `grep` | `LOW` | Search file contents with regex or literal pattern |
+| `glob` | `LOW` | Find files using a ReDoS-proof O(N*M) DP matcher (`matchGlob` + `{a,b}` `expandBraces`); respects root `.gitignore` by default (`includeIgnored: true` to override) |
+| `grep` | `LOW` | Search file contents with regex or literal pattern; supports `contextLines` (`0..5`), `filesOnly` (deduplicated paths + match counts), and `.gitignore` filtering |
 
-## Built-in Bash Tool
+## Built-in Bash & Background Shell Tools
 
-`registerBashTool(toolRuntime, workspaceRoot)` registers the `bash` tool (enabled by default in the REPL and `ask`; disable with `--no-bash`). Commands are validated by `BashSafety` and executed with timeout and `AbortSignal` support.
+`registerBashTool(toolRuntime, workspaceRoot, bgManager?)` registers the `bash` tool (enabled by default in the REPL and `ask`; disable with `--no-bash`). Commands are validated by `BashSafety`, return JSON including `timedOut: boolean`, and harden timeout/abort cleanup via detached process-group `SIGTERM → SIGKILL`, stream destruction, and force-settle against stdio-inheriting grandchildren.
+
+When a `BackgroundTaskManager` is supplied and `registerBackgroundTools(toolRuntime, bgManager)` is called:
+
+| Tool | Risk | Description |
+|------|------|-------------|
+| `bash` (`background: true`) | `HIGH` | Runs full `WorkspaceGuard` + `BashSafety` checks, then spawns a detached background task (`bg-1`, `bg-2`, ...) with 256KB stdout/stderr ring buffers |
+| `bash_output` | `LOW` | Read output/status of a background task (`{ taskId, tailLines?, waitMs? }`); supports optional wait with `AbortSignal` cleanup |
+| `bash_kill` | `HIGH` | Terminate a running background task cleanly (`SIGTERM → SIGKILL` process group) |
+
+`BackgroundTaskManager` also exposes `start()`, `get()`, `list()`, `runningCount()`, `getOutput()`, `kill()`, and `killAll()` (invoked automatically on REPL shutdown).
 
 `BashSafety` enforces an allowlist of safe read-only and development CLI commands (including `git`, `ls`, `cat`, `head`, `tail`, `find`, `rg`, `grep`, `wc`, `sort`, `uniq`, `pwd`, `dirname`, `basename`, `stat`, `diff`, `tr`, `cut`, `node`, `npm`, `npx`, `pnpm`, `yarn`, `tsc`, `tsx`, `vitest`, `jest`, `mocha`, `eslint`, `prettier`, and validated `chmod`):
 - **Safe `chmod` validation** — permits non-destructive modes such as `+x`, `u+x`, `a+x`, `755`, `644`, and `600` on in-workspace targets, while strictly blocking world-writable modes (`777`, `666`, `o+w`, `a+w`, `+w`, `o=u`), SUID/SGID/sticky bits (`u+s`, `g+s`, `4xxx`/`2xxx`/`6xxx`/`1xxx`), `--reference`, and outside-workspace paths or symlinks.
@@ -60,9 +71,10 @@ interface Tool {
 
 `registerWebFetchTool(toolRuntime, opts?)` registers `web_fetch` (`MEDIUM`, disable with `--no-web-fetch`) with SSRF host/IP blocking (`isBlockedUrl`, incl. trailing DNS root dots such as `localhost.` and multicast/reserved IPs), manual redirect checks (up to 5 hops), streaming 200KB response capping, and HTML-to-text conversion (`htmlToText`).
 
-## Tool Output Capping
+## Tool Timeouts & Output Capping
 
-`AgentLoopOptions.maxToolOutputChars` (default `64_000`; pass `Infinity` to disable) truncates oversized tool outputs with a clear footer before committing them to the journal and conversation history, while preserving the full `rawOutput` for `post:tool` hooks.
+- **Per-tool timeout guard**: `ToolRuntime` accepts `defaultTimeoutMs` via constructor options or `setDefaultTimeout(ms)` (and per-call `execute(..., { timeoutMs })`, exposed via CLI `--tool-timeout=<ms>`). Hung tools abort cleanly via a linked `AbortController` and return `Error: tool "<name>" timed out after Nms` without leaking timers or listeners.
+- **Tool output capping**: `AgentLoopOptions.maxToolOutputChars` (default `64_000`; pass `Infinity` to disable) truncates oversized tool outputs with a clear footer before committing them to the journal and conversation history, while preserving the full `rawOutput` for `post:tool` hooks.
 
 ## Custom Tools
 
@@ -102,9 +114,11 @@ enum RiskLevel {
 }
 ```
 
-## Permission & Interactive Approval
+## Permission, Plan Mode & Interactive Approval
 
-`PermissionRuntime` is deny-first. In interactive TTY sessions without an explicit `--non-interactive` policy, `ToolRuntime.setApprovalHandler(...)` prompts the user (`[y/N/a(lways)]`) before running mutating or external tools (`write`, `edit`, `multi_edit`, `delete_file`, `bash`, `web_fetch`, MCP, or plugin tools). Read-only built-in tools (`read`, `ls`, `glob`, `grep`, `git_status`, `git_diff`, `git_log`, `todo_read`, `todo_write`) are auto-allowed when no `--perms` file is supplied.
+`PermissionRuntime` is deny-first. In interactive TTY sessions without an explicit `--non-interactive` policy, `ToolRuntime.setApprovalHandler(...)` prompts the user (`[y/N/a(lways)]`) before running mutating or external tools (`write`, `edit`, `multi_edit`, `apply_patch`, `delete_file`, `bash`, `bash_kill`, `web_fetch`, MCP, or plugin tools). Read-only built-in tools (`read`, `ls`, `glob`, `grep`, `git_status`, `git_diff`, `git_log`, `todo_read`, `todo_write`, `bash_output`) are auto-allowed when no `--perms` file is supplied.
+
+When `AgentLoopOptions.planMode` is `true` (toggled live in the REPL via `/plan on|off` or `agentLoop.setPlanMode(true)`), `AgentLoop` blocks every tool with `riskLevel !== RiskLevel.LOW` before execution, returns `Error: blocked by plan mode — read-only tools only while plan mode is active`, and journals `permission:denied` with `reason: "plan mode"`.
 
 ```typescript
 import { PermissionRuntime, ToolRuntime } from '@helm/runtime';

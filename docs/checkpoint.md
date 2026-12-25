@@ -4,9 +4,9 @@ Auto-tracking file edits with workspace-safe rewind, git checkpoints, and range 
 
 ## How It Works
 
-1. **Pre-edit snapshot** — before each `write`/`edit`/`multi_edit`/`delete_file` tool call (`onToolStart`, after `WorkspaceGuard` validation), `checkpointMgr.snapshotFile()` captures the original file (including `existed: false` for new files, full-buffer null/UTF-8 detection with `base64` encoding for binary files, and POSIX `mode`).
-2. **Checkpoint creation** — after successful edit (`onToolComplete`), a `file_edit` checkpoint stores the pre-edit snapshot atomically.
-3. **Rewind** — restore files and/or conversation history to any checkpoint; restores enforce `realpathSync` `workspaceRoot` containment (blocking symlink escapes), preserve POSIX `mode` (e.g. executable `0o755` scripts), and remove newly created files that did not exist before the edit (without removing directories).
+1. **Pre-edit snapshot** — before each `write`/`edit`/`multi_edit`/`apply_patch`/`delete_file` tool call (`onToolStart`, after `WorkspaceGuard` validation), `checkpointMgr.snapshotFile()` captures every targeted file (including all files referenced in a multi-file `apply_patch` unified diff via `parseUnifiedDiff`, `existed: false` for newly created files, full-buffer null/UTF-8 detection with `base64` encoding for binary files, and POSIX `mode`).
+2. **Checkpoint creation** — after successful edit (`onToolComplete`), a `file_edit` checkpoint stores all pre-edit snapshots (`FileSnapshot[]`) atomically, safely handling deleted files in diff previews.
+3. **Rewind** — restore files and/or conversation history to any checkpoint; restores enforce `realpathSync` `workspaceRoot` containment (blocking symlink escapes), preserve POSIX `mode` (e.g. executable `0o755` scripts), restore deleted files, and remove newly created files that did not exist before the edit (without removing directories).
 4. **Summarize** — compress conversation history from or up to a checkpoint using `Compaction`.
 
 ## Checkpoint Types
@@ -15,7 +15,7 @@ Auto-tracking file edits with workspace-safe rewind, git checkpoints, and range 
 |------|---------|---------|
 | `session_start` | REPL starts | Session marker at index 0 |
 | `prompt` | User sends message | Conversation index and prompt text |
-| `file_edit` | `write`/`edit`/`multi_edit`/`delete_file` | Pre-edit file snapshots (atomic JSON) |
+| `file_edit` | `write`/`edit`/`multi_edit`/`apply_patch`/`delete_file` | Pre-edit file snapshots (`FileSnapshot[]`, atomic JSON) |
 
 ## `CheckpointManager`
 

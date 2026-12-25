@@ -5,6 +5,9 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -12,6 +15,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -37,6 +41,19 @@ jobs:
             import { UsageStorage } from "./packages/usage/dist/index.js";
             import "./packages/eval/dist/index.js";
             import "./packages/replay/dist/index.js";
+            import "./packages/checkpoint/dist/index.js";
+            import "./packages/hooks/dist/index.js";
+            import "./packages/mcp/dist/index.js";
+            import "./packages/memory/dist/index.js";
+            import "./packages/plugin/dist/index.js";
+            import "./packages/prompt/dist/index.js";
+            import "./packages/skill/dist/index.js";
+            import "./packages/telemetry/dist/index.js";
+            import { AnthropicProvider, OpenAICompatibleProvider } from "./packages/provider-deepseek/dist/index.js";
+            import { startRepl } from "./packages/cli/dist/src/repl.js";
+            if (typeof AnthropicProvider !== "function") throw new Error("missing AnthropicProvider export");
+            if (typeof OpenAICompatibleProvider !== "function") throw new Error("missing OpenAICompatibleProvider export");
+            if (typeof startRepl !== "function") throw new Error("missing startRepl export");
             const dir = mkdtempSync(join(tmpdir(), "helm-smoke-"));
             try {
               const stats = new UsageStorage(dir).getMonthlyStats();
@@ -48,3 +65,6 @@ jobs:
           node packages/cli/dist/bin/run.js --version
           node packages/cli/dist/bin/run.js --help > /dev/null
           node packages/cli/dist/bin/run.js plugin list > /dev/null
+          node packages/cli/dist/bin/run.js doctor --json > /dev/null
+          node packages/cli/dist/bin/run.js replay --help > /dev/null
+          node packages/cli/dist/bin/run.js eval --help > /dev/null
