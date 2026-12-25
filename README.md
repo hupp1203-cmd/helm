@@ -6,25 +6,25 @@ Helm provides the infrastructure layer between your LLM provider and your tools 
 
 ## Features
 
-- 🔄 **Agent Loop** — multi-turn conversation with provider abstraction, `FallbackProvider` failover, retries, cancellation, and parallel read-only tool execution
-- 🛠️ **Tool Runtime** — 8 workspace-guarded file tools (`read`, `write`, `edit`, `multi_edit`, `delete_file`, `ls`, `glob`, `grep`), `bash` tool with safety checks, 3 git tools (`git_status`, `git_diff`, `git_log`), 2 task tools (`todo_write`, `todo_read`), SSRF-safe `web_fetch`, and optional subagents
+- 🔄 **Agent Loop** — multi-turn conversation with provider abstraction, `FallbackProvider` failover, retries, cancellation, `context-window` token budgeting, `finishReason === "length"` truncation detection, and parallel read-only tool execution
+- 🛠️ **Tool Runtime** — 8 workspace-guarded file tools (`read`, `write`, `edit` with `replaceAll`, `multi_edit`, `delete_file`, `ls`, `glob`, `grep`), `bash` tool with strict `BashSafety` checks, 3 git tools (`git_status`, `git_diff`, `git_log`), 2 task tools (`todo_write`, `todo_read`), SSRF-safe `web_fetch`, and optional subagents
 - 🔒 **Permission System** — deny-first allow/deny rules, risk thresholds, non-interactive modes, and interactive TTY approval prompts (`[y/N/a]`)
-- 🌐 **Multi-Provider Presets** — `deepseek`, `openai`, `openrouter`, `ollama`, and `groq` presets plus `FallbackProvider` failover and live `/model` switching
+- 🌐 **Multi-Provider Presets** — `deepseek`, `openai`, `openrouter`, `ollama`, `groq`, `cloudbase` (Hunyuan), and `custom` presets, automatic `[1m]`/`[200k]` model suffix normalization & context-window sizing, `FallbackProvider` failover, and live `/model` & `/max-tokens` switching
 - 💾 **Session Persistence** — automatic session save/resume (`--continue` / `--resume` / `helm sessions`) and Markdown/JSON export
-- 📊 **Eval Harness** — automated agent behavior evaluation with `tool:count`, `turns:max`, `cost:max` assertions and bounded concurrent `runSuite` (`@helm/eval` & `helm eval`)
-- 🔁 **Replay System** — replay, filter, summarize, and render execution timelines from JSONL journals (`@helm/replay` & `helm replay --timeline`)
+- 📊 **Eval Harness** — automated agent behavior evaluation with `tool:count`, `tool:sequence`, `tool:denied`, `turns:max`, `tokens:max`, `cost:max`, `no:truncation` assertions and bounded concurrent `runSuite` (`@helm/eval` & `helm eval`)
+- 🔁 **Replay System** — replay, filter, deduplicate usage records, summarize cached/reasoning tokens, and render execution timelines from JSONL journals (`@helm/replay` & `helm replay --timeline`)
 - ⏱️ **Cancellation & Timeout** — AbortSignal integration and wall-clock caps
 - 🔄 **Retry & Error Taxonomy** — classified `HelmError` errors with exponential backoff
 - 🔌 **MCP Client** — stdio, SSE, and Streamable HTTP MCP server integration
 - 🧩 **Plugin System** — load, install, list, and uninstall plugins
-- 🎯 **Skills System** — slash commands with built-in and user skills
-- 📡 **Streaming** — real-time token streaming via `StreamingBus`
-- 📝 **Prompt Management** — template engine with layered variables and output styles
+- 🎯 **Skills System** — slash commands with built-in, JS/TS, and Markdown YAML-frontmatter user skills
+- 📡 **Streaming** — real-time text & thinking streaming via `StreamingBus`
+- 📝 **Prompt Management** — single-pass template engine with layered variables and output styles
 - 🪝 **Lifecycle Hooks** — 8 lifecycle events with trust registry
 - 📈 **Observability** — env-configured telemetry, metrics, W3C traces, structured logs
-- 💰 **Usage & Budget** — per-model token costing (incl. incremental cost tracking on live model switches, `groq`, `ollama`, `scripted`) and session/daily/monthly budgets
-- 🧠 **Cross-session Memory** — persistent instructions, auto-memory, and glob-scoped rules
-- 📸 **Checkpoint & Rewind** — pre-edit snapshots (incl. binary, new files, `multi_edit`, `delete_file`), workspace-safe restore, colorized unified diff previews, git checkpoints, and range summarization
+- 💰 **Usage & Budget** — per-model token costing (incl. `cloudbase`/`hy4-flash`, `openrouter`, `openai` `o3`/`o4-mini`, `groq`, zero-cost `ollama`/`scripted`, `[1m]` suffix stripping, cross-provider lookup, incremental per-turn cost) and session/daily/monthly budgets
+- 🧠 **Cross-session Memory** — persistent instructions, deduplicated auto-memory, and ReDoS-safe glob-scoped rules
+- 📸 **Checkpoint & Rewind** — pre-edit snapshots (incl. binary, new files, `multi_edit`, `delete_file`, POSIX `mode`), symlink-safe restore, colorized unified diff previews, git checkpoints, and range summarization
 
 ## Quick Start
 
@@ -59,18 +59,18 @@ helm/
 │   ├── core/              # RunEvent (32 types), JsonlJournal, Provider, Tool, Permission, TokenBudget, StreamingBus, HelmError
 │   ├── runtime/           # AgentLoop, ToolRuntime, FileTools (8), BashTool, GitTools (3), TaskTools (2), WebFetchTool, FallbackProvider, SubagentRuntime, Compaction
 │   ├── cli/               # Interactive REPL, headless ask/-p, sessions/doctor/init/plugin/replay/eval/run, SessionStore, diff, @file mentions, TUI helpers
-│   ├── eval/              # EvalRunner (concurrent runSuite) and assertion suite (incl. tool:count, turns:max, cost:max)
-│   ├── replay/            # Journal reader, replayEvents, computeStats, filterEvents, formatTimeline
+│   ├── eval/              # EvalRunner (concurrent runSuite) and assertion suite (incl. tool:count, tool:sequence, tool:denied, turns:max, tokens:max, cost:max, no:truncation)
+│   ├── replay/            # Journal reader, replayEvents, computeStats (deduped usage + cached/reasoning), filterEvents, formatTimeline
 │   ├── mcp/               # MCP client & registry (stdio, SSE, Streamable HTTP)
 │   ├── plugin/            # PluginLoader, manifest validation, installer
-│   ├── skill/             # SkillRegistry, built-in skills, user skill loader
-│   ├── prompt/            # PromptBuilder, template engine, variable registry
-│   ├── hooks/             # HookRuntime, matcher, executor, trust registry
+│   ├── skill/             # SkillRegistry, built-in skills, JS/TS & Markdown frontmatter user skill loader
+│   ├── prompt/            # PromptBuilder, single-pass template engine, variable registry
+│   ├── hooks/             # HookRuntime, ReDoS-safe matcher, executor, trust registry
 │   ├── telemetry/         # TelemetryManager, console/file/noop exporters
-│   ├── usage/             # UsageTracker (incremental costing), pricing (incl. groq/ollama/scripted), budget checks, UsageStorage
-│   ├── memory/            # MemoryStore, auto-memory triggers, glob rules
+│   ├── usage/             # UsageTracker (incremental per-turn costing), pricing (incl. cloudbase/openrouter/o3/groq/ollama), budget checks, UsageStorage
+│   ├── memory/            # MemoryStore, auto-memory triggers, DP glob rules
 │   ├── checkpoint/        # CheckpointManager, CheckpointStore, git checkpoints
-│   └── provider-deepseek/ # OpenAICompatibleProvider, OpenAITokenCounter, multi-provider presets
+│   └── provider-deepseek/ # OpenAICompatibleProvider (normalizeModelId, maxTokens), OpenAITokenCounter, 7 presets
 ├── examples/
 │   ├── basic/             # hello.ts, provider.ts, tools.ts
 │   └── advanced/          # hooks.ts, memory.ts, checkpoint.ts, eval.ts
@@ -117,12 +117,17 @@ helm eval <suite.json> [--json] [--concurrency=<n>]
 ### Key REPL & Ask Flags
 
 ```bash
-# Provider presets & failover
+# Provider presets, suffix normalization & failover
 pnpm repl --provider=deepseek --model=deepseek-v4-flash --api-key=YOUR_KEY
+pnpm repl --provider=cloudbase --model=hy4-flash[1m]   # strips [1m] for API call & auto-sets 1M token budget
+pnpm repl --provider=custom --base-url=https://your-openai-compat-endpoint/v1 --model=my-model
 pnpm repl --provider=openai --fallback-provider=openrouter --fallback-model=anthropic/claude-sonnet-4
 pnpm repl --provider=ollama --model=qwen2.5-coder
 pnpm repl --provider=groq --model=llama-3.3-70b-versatile
-pnpm repl --provider=deepseek --base-url=https://your-openai-compat-endpoint/v1
+
+# Output cap, token budget mode, and reasoning display
+pnpm repl --max-tokens=16384 --budget-mode=context-window   # defaults: max-tokens=16384, budget-mode=context-window|cumulative
+pnpm repl --show-thinking                                   # or --no-thinking (default: off)
 
 # Sessions, retries, tools, subagents, permissions, theme
 pnpm repl --continue            # or -c / --resume=<id> / --sessions-dir=<dir>
@@ -137,7 +142,7 @@ pnpm repl --mcp-server=calc="npx @modelcontextprotocol/server-calc"
 pnpm repl --mcp-config=mcp.json
 
 # Budgets, compaction, and feature toggles
-pnpm repl --compaction=summarize --token-budget=100000
+pnpm repl --compaction=summarize --token-budget=128000
 pnpm repl --budget-session=1.00 --budget-daily=5.00 --budget-warning=0.8
 pnpm repl --no-checkpoint --no-memory --no-telemetry
 ```
@@ -150,7 +155,10 @@ pnpm repl --no-checkpoint --no-memory --no-telemetry
 | `!<command>` | Run a quick workspace-guarded shell command without invoking the LLM |
 | `/help` | List all skills and REPL commands |
 | `/tools` | List registered tools |
+| `/config` | Show active provider, model, base URL, `max_tokens`, budget mode, and settings (API key redacted) |
 | `/model [name]` | Show active provider/model or live-switch model |
+| `/max-tokens [n]` | Show or live-update `max_tokens` output limit |
+| `/thinking [on\|off]` | Show or toggle live reasoning/thinking display |
 | `/context` | Show token budget usage bar and breakdown |
 | `/diff [file] [--staged]` | Show colorized git diff |
 | `/tasks` | Show current session task checklist |
@@ -167,7 +175,7 @@ pnpm repl --no-checkpoint --no-memory --no-telemetry
 | `/hooks [trust <cmd>\|untrust <cmd>]` | Inspect hooks or manage command trust |
 | `/memory [list\|show\|search <q>\|clear\|export\|import]` | Manage persistent memory |
 | `/usage` | Show session and daily token/cost usage |
-| `/stats` | Show session and streaming statistics |
+| `/stats` | Show session info, real API token totals, and streaming character counts |
 | `/plugins` | List loaded plugins |
 | `/clear` | Clear conversation history |
 | `/exit` (`/quit`, `/q`) | Exit REPL cleanly |

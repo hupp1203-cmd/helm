@@ -30,15 +30,19 @@ const hookRuntime = new HookRuntime({
   disabled: false,
 });
 
-const agg = await hookRuntime.execute('pre:tool', {
-  toolName: 'write',
-  toolInput: { filePath: 'src/index.ts', content: '...' },
-});
+const agg = await hookRuntime.execute(
+  'pre:tool',
+  {
+    toolName: 'write',
+    toolInput: { filePath: 'src/index.ts', content: '...' },
+  },
+  signal, // optional AbortSignal (kills detached process group on abort/timeout)
+);
 ```
 
 ## Config Schema (`.helm/hooks.json` / `~/.helm/hooks.json`)
 
-Each rule uses an optional regex `matcher` string (omitted or `"*"` matches all) and an array of command `handlers`:
+Each rule uses an optional regex `matcher` string (omitted or `"*"` matches all; unsafe/ReDoS patterns are rejected by `isSafeRegex`) and an array of command `handlers`:
 
 ```json
 {
@@ -71,9 +75,9 @@ Each rule uses an optional regex `matcher` string (omitted or `"*"` matches all)
 }
 ```
 
-## Stdin / Stdout JSON Protocol
+## Environment & Stdin / Stdout JSON Protocol
 
-Hook commands receive a `HookInput` JSON object on `stdin`:
+Hook commands execute in a secret-filtered environment (`buildHookEnv`) with `HELM_HOOK_EVENT`, `HELM_SESSION_ID`, `HELM_CWD`, and `HELM_TOOL_NAME` (when applicable) injected, and receive a `HookInput` JSON object on `stdin`:
 
 ```json
 {
@@ -86,7 +90,7 @@ Hook commands receive a `HookInput` JSON object on `stdin`:
 }
 ```
 
-And may write a `HookOutput` JSON object to `stdout`:
+And may write a `HookOutput` JSON object to `stdout` (honored even on non-zero exit codes, e.g. exit code `2` returning `{"decision":"deny","reason":"..."}`):
 
 ```json
 {
@@ -116,7 +120,7 @@ interface HookAggregateResult {
 
 ## Trust Registry
 
-Commands are blocked until trusted (unless `--dangerously-bypass-hook-trust` or `bypassTrust: true` is set):
+Commands are blocked until trusted (unless `--dangerously-bypass-hook-trust` or `bypassTrust: true` is set). The trust registry canonicalizes workspace paths via `realpathSync`, writes `trust.json` atomically with `0o600` permissions, and refuses symlinked or world-writable trust files:
 
 ```
 /hooks                    # List configured rules and trust-bypass status

@@ -4,9 +4,9 @@ Auto-tracking file edits with workspace-safe rewind, git checkpoints, and range 
 
 ## How It Works
 
-1. **Pre-edit snapshot** — before each `write`/`edit` tool call (`onToolStart`), `checkpointMgr.snapshotFile()` captures the original file (including `existed: false` for new files, `base64` encoding for binary files, and POSIX `mode`).
-2. **Checkpoint creation** — after successful edit (`onToolComplete`), a `file_edit` checkpoint stores the pre-edit snapshot.
-3. **Rewind** — restore files and/or conversation history to any checkpoint; restores enforce `workspaceRoot` containment and remove files that did not exist before the edit.
+1. **Pre-edit snapshot** — before each `write`/`edit`/`multi_edit`/`delete_file` tool call (`onToolStart`, after `WorkspaceGuard` validation), `checkpointMgr.snapshotFile()` captures the original file (including `existed: false` for new files, full-buffer null/UTF-8 detection with `base64` encoding for binary files, and POSIX `mode`).
+2. **Checkpoint creation** — after successful edit (`onToolComplete`), a `file_edit` checkpoint stores the pre-edit snapshot atomically.
+3. **Rewind** — restore files and/or conversation history to any checkpoint; restores enforce `realpathSync` `workspaceRoot` containment (blocking symlink escapes), preserve POSIX `mode` (e.g. executable `0o755` scripts), and remove newly created files that did not exist before the edit (without removing directories).
 4. **Summarize** — compress conversation history from or up to a checkpoint using `Compaction`.
 
 ## Checkpoint Types
@@ -15,7 +15,7 @@ Auto-tracking file edits with workspace-safe rewind, git checkpoints, and range 
 |------|---------|---------|
 | `session_start` | REPL starts | Session marker at index 0 |
 | `prompt` | User sends message | Conversation index and prompt text |
-| `file_edit` | `write`/`edit` tool | Pre-edit file snapshots |
+| `file_edit` | `write`/`edit`/`multi_edit`/`delete_file` | Pre-edit file snapshots (atomic JSON) |
 
 ## `CheckpointManager`
 
@@ -45,7 +45,7 @@ const gitRes = await mgr.gitCheckpoint('stash', 'before-refactor');
 const removed = mgr.clean();
 ```
 
-`CheckpointStore.snapshotFile(filePath, maxFileSize?, allowMissing = false)` returns `null` on `ENOENT` by default; `CheckpointManager.snapshotFile()` passes `allowMissing = true`.
+`CheckpointStore.snapshotFile(filePath, maxFileSize?, allowMissing = false)` returns `null` on `ENOENT` by default; `CheckpointManager.snapshotFile()` passes `allowMissing = true` and enforces workspace containment. `gitCheckpoint('stash' | 'commit', message?)` includes untracked files (`-u`) and handles non-git directories and unborn-HEAD repositories cleanly.
 
 ## Restore Actions
 

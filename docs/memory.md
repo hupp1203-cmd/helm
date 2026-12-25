@@ -47,12 +47,13 @@ store.writeAutoMemory({
 
 const exported = store.exportAll();
 store.importAll(exported);
-store.clear('project'); // 'session' | 'project' | 'all'
+store.clear('project'); // 'session' | 'project' | 'user' | 'all'
 ```
 
-- Writes to `auto.md` and `project.md` are atomic (write-temp-then-rename).
-- `exportAll()` produces a lossless markdown export preserving scopes and rule metadata (`globs`, `description`).
-- `search()` matches headings, rule descriptions, and body content (case-insensitive).
+- Writes to `auto.md` and `project.md` are atomic (write-temp-then-rename), and `writeAutoMemory()` automatically deduplicates repeated entries (`normalizeAutoMemoryContent` / `isDuplicateAutoMemory`).
+- Glob rule matching (`matchGlob`) uses a ReDoS-proof `O(N * M)` dynamic-programming matcher supporting `{a,b}` brace lists without breaking literal `{id}` path segments.
+- `exportAll()` / `importAll()` perform a lossless round-trip preserving user/project scopes, headings, auto-memories, and rule metadata (`globs`, `description`), while remaining compatible with plain markdown imports.
+- `search()` matches headings, rule descriptions, rule globs, and body content using safe literal case-insensitive matching.
 
 ## CLI Flags
 

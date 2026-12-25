@@ -20,9 +20,9 @@ interface Tool {
 
 | Tool | Risk | Description |
 |------|------|-------------|
-| `read` | `LOW` | Read file contents with optional offset/limit |
+| `read` | `LOW` | Read file contents with optional offset/limit (capped by `MAX_READ_BYTES`) |
 | `write` | `HIGH` | Create or overwrite a file |
-| `edit` | `HIGH` | Find and replace text in a file |
+| `edit` | `HIGH` | Find and replace text in a file (supports optional `replaceAll?: boolean`, default `false`) |
 | `multi_edit` | `HIGH` | Apply multiple edits atomically in memory before renaming into place |
 | `delete_file` | `HIGH` | Safely delete a file, symlink, or empty/recursive directory inside the workspace |
 | `ls` | `LOW` | List directory contents |
@@ -33,15 +33,19 @@ interface Tool {
 
 `registerBashTool(toolRuntime, workspaceRoot)` registers the `bash` tool (enabled by default in the REPL and `ask`; disable with `--no-bash`). Commands are validated by `BashSafety` and executed with timeout and `AbortSignal` support.
 
+`BashSafety` enforces an allowlist of safe read-only and development CLI commands (including `git`, `ls`, `cat`, `head`, `tail`, `find`, `rg`, `grep`, `wc`, `sort`, `uniq`, `pwd`, `dirname`, `basename`, `stat`, `diff`, `tr`, `cut`, `node`, `npm`, `npx`, `pnpm`, `yarn`, `tsc`, `tsx`, `vitest`, `jest`, `mocha`, `eslint`, `prettier`, and validated `chmod`):
+- **Safe `chmod` validation** — permits non-destructive modes such as `+x`, `u+x`, `a+x`, `755`, `644`, and `600` on in-workspace targets, while strictly blocking world-writable modes (`777`, `666`, `o+w`, `a+w`, `+w`, `o=u`), SUID/SGID/sticky bits (`u+s`, `g+s`, `4xxx`/`2xxx`/`6xxx`/`1xxx`), `--reference`, and outside-workspace paths or symlinks.
+- **Strictly blocked** — `sudo`, `rm -rf`, `curl | sh`, `python3`, `node -e`, `tsx -e`/`--eval`/`-p`/`--print`, and shell-escape patterns remain blocked.
+
 ## Built-in Git Tools (3 Tools)
 
-`registerGitTools(toolRuntime, workspaceRoot, guard?)` registers 3 read-only tools backed by `execFile("git", ...)` (disable with `--no-git`):
+`registerGitTools(toolRuntime, workspaceRoot, guard?)` registers 3 read-only tools backed by `execFile("git", ...)` (disable with `--no-git`), including safe handling of unborn-HEAD / commitless repositories:
 
 | Tool | Risk | Description |
 |------|------|-------------|
-| `git_status` | `LOW` | Branch, ahead/behind counts, staged, unstaged, and untracked files |
+| `git_status` | `LOW` | Branch (strips unborn `No commits yet on ...` prefix), ahead/behind counts, staged, unstaged, and untracked files |
 | `git_diff` | `LOW` | Working tree or staged diff (optional `WorkspaceGuard`-validated `filePath`, 64KB cap) |
-| `git_log` | `LOW` | Recent commit history (up to 50 commits, optional `filePath`) |
+| `git_log` | `LOW` | Recent commit history (up to 50 commits, optional `filePath`; returns `{ commits: [] }` on commitless repos) |
 
 ## Built-in Task Tools (2 Tools)
 
@@ -54,7 +58,11 @@ interface Tool {
 
 ## Built-in Web Fetch Tool
 
-`registerWebFetchTool(toolRuntime, opts?)` registers `web_fetch` (`MEDIUM`, disable with `--no-web-fetch`) with SSRF host/IP blocking (`isBlockedUrl`), manual redirect checks (up to 5 hops), streaming 200KB response capping, and HTML-to-text conversion (`htmlToText`).
+`registerWebFetchTool(toolRuntime, opts?)` registers `web_fetch` (`MEDIUM`, disable with `--no-web-fetch`) with SSRF host/IP blocking (`isBlockedUrl`, incl. trailing DNS root dots such as `localhost.` and multicast/reserved IPs), manual redirect checks (up to 5 hops), streaming 200KB response capping, and HTML-to-text conversion (`htmlToText`).
+
+## Tool Output Capping
+
+`AgentLoopOptions.maxToolOutputChars` (default `64_000`; pass `Infinity` to disable) truncates oversized tool outputs with a clear footer before committing them to the journal and conversation history, while preserving the full `rawOutput` for `post:tool` hooks.
 
 ## Custom Tools
 
@@ -123,7 +131,7 @@ toolRuntime.setApprovalHandler(async ({ toolName, riskLevel, reason }) => {
 
 ## `WorkspaceGuard`
 
-All file tools use `WorkspaceGuard.validate(filePath)` to block path traversal, symlink escapes outside the workspace root, dangling symlinks pointing outside root, and symlink loops (`ELOOP`).
+All file tools use `WorkspaceGuard.validate(filePath)` to reject null bytes, path traversal, nested symlink parent escapes (via `realpathSync` canonicalization), dangling symlinks pointing outside root, and symlink loops (`ELOOP`).
 
 ```typescript
 import { WorkspaceGuard } from '@helm/runtime';

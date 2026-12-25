@@ -37,8 +37,9 @@ telemetry.endSession();
 telemetry.shutdown();
 ```
 
-- `traceId` is a 32-character lowercase hex W3C ID; `spanId` is a 16-character lowercase hex ID.
-- When any exporter is set to `file`, a shared `FileExporter` writes metrics, logs, traces, and session summaries (`usage.jsonl`) into `HELM_TELEMETRY_DIR` (`~/.helm/telemetry` by default).
+- `traceId` is a guaranteed non-zero 32-character lowercase hex W3C ID; `spanId` is a non-zero 16-character lowercase hex ID, with W3C `traceparent` format/parse helpers and idempotent `endSpan()` / `endSession()` / `shutdown()`.
+- `telemetry.metrics` supports counters, histograms (with inclusive bucket boundaries), `gauge()`, and canonical-keyed `snapshot()` / `reset()` aggregation.
+- When any exporter is set to `file`, a shared `FileExporter` writes metrics, logs, traces, and session summaries (`usage.jsonl`) into `HELM_TELEMETRY_DIR` (`~/.helm/telemetry` by default) with `0o700`/`0o600` permissions and non-fatal error/auto-recreate handling on missing directories.
 
 ## CLI Flags
 
@@ -54,6 +55,6 @@ pnpm repl --telemetry-verbose
 
 | Exporter | Description |
 |----------|-------------|
-| `console` | Writes structured telemetry records to console |
-| `file` | Persists JSONL output under `HELM_TELEMETRY_DIR` (incl. `usage.jsonl`) |
+| `console` | Writes structured telemetry records to console (safe against cyclic/BigInt values) |
+| `file` | Persists JSONL output under `HELM_TELEMETRY_DIR` (incl. `usage.jsonl`), non-fatal on write/dir errors |
 | `none` | Uses `NoopExporter` (discards all data) |
