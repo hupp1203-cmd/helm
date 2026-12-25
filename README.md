@@ -6,23 +6,23 @@ Helm provides the infrastructure layer between your LLM provider and your tools 
 
 ## Features
 
-- 🔄 **Agent Loop** — multi-turn conversation with provider abstraction, `FallbackProvider` failover, retries, cancellation, `context-window` token budgeting, automatic `context_overflow` recovery (compaction + fallback tool-output pruning without burning retry slots), fast pre-compaction tool output pruning (`pruneToolOutputs`), `finishReason === "length"` truncation detection, live read-only `planMode`, `thinkingSignature` preservation, and parallel read-only tool execution
-- 🛠️ **Tool Runtime** — 9 workspace-guarded file tools (`read` w/ `withLineNumbers`, `write`, `edit` w/ `replaceAll` & fuzzy closest-match hint, `multi_edit`, atomic multi-file `apply_patch`, `delete_file`, `ls`, ReDoS-proof DP `glob` + `.gitignore`, `grep` w/ `contextLines` & `filesOnly`), `bash` tool with `BashSafety` checks, real-time `stdout`/`stderr` streaming (`tool_output_delta`, `--no-tool-stream`), `timedOut` reporting & detached background tasks (`background: true`, `bash_output`, `bash_kill`), per-tool timeout guard (`--tool-timeout`), 6 git tools (read-only `git_status`, `git_diff`, `git_log` + safe write tools `git_branch`, `git_stage`, `git_commit` with sensitive-file guard), 2 task tools (`todo_write`, `todo_read`), SSRF-safe `web_fetch`, and observable subagents (live indented REPL progress, parent cost rollup, `--subagent-timeout` & `--subagent-max-cost` caps)
+- 🔄 **Agent Loop** — multi-turn conversation with provider abstraction, `FallbackProvider` failover (with `onFallback` notices & accurate active-provider billing), retries, cancellation, `context-window` token budgeting, automatic `context_overflow` recovery (compaction + fallback tool-output pruning without burning retry slots), fast pre-compaction tool output pruning (`pruneToolOutputs`), `finishReason === "length"` truncation detection, live read-only `planMode`, `thinkingSignature` preservation, and parallel read-only tool execution
+- 🛠️ **Tool Runtime** — 9 workspace-guarded file tools (`read` w/ `withLineNumbers`, `write`, `edit` w/ `replaceAll` & fuzzy closest-match hint, `multi_edit`, atomic multi-file `apply_patch`, `delete_file`, `ls`, ReDoS-proof DP `glob` + `.gitignore`, `grep` w/ `contextLines` & `filesOnly`), `bash` tool with `BashSafety` checks, real-time `stdout`/`stderr` streaming (`tool_output_delta`, `--no-tool-stream`), `timedOut` reporting & detached background tasks (`background: true`, `bash_output`, `bash_kill`), per-tool timeout guard (`--tool-timeout`), 6 git tools (read-only `git_status`, `git_diff`, `git_log` + safe write tools `git_branch`, `git_stage`, `git_commit` with sensitive-file guard), 2 task tools (`todo_write`, `todo_read`), per-hop DNS-hardened SSRF-safe `web_fetch` (with 3xx body cancellation), and observable subagents (live indented REPL progress with `streamingBus` child-delta mute isolation, parent cost rollup, `--subagent-timeout` & `--subagent-max-cost` caps)
 - 🔒 **Permission System** — deny-first allow/deny rules, risk thresholds, read-only `/plan` mode, non-interactive modes, and interactive TTY approval prompts with pre-approval colorized diff previews (`[y/N/a(lways)/d(iff)]`)
-- 🌐 **Multi-Provider Presets, Connectivity Probes & Structured Output** — 9 presets spanning OpenAI-compatible Chat Completions (`deepseek`, `openai`, `openrouter`, `ollama`, `groq`, `cloudbase`, `custom`) and zero-dependency native Anthropic Messages API (`anthropic`, `cloudbase-anthropic` with `--prompt-cache` & extended thinking), secret-scrubbed live connectivity probing (`helm doctor --probe`), structured JSON / JSON Schema output (`--response-format=json`, `--schema=<schema.json>` with zero-dep `validateJsonSchema` & auto-retry), `[1m]`/`[200k]` suffix normalization, `stream_options` & `json_schema` 400 fallbacks, `context_overflow` classification, `--no-stream`, `--reasoning-effort`, `FallbackProvider` failover, and live `/model` & `/max-tokens` switching
+- 🌐 **Multi-Provider Presets (10 Presets), Connectivity Probes & Structured Output** — 10 presets spanning OpenAI-compatible Chat Completions (`deepseek`, `openai`, `gemini`, `openrouter`, `ollama`, `groq`, `cloudbase`, `custom`) and zero-dependency native Anthropic Messages API (`anthropic`, `cloudbase-anthropic` with `--prompt-cache` & extended thinking), secret-scrubbed live connectivity probing (`helm doctor --probe`), structured JSON / JSON Schema output (`--response-format=json`, `--schema=<schema.json>` with zero-dep `validateJsonSchema` & auto-retry), `[1m]`/`[200k]` suffix normalization, `stream_options` & `json_schema` 400 fallbacks, `context_overflow` classification, `--no-stream`, `--reasoning-effort`, `FallbackProvider` failover with accurate active-provider billing & `⚠ Provider fallback:` notices, and live `/model` & `/max-tokens` switching
 - 💾 **Session Persistence** — automatic session save/resume (`--continue` / `--resume` / `helm sessions`), full-text search (`helm sessions search <q>`), pruning (`helm sessions prune`), and Markdown/JSON export
 - 📊 **Eval Harness** — automated agent behavior evaluation supporting `ScriptedProvider` and live/custom `Provider` (`helm eval --provider=...`), per-case/suite retries (`--retries=<n>`), aggregate `p50`/`p95` duration & cost stats, `tool:count`, `tool:sequence`, `tool:denied`, `turns:max`, `tokens:max`, `cost:max`, `no:truncation`, `json:valid`, `json:has-keys` assertions, bounded concurrent `runSuite`, and Markdown tables with `p50`/`p95` & `Attempts` (`@helm/eval` & `helm eval --markdown`)
-- 🔁 **Replay System** — replay, filter, deduplicate usage records, compute per-tool latency percentiles (`avg`/`p50`/`p95`/`max` + errors) and zero-double-count `subagentStats` breakdown tables, compare runs A/B (`helm replay compare <base> <cand>`, incl. `Subagents` delta), render timelines with subagent metrics, and export self-contained Markdown or XSS-safe HTML5 reports (`@helm/replay` & `helm replay --export=md|html`)
+- 🔁 **Replay System** — replay, filter, deduplicate usage records, compute per-tool latency percentiles (`avg`/`p50`/`p95`/`max` + errors) and zero-double-count `subagentStats` breakdown tables, compare runs A/B (`helm replay compare <base> <cand>`, incl. `Subagents` delta), render timelines with subagent metrics & `--filter-tool`/`--errors-only`/`--run-id` filters, and export self-contained Markdown or XSS-safe HTML5 reports (`@helm/replay` & `helm replay --export=md|html`)
 - ⏱️ **Cancellation & Timeout** — AbortSignal integration, wall-clock caps, and per-tool execution timeouts (`--tool-timeout=<ms>`)
 - 🔄 **Retry & Error Taxonomy** — classified `HelmError` errors (including `context_overflow` + `isContextLengthError`) with exponential backoff
 - 🔌 **MCP Client** — stdio, SSE, and Streamable HTTP MCP server integration
 - 🧩 **Plugin System** — load, install, list, and uninstall plugins
 - 🎯 **Skills System** — slash commands with built-in (including `/cost`, `/history`), JS/TS, and Markdown YAML-frontmatter user skills
-- 📡 **Streaming** — real-time text, thinking, and `bash` tool output streaming (`tool_output_delta`) via `StreamingBus` (or `--no-stream` / `--no-tool-stream`)
+- 📡 **Streaming** — real-time text, thinking, and `bash` tool output streaming (`tool_output_delta`) via `StreamingBus` with subagent child-delta mute isolation (or `--no-stream` / `--no-tool-stream`)
 - 📝 **Prompt Management** — single-pass template engine with layered variables and output styles
 - 🪝 **Lifecycle Hooks** — 8 lifecycle events with trust registry
 - 📈 **Observability** — env-configured telemetry, metrics, W3C traces, structured logs
-- 💰 **Usage & Budget** — per-model token costing (incl. `anthropic`, `cloudbase-anthropic`, `cloudbase`/`hy4-flash`/`hy4.1-flash`, `openrouter`, `openai` `o3`/`o4-mini`, `groq`, zero-cost `ollama`/`scripted`, cache-write pricing, `[1m]` suffix stripping, incremental per-turn cost, subagent cost rollup), `/cost` breakdown & cache savings, rolling weekly stats, storage pruning, and session/daily/monthly budgets
+- 💰 **Usage & Budget** — per-model token costing (incl. `gemini`, `anthropic`, `cloudbase-anthropic`, `cloudbase`/`hy4-flash`/`hy4.1-flash`, `openrouter` incl. `google/gemini-2.5-*`, `openai` `o3`/`o4-mini`, `groq`, zero-cost `ollama`/`scripted`, cache-write pricing, `[1m]` suffix stripping, incremental per-turn cost, fallback-turn override billing, subagent cost rollup), `/cost` breakdown & cache savings, rolling weekly stats, storage pruning, and session/daily/monthly budgets
 - 🧠 **Cross-session Memory** — persistent instructions, deduplicated auto-memory, atomic temp+rename writes, load guards against oversized (>1MB)/binary/symlink-escaping files, and ReDoS-safe glob-scoped rules
 - 📸 **Checkpoint & Rewind** — pre-edit snapshots (incl. binary, new files, `multi_edit`, multi-file `apply_patch`, `delete_file`, POSIX `mode`), one-step `/undo`, symlink-safe restore, colorized unified diff previews, git checkpoints, and range summarization
 
@@ -47,9 +47,10 @@ pnpm examples
 # Start interactive REPL (defaults to scripted provider, no API key required)
 pnpm repl
 
-# Start interactive REPL with DeepSeek or Anthropic
+# Start interactive REPL with DeepSeek, Anthropic, or Gemini
 DEEPSEEK_API_KEY=sk-... pnpm repl:deepseek
 ANTHROPIC_API_KEY=sk-ant-... pnpm repl --provider=anthropic --model=claude-sonnet-4-5 --prompt-cache
+GEMINI_API_KEY=... pnpm repl --provider=gemini --model=gemini-2.5-flash
 ```
 
 ## Project Structure
@@ -58,20 +59,20 @@ ANTHROPIC_API_KEY=sk-ant-... pnpm repl --provider=anthropic --model=claude-sonne
 helm/
 ├── packages/
 │   ├── core/              # RunEvent (32 types, enriched subagent:complete & compaction.reason), JsonlJournal (flush/isOpen/getPath), Provider, Tool & ToolExecutionContext, Permission, TokenBudget, StreamingBus (incl. tool_output_delta), HelmError (context_overflow, isContextLengthError)
-│   ├── runtime/           # AgentLoop (planMode, context_overflow auto-recovery, thinkingSignature, tool streaming), ToolRuntime (timeout guard, onOutput), FileTools (9 incl. apply_patch), BashTool (live streaming) & BackgroundTaskManager (bash_output/bash_kill), GitTools (6: 3 read + git_branch/git_stage/git_commit), TaskTools (2), WebFetchTool, FallbackProvider, SubagentRuntime (onEvent, timeoutMs, maxCostUsd), Compaction (pruneToolOutputs)
-│   ├── cli/               # Modular CLI: thin bin/run.ts dispatcher, src/cli-config.ts, provider-factory.ts, repl-args.ts, commands/{ask,batch,inspect,admin}.ts, repl.ts + repl-{types,ui,menu,journal,commands,turn,approval,input,setup}.ts, SessionStore (search/prune), diff, @file mentions, TUI helpers
+│   ├── runtime/           # AgentLoop (planMode, context_overflow auto-recovery, thinkingSignature, tool streaming), ToolRuntime (timeout guard, onOutput), FileTools (9 incl. apply_patch), BashTool (live streaming) & BackgroundTaskManager (bash_output/bash_kill), GitTools (6: 3 read + git_branch/git_stage/git_commit), TaskTools (2), WebFetchTool (per-hop DNS SSRF guard & 3xx body cancel), FallbackProvider (lastUsedIndex, shouldFallback), SubagentRuntime (onEvent, timeoutMs, maxCostUsd), Compaction (pruneToolOutputs)
+│   ├── cli/               # Modular CLI: thin bin/run.ts dispatcher, src/cli-config.ts, provider-factory.ts (onFallback & active billing), repl-args.ts, commands/{ask,batch,inspect,admin}.ts, repl.ts + repl-{types,ui,menu,journal,commands,turn,approval,input,setup}.ts, SessionStore (search/prune), diff, @file mentions, TUI helpers
 │   ├── eval/              # EvalRunner (ScriptedProvider + live defaultProvider/providerFactory, retries, aggregate p50/p95 duration & cost), assertions (incl. json:valid, json:has-keys), formatEvalMarkdown
-│   ├── replay/            # Journal reader, replayEvents, computeStats (deduped usage + zero-double-count subagentStats), computeToolMetrics (avg/p50/p95/max), compareRuns/formatComparisonMarkdown, filterEvents, formatTimeline, formatMarkdownReport, formatHtmlReport
+│   ├── replay/            # Journal reader, replayEvents, computeStats (deduped usage + zero-double-count subagentStats), computeToolMetrics (avg/p50/p95/max), compareRuns/formatComparisonMarkdown, filterEvents, formatTimeline (TimelineFilterOptions), formatMarkdownReport, formatHtmlReport
 │   ├── mcp/               # MCP client & registry (stdio, SSE, Streamable HTTP)
 │   ├── plugin/            # PluginLoader, manifest validation, installer
 │   ├── skill/             # SkillRegistry, built-in skills (incl. /cost, /history), JS/TS & Markdown frontmatter user skill loader
 │   ├── prompt/            # PromptBuilder, single-pass template engine, variable registry
 │   ├── hooks/             # HookRuntime, ReDoS-safe matcher, executor, trust registry
 │   ├── telemetry/         # TelemetryManager, console/file/noop exporters
-│   ├── usage/             # UsageTracker (incremental costing, cache-write, formatCostBreakdown, getWeeklyStats, pruneUsage), pricing (incl. cloudbase-anthropic & Anthropic 4.5/4.1), budget checks, UsageStorage (atomic pruneOlderThan)
+│   ├── usage/             # UsageTracker (incremental costing, fallback override billing, cache-write, formatCostBreakdown, getWeeklyStats, pruneUsage), pricing (incl. gemini, cloudbase-anthropic & Anthropic 4.5/4.1), budget checks, UsageStorage (atomic pruneOlderThan)
 │   ├── memory/            # MemoryStore (atomic writes + symlink/size/binary load guards), auto-memory triggers, DP glob rules
 │   ├── checkpoint/        # CheckpointManager, CheckpointStore, git checkpoints
-│   └── provider-deepseek/ # OpenAICompatibleProvider (stream_options & json_schema fallbacks, context_overflow, stream: false, reasoningEffort, responseFormat), AnthropicProvider (zero-dep Messages API, promptCaching, responseFormat, context_overflow), probeProvider, ConfigurableProvider, json-schema validator/extractor, OpenAITokenCounter, 9 presets
+│   └── provider-deepseek/ # OpenAICompatibleProvider (stream_options & json_schema fallbacks, context_overflow, stream: false, reasoningEffort, responseFormat), AnthropicProvider (zero-dep Messages API, promptCaching, responseFormat, context_overflow), probeProvider, ConfigurableProvider, json-schema validator/extractor, OpenAITokenCounter, 10 presets (incl. gemini)
 ├── examples/
 │   ├── basic/             # hello.ts, provider.ts, tools.ts
 │   └── advanced/          # hooks.ts, memory.ts, checkpoint.ts, eval.ts
@@ -108,8 +109,8 @@ helm plugin add <npm-package>
 helm plugin list
 helm plugin remove <name>
 
-# Journal replay, stats, timeline tree, Markdown/HTML5 reports, and A/B run comparison
-helm replay <journal.jsonl> [--stats] [--timeline] [--export=md|html] [--output=<path>] [--json] [--filter=<type>] [--run-id=<id>]
+# Journal replay, stats, filtered timeline tree, Markdown/HTML5 reports, and A/B run comparison
+helm replay <journal.jsonl> [--stats] [--timeline] [--filter-tool=<name>] [--errors-only] [--run-id=<id>] [--export=md|html] [--output=<path>] [--json] [--filter=<type>]
 helm replay compare <baseline.jsonl> <candidate.jsonl> [--json] [--output=<path>]
 
 # Evaluation suite runner (scripted or live LLM provider; retries; text, JSON, or Markdown table)
@@ -119,13 +120,14 @@ helm eval <suite.json> [--provider=<preset>] [--model=<name>] [--base-url=<url>]
 ### Key REPL & Ask Flags
 
 ```bash
-# Provider presets (OpenAI-compatible & native Anthropic Messages API), prompt caching & failover
+# Provider presets (10 presets: OpenAI-compatible & native Anthropic Messages API), prompt caching & failover
 pnpm repl --provider=deepseek --model=deepseek-v4-flash --api-key=YOUR_KEY
+pnpm repl --provider=gemini --model=gemini-2.5-pro[1m]                     # GEMINI_API_KEY (or GOOGLE_API_KEY fallback); strips [1m]
 pnpm repl --provider=anthropic --model=claude-sonnet-4-5 --prompt-cache    # native zero-dep Anthropic Messages API
 pnpm repl --provider=cloudbase-anthropic --model=hy4-flash[1m]             # CloudBase Anthropic endpoint (Bearer auth)
 pnpm repl --provider=cloudbase --model=hy4-flash[1m]                       # strips [1m] for API call & auto-sets 1M token budget
 pnpm repl --provider=custom --base-url=https://your-openai-compat-endpoint/v1 --model=my-model
-pnpm repl --provider=openai --fallback-provider=openrouter --fallback-model=anthropic/claude-sonnet-4
+pnpm repl --provider=openai --fallback-provider=gemini --fallback-model=gemini-2.5-flash
 pnpm repl --provider=ollama --model=qwen2.5-coder
 pnpm repl --provider=groq --model=llama-3.3-70b-versatile
 

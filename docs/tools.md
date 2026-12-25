@@ -80,12 +80,14 @@ When a `BackgroundTaskManager` is supplied and `registerBackgroundTools(toolRunt
 
 ## Built-in Web Fetch Tool
 
-`registerWebFetchTool(toolRuntime, opts?)` registers `web_fetch` (`MEDIUM`, disable with `--no-web-fetch`) with SSRF host/IP blocking (`isBlockedUrl`, incl. trailing DNS root dots such as `localhost.` and multicast/reserved IPs), manual redirect checks (up to 5 hops), streaming 200KB response capping, and HTML-to-text conversion (`htmlToText`).
+`registerWebFetchTool(toolRuntime, opts?: WebFetchToolOptions)` registers `web_fetch` (`MEDIUM`, disable with `--no-web-fetch`) with:
+- **URL & per-hop DNS SSRF blocking**: `isBlockedUrl` (including trailing DNS root dots such as `localhost.` and multicast/reserved IPs) plus DNS resolution (`resolveDns?: boolean`, defaulting ON whenever `opts.fetcher === undefined` or `opts.dnsLookup` is supplied; injectable `dnsLookup?: (hostname: string) => Promise<string[]>` defaulting to `dns.promises.lookup(hostname, { all: true })`). Every initial fetch, 3xx redirect target, and differing `response.url` resolves all A/AAAA records and blocks if ANY resolved IP is private/loopback/link-local/multicast/reserved/IPv4-mapped/zone-scoped or if DNS lookup fails.
+- **Safe redirect & response handling**: manual redirect checks (up to 5 hops) always canceling 3xx response bodies (`response.body?.cancel()`) so sockets never leak, streaming 200KB response capping, and HTML-to-text conversion (`htmlToText`).
 
 ## Subagent Tool (`spawn_subagent`)
 
 When `--subagent` is enabled (or `createSubagentTool(runtime, parentRunId, depth)` is registered), `SubagentRuntime` supports:
-- **Live event observation**: `SubagentRuntimeOptions.onEvent` receives child `RunEvent`s (isolated in `try/catch`); in the REPL, `handleSubagentEvent` renders indented spawn, child tool result (`↳ [<childRunId>]`), and completion progress lines without colliding with parent tool state.
+- **Live event observation & stream isolation**: `SubagentRuntimeOptions.onEvent` receives child `RunEvent`s (isolated in `try/catch`); in the REPL and `ask`, active child subagents (`activeSubagents`) mute child `text_delta`/`thinking_delta`/`turn_start` on `StreamingBus` while `handleSubagentEvent` renders indented spawn, child tool result (`↳ [<childRunId>]`), and completion progress lines without leaking raw child output or colliding with parent tool state.
 - **Per-run & per-call caps**: `timeoutMs` (`--subagent-timeout=<ms>`) and `maxCostUsd` (`--subagent-max-cost=<usd>`) on `SubagentRuntimeOptions` and `spawn_subagent` arguments (call-level limits are clamped to never exceed runtime caps).
 - **Direct-child metrics & cost rollup**: `subagent:complete` and `SubagentResult` report `turns`, `durationMs`, `inputTokens`, `outputTokens`, `costUsd`, `timedOut`, and `budgetExceeded` filtered strictly by `ev.runId === childRunId` (zero nested double-counting), and CLI wires parent `usageTracker` via `resolveUsageMeta` for exact 1:1 `/usage` vs `helm replay --stats` parity.
 

@@ -172,6 +172,7 @@ const tokenCounter = new OpenAITokenCounter();
 |--------|----------|------------------|---------------|-------------|
 | `deepseek` | `openai` | `https://api.deepseek.com` | `deepseek-v4-flash` | `DEEPSEEK_API_KEY` |
 | `openai` | `openai` | `https://api.openai.com/v1` | `gpt-4.1-mini` | `OPENAI_API_KEY` |
+| `gemini` | `openai` | `https://generativelanguage.googleapis.com/v1beta/openai` | `gemini-2.5-flash` | `GEMINI_API_KEY` (fallback: `GOOGLE_API_KEY`; optional `GEMINI_BASE_URL` / `GEMINI_MODEL`) |
 | `openrouter` | `openai` | `https://openrouter.ai/api/v1` | `anthropic/claude-sonnet-4` | `OPENROUTER_API_KEY` |
 | `ollama` | `openai` | `http://localhost:11434/v1` | `qwen2.5-coder` | optional (`OLLAMA_API_KEY`) |
 | `groq` | `openai` | `https://api.groq.com/openai/v1` | `llama-3.3-70b-versatile` | `GROQ_API_KEY` |
@@ -192,12 +193,13 @@ Key capabilities:
 
 ### `FallbackProvider` (`@helm/runtime`)
 
-Wraps an ordered list of `Provider` instances and fails over sequentially on non-abort errors (short-circuits pre-aborted signals and rethrows `AbortError` immediately so cancellation remains deterministic). Forwards `setTools()`, `getModel()` / `setModel()` (to primary), and `getMaxTokens()` / `setMaxTokens()` (across all wrapped providers), and isolates errors thrown by `onFallback`.
+Wraps an ordered list of `Provider` instances and fails over sequentially on non-abort errors (short-circuits pre-aborted signals and rethrows `AbortError` immediately so cancellation remains deterministic). Tracks `lastUsedIndex` via `getLastUsedIndex()` / `getLastUsedProvider()` (used by CLI `BuiltProvider.getActiveProviderMeta()` and `UsageTracker.recordTokens(tokens, override)` to price fallback turns accurately without mutating the primary session model), supports an optional `shouldFallback?: (err, index) => boolean` gate, forwards `setTools()`, `getModel()` / `setModel()`, `getRawModel()`, `getContextWindowHint()`, `getMaxTokens()` / `setMaxTokens()`, `getPromptCaching()` / `setPromptCaching()`, `getResponseFormat()` / `setResponseFormat()`, and `setStreamingBus()`, and isolates errors thrown by `onFallback`.
 
 ```typescript
 import { FallbackProvider } from '@helm/runtime';
 
 const resilient = new FallbackProvider([primary, secondary], {
+  shouldFallback: (err) => !String(err).includes('invalid_api_key'),
   onFallback: ({ fromIndex, toIndex, error }) => {
     console.warn(`Provider ${fromIndex} failed (${error.message}), trying ${toIndex}`);
   },
@@ -218,27 +220,31 @@ pnpm repl
 ANTHROPIC_API_KEY=sk-ant-... pnpm repl --provider=anthropic --model=claude-sonnet-4-5 --prompt-cache
 CLOUDBASE_API_KEY=... pnpm repl --provider=cloudbase-anthropic --model=hy4-flash[1m] --prompt-cache
 
+# Google Gemini preset (GEMINI_API_KEY or GOOGLE_API_KEY fallback)
+GEMINI_API_KEY=... pnpm repl --provider=gemini --model=gemini-2.5-pro[1m]
+
 # Structured JSON / JSON Schema output in headless ask mode
 helm ask "Describe TypeScript as JSON" --provider=cloudbase --schema=./schema.json --json
 
-# OpenAI-compatible provider presets
+# OpenAI-compatible provider presets & fallback billing
 pnpm repl:deepseek --api-key=YOUR_KEY
 pnpm repl --provider=cloudbase --model=hy4-flash[1m] --max-tokens=16384
 pnpm repl --provider=openai --model=o4-mini --reasoning-effort=medium
-pnpm repl --provider=openrouter --fallback-provider=groq --no-stream
+pnpm repl --provider=openrouter --fallback-provider=gemini --fallback-model=gemini-2.5-flash --no-stream
 pnpm repl --provider=ollama --model=qwen2.5-coder
 
 # Custom OpenAI-compatible endpoint
 pnpm repl --provider=custom --model=my-model --base-url=https://example.com/v1
 
 # Live secret-scrubbed provider connectivity probe
+helm doctor --probe --provider=gemini --model=gemini-2.5-flash --json
 helm doctor --probe --provider=anthropic --model=claude-sonnet-4-5 --json
 helm doctor --probe --provider=cloudbase-anthropic --model=hy4-flash[1m] --json
 ```
 
 ## Live Connectivity Probing (`probeProvider`)
 
-`probeProvider(options: ProbeProviderOptions): Promise<ProbeProviderResult>` sends a minimal non-streaming `max_tokens: 1` request across all 9 presets (handling `[1m]`/`[200k]` normalization, OpenAI `/chat/completions`, and Anthropic `/v1/messages` with `x-api-key` or CloudBase `Bearer` auth + `anthropic-version: 2023-06-01`), bounded by `timeoutMs` (default `10_000`) and strictly scrubbing API keys/Bearer tokens (`[REDACTED]`) from all outputs and error hints.
+`probeProvider(options: ProbeProviderOptions): Promise<ProbeProviderResult>` sends a minimal non-streaming `max_tokens: 1` request across all 10 presets (handling `[1m]`/`[200k]` normalization, OpenAI `/chat/completions`, and Anthropic `/v1/messages` with `x-api-key` or CloudBase `Bearer` auth + `anthropic-version: 2023-06-01`), bounded by `timeoutMs` (default `10_000`) and strictly scrubbing API keys/Bearer tokens (`[REDACTED]`) from all outputs and error hints.
 
 ```typescript
 import { probeProvider } from '@helm/provider-deepseek';
