@@ -104,9 +104,10 @@ export function formatRiskLabel(level?: RiskLevel): string {
 // ── Welcome Box ────────────────────────────────────────────────────────────
 
 const MASCOT = [
-  "     ╱▛▀▀▀▀▀▜╲  ",
-  "   ══▟ ◉ ▼ ◉ ▙══",
-  "     ╲▙▁▁▁▁▁▟╱  ",
+  "  ╱▛▀▀▜▄ ▄█▄ ▄▛▀▀▜╲  ",
+  " ╱████▙▄▟ ▼ ▙▄▟████╲ ",
+  "  ╲▀▜██▛▀███▀▜██▛▀╱  ",
+  "    ▝▀ ╱▟▀█▀▙╲ ▀▘    ",
 ];
 
 const NARROW_BOX = 52;
@@ -131,10 +132,9 @@ export function renderWelcomeBox(opts: {
     const rightW = Math.max(1, width - leftW - 6);
     const left: string[] = [
       "",
-      ...MASCOT.map((m) => theme.accent(padVis(m, 16))),
+      ...MASCOT.map((m) => theme.accent(padVis(m, leftW))),
       "",
-      `   ${theme.bold(opts.greeting)}`,
-      "",
+      `    ${theme.bold(opts.greeting)}`,
     ];
     const right: string[] = [`${theme.bold(theme.accent("Session"))}`, ...opts.tips];
     const rows = Math.max(left.length, right.length);
