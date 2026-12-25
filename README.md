@@ -6,11 +6,13 @@ Helm provides the infrastructure layer between your LLM provider and your tools 
 
 ## Features
 
-- 🔄 **Agent Loop** — multi-turn conversation with provider abstraction, retries, cancellation, and optional parallel read-only tool execution
-- 🛠️ **Tool Runtime** — 6 workspace-guarded file tools (`read`, `write`, `edit`, `ls`, `glob`, `grep`), `bash` tool with safety checks, and optional subagents
+- 🔄 **Agent Loop** — multi-turn conversation with provider abstraction, `FallbackProvider` failover, retries, cancellation, and parallel read-only tool execution
+- 🛠️ **Tool Runtime** — 8 workspace-guarded file tools (`read`, `write`, `edit`, `multi_edit`, `delete_file`, `ls`, `glob`, `grep`), `bash` tool with safety checks, 3 git tools (`git_status`, `git_diff`, `git_log`), 2 task tools (`todo_write`, `todo_read`), SSRF-safe `web_fetch`, and optional subagents
 - 🔒 **Permission System** — deny-first allow/deny rules, risk thresholds, non-interactive modes, and interactive TTY approval prompts (`[y/N/a]`)
-- 📊 **Eval Harness** — automated agent behavior evaluation (`@helm/eval` & `helm eval`)
-- 🔁 **Replay System** — replay and summarize JSONL journals (`@helm/replay` & `helm replay`)
+- 🌐 **Multi-Provider Presets** — `deepseek`, `openai`, `openrouter`, `ollama`, and `groq` presets plus `FallbackProvider` failover and live `/model` switching
+- 💾 **Session Persistence** — automatic session save/resume (`--continue` / `--resume` / `helm sessions`) and Markdown/JSON export
+- 📊 **Eval Harness** — automated agent behavior evaluation with `tool:count`, `turns:max`, `cost:max` assertions and bounded concurrent `runSuite` (`@helm/eval` & `helm eval`)
+- 🔁 **Replay System** — replay, filter, summarize, and render execution timelines from JSONL journals (`@helm/replay` & `helm replay --timeline`)
 - ⏱️ **Cancellation & Timeout** — AbortSignal integration and wall-clock caps
 - 🔄 **Retry & Error Taxonomy** — classified `HelmError` errors with exponential backoff
 - 🔌 **MCP Client** — stdio, SSE, and Streamable HTTP MCP server integration
@@ -20,9 +22,9 @@ Helm provides the infrastructure layer between your LLM provider and your tools 
 - 📝 **Prompt Management** — template engine with layered variables and output styles
 - 🪝 **Lifecycle Hooks** — 8 lifecycle events with trust registry
 - 📈 **Observability** — env-configured telemetry, metrics, W3C traces, structured logs
-- 💰 **Usage & Budget** — per-model token costing and session/daily/monthly budgets
+- 💰 **Usage & Budget** — per-model token costing (incl. incremental cost tracking on live model switches, `groq`, `ollama`, `scripted`) and session/daily/monthly budgets
 - 🧠 **Cross-session Memory** — persistent instructions, auto-memory, and glob-scoped rules
-- 📸 **Checkpoint & Rewind** — pre-edit snapshots (incl. binary & new files), workspace-safe restore, git checkpoints, and range summarization
+- 📸 **Checkpoint & Rewind** — pre-edit snapshots (incl. binary, new files, `multi_edit`, `delete_file`), workspace-safe restore, colorized unified diff previews, git checkpoints, and range summarization
 
 ## Quick Start
 
@@ -55,20 +57,20 @@ DEEPSEEK_API_KEY=sk-... pnpm repl:deepseek
 helm/
 ├── packages/
 │   ├── core/              # RunEvent (32 types), JsonlJournal, Provider, Tool, Permission, TokenBudget, StreamingBus, HelmError
-│   ├── runtime/           # AgentLoop, ToolRuntime, FileTools (6 incl. grep), BashTool, SubagentRuntime, Compaction
-│   ├── cli/               # Interactive REPL, batch runner, plugin/replay/eval subcommands, TUI helpers
-│   ├── eval/              # EvalRunner and assertion suite
-│   ├── replay/            # Journal reader, replayEvents, computeStats
+│   ├── runtime/           # AgentLoop, ToolRuntime, FileTools (8), BashTool, GitTools (3), TaskTools (2), WebFetchTool, FallbackProvider, SubagentRuntime, Compaction
+│   ├── cli/               # Interactive REPL, headless ask/-p, sessions/doctor/init/plugin/replay/eval/run, SessionStore, diff, @file mentions, TUI helpers
+│   ├── eval/              # EvalRunner (concurrent runSuite) and assertion suite (incl. tool:count, turns:max, cost:max)
+│   ├── replay/            # Journal reader, replayEvents, computeStats, filterEvents, formatTimeline
 │   ├── mcp/               # MCP client & registry (stdio, SSE, Streamable HTTP)
 │   ├── plugin/            # PluginLoader, manifest validation, installer
 │   ├── skill/             # SkillRegistry, built-in skills, user skill loader
 │   ├── prompt/            # PromptBuilder, template engine, variable registry
 │   ├── hooks/             # HookRuntime, matcher, executor, trust registry
 │   ├── telemetry/         # TelemetryManager, console/file/noop exporters
-│   ├── usage/             # UsageTracker, pricing, budget checks, UsageStorage
+│   ├── usage/             # UsageTracker (incremental costing), pricing (incl. groq/ollama/scripted), budget checks, UsageStorage
 │   ├── memory/            # MemoryStore, auto-memory triggers, glob rules
 │   ├── checkpoint/        # CheckpointManager, CheckpointStore, git checkpoints
-│   └── provider-deepseek/ # OpenAICompatibleProvider & OpenAITokenCounter
+│   └── provider-deepseek/ # OpenAICompatibleProvider, OpenAITokenCounter, multi-provider presets
 ├── examples/
 │   ├── basic/             # hello.ts, provider.ts, tools.ts
 │   └── advanced/          # hooks.ts, memory.ts, checkpoint.ts, eval.ts
@@ -84,6 +86,19 @@ helm --version
 # Interactive REPL (default when no subcommand is given)
 helm [repl] [flags]
 
+# Headless one-shot prompt mode (also reads piped stdin)
+helm ask "<prompt>" [flags]
+helm -p|--print "<prompt>" [--output-format=text|json|stream-json] [--json] [flags]
+
+# Session management
+helm sessions [list|show <id>|delete <id>|export <id> [--format=md|json]] [--sessions-dir=<dir>] [--json]
+
+# Environment & configuration diagnostics
+helm doctor [--json] [--workspace=<dir>]
+
+# Scaffold .helm/settings.json and .helm/memory/project.md
+helm init [--force] [--workspace=<dir>]
+
 # Scripted batch mode
 helm run <tools.json> <script.jsonl> <perms.json> [runId] [flags]
 
@@ -92,23 +107,28 @@ helm plugin add <npm-package>
 helm plugin list
 helm plugin remove <name>
 
-# Journal replay and stats
-helm replay <journal.jsonl> [--stats] [--json] [--filter=<type>]
+# Journal replay, stats, and timeline tree
+helm replay <journal.jsonl> [--stats] [--timeline] [--json] [--filter=<type>] [--run-id=<id>]
 
 # Evaluation suite runner
-helm eval <suite.json> [--json]
+helm eval <suite.json> [--json] [--concurrency=<n>]
 ```
 
-### Key REPL Flags
+### Key REPL & Ask Flags
 
 ```bash
-# Provider & model configuration
+# Provider presets & failover
 pnpm repl --provider=deepseek --model=deepseek-v4-flash --api-key=YOUR_KEY
+pnpm repl --provider=openai --fallback-provider=openrouter --fallback-model=anthropic/claude-sonnet-4
+pnpm repl --provider=ollama --model=qwen2.5-coder
+pnpm repl --provider=groq --model=llama-3.3-70b-versatile
 pnpm repl --provider=deepseek --base-url=https://your-openai-compat-endpoint/v1
 
-# Tools, subagents, permissions, theme
+# Sessions, retries, tools, subagents, permissions, theme
+pnpm repl --continue            # or -c / --resume=<id> / --sessions-dir=<dir>
+pnpm repl --retries=2 --no-parallel-tools
 pnpm repl --subagent --subagent-max-depth=3
-pnpm repl --no-bash
+pnpm repl --no-bash --no-git --no-web-fetch
 pnpm repl --theme=high-contrast   # dark | light | high-contrast | no-color
 pnpm repl --non-interactive=auto-approve
 
@@ -122,12 +142,22 @@ pnpm repl --budget-session=1.00 --budget-daily=5.00 --budget-warning=0.8
 pnpm repl --no-checkpoint --no-memory --no-telemetry
 ```
 
-### REPL Slash Commands
+### REPL Slash Commands & Input Shortcuts
 
-| Command | Description |
-|---------|-------------|
+| Command / Shortcut | Description |
+|--------------------|-------------|
+| `@path[:start-end]` / `@dir/` | Attach workspace-guarded file snippet or directory listing to prompt |
+| `!<command>` | Run a quick workspace-guarded shell command without invoking the LLM |
 | `/help` | List all skills and REPL commands |
 | `/tools` | List registered tools |
+| `/model [name]` | Show active provider/model or live-switch model |
+| `/context` | Show token budget usage bar and breakdown |
+| `/diff [file] [--staged]` | Show colorized git diff |
+| `/tasks` | Show current session task checklist |
+| `/sessions` | List saved sessions |
+| `/resume <id>` | Switch to a saved session by ID or prefix |
+| `/export [path.{md,json}]` | Print Markdown or export conversation to a workspace file |
+| `/init [--force]` | Scaffold `.helm/settings.json` and `.helm/memory/project.md` |
 | `/mode <interactive\|auto-approve\|auto-deny\|risk-threshold>` | Switch permission mode live |
 | `/theme [dark\|light\|high-contrast\|no-color]` | Switch UI theme live |
 | `/compact [truncate\|summarize]` | Compact conversation history |
@@ -169,8 +199,8 @@ try {
 
 - [Architecture](./docs/architecture.md) — system overview, data flow, and 15-package graph
 - [API Reference](./docs/api.md) — public API for all 15 packages
-- [Providers](./docs/providers.md) — OpenAI-compatible and custom providers
-- [Tools](./docs/tools.md) — built-in file tools, bash tool, permissions, and `WorkspaceGuard`
+- [Providers](./docs/providers.md) — OpenAI-compatible presets, `FallbackProvider`, and custom providers
+- [Tools](./docs/tools.md) — built-in file, bash, git, task, and `web_fetch` tools, permissions, and `WorkspaceGuard`
 - [Hooks](./docs/hooks.md) — lifecycle hook system, config schema, and trust registry
 - [Memory](./docs/memory.md) — cross-session memory system
 - [Checkpoint](./docs/checkpoint.md) — checkpoint, git checkpoint, and rewind

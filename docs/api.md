@@ -152,19 +152,24 @@ class PermissionRuntime {
 
 ### Built-in Tools & `WorkspaceGuard`
 
-- `registerFileTools(toolRuntime, workspaceRoot)` registers 6 sandboxed tools: `read`, `write`, `edit`, `ls`, `glob`, `grep`.
-- `registerBashTool(toolRuntime, workspaceRoot, opts?)` registers `bash` with `BashSafety` checks (`BASH_TOOL_RISK_LEVEL`).
+- `registerFileTools(toolRuntime, workspaceRoot)` registers 8 sandboxed tools (`read`, `write`, `edit`, `multi_edit`, `delete_file`, `ls`, `glob`, `grep`) and returns `WorkspaceGuard`.
+- `registerBashTool(toolRuntime, workspaceRoot)` registers `bash` with `BashSafety` checks (`BASH_TOOL_RISK_LEVEL`).
+- `registerGitTools(toolRuntime, workspaceRoot, guard?)` registers `git_status`, `git_diff`, `git_log` (`GIT_TOOL_RISK_LEVELS`).
+- `registerTaskTools(toolRuntime, store?)` registers `todo_write`, `todo_read` and returns `TaskStore` (`TASK_TOOL_RISK_LEVELS`).
+- `registerWebFetchTool(toolRuntime, opts?)` registers `web_fetch` with SSRF blocking (`isBlockedUrl`), redirect checks, size capping, and `htmlToText` (`WEB_FETCH_TOOL_RISK_LEVEL`).
 - `WorkspaceGuard.validate(filePath)` resolves canonical paths and blocks escapes, symlink escapes, dangling symlinks, and symlink loops.
 
-### `SubagentRuntime`
+### `FallbackProvider` & `SubagentRuntime`
 
+- `new FallbackProvider(providers, { onFallback? })` sequentially fails over on non-abort errors (rethrows `AbortError` immediately).
 - `new SubagentRuntime(opts)` + `createSubagentTool(runtime, parentRunId, depth)` spawns nested agent loops sharing the journal with `parentRunId`.
 
 ---
 
 ## `@helm/provider-deepseek`
 
-- `OpenAICompatibleProvider` (`apiKey`, `model?`, `baseURL?`, `maxTokens?`, `temperature?`, `maxRetries?`, `timeout?`, `includeUsage?`, `onText?`, `streamingBus?`).
+- `OpenAICompatibleProvider` (`apiKey`, `model?`, `baseURL?`, `defaultHeaders?`, `maxTokens?`, `temperature?`, `maxRetries?`, `timeout?`, `includeUsage?`, `onText?`, `streamingBus?`), plus `getModel()` and `setModel(model)`.
+- Multi-provider presets: `PROVIDER_PRESETS`, `VALID_PROVIDER_PRESETS`, `isProviderPresetName`, `resolvePresetConfig`, `createProviderFromPreset` (`deepseek`, `openai`, `openrouter`, `ollama`, `groq`).
 - `OpenAITokenCounter` (zero-arg constructor implementing `TokenCounter`).
 
 ---
@@ -220,8 +225,9 @@ class PermissionRuntime {
 ## `@helm/usage`
 
 - `UsageTracker(provider: string, model: string, options?: UsageTrackerOptions)`:
+  - `getModel()`, `getProvider()`, `setModel(model, provider?)` (incremental cost accumulation preserves prior turns on model switch).
   - `recordTokens(tokens)`, `getSessionTokens()`, `getSessionCost()`, `getSessionDurationMs()`, `checkBudget()`, `saveSession()`, `formatSessionStatus()`, `formatDailyStatus()`, `getDailyStats()`, `getMonthlyStats()`.
-- `UsageStorage(storageDir?)`, `calculateCost(...)`, `lookupPrice(...)`, `loadPriceTable(...)`, `checkBudget(...)`, `loadBudgetConfig(...)`.
+- `UsageStorage(storageDir?)`, `calculateCost(...)`, `lookupPrice(...)` (incl. `groq`, zero-cost `ollama` & `scripted`), `loadPriceTable(...)`, `checkBudget(...)`, `loadBudgetConfig(...)`.
 
 ---
 
@@ -245,9 +251,9 @@ class PermissionRuntime {
 
 ## `@helm/eval`
 
-- `EvalRunner`: `runCase(evalCase: EvalCase)`, `runSuite(cases: EvalCase[])`.
+- `EvalRunner`: `runCase(evalCase: EvalCase)`, `runSuite(cases: EvalCase[], opts?: { concurrency?: number })` (bounded parallelism preserving input order).
 - `evaluateAssertion(assertion, events, capturedMessages)`.
-- Assertion types: `event:exists`, `event:order`, `tool:called`, `final:answer`, `error:category`, `no:error`.
+- Assertion types: `event:exists`, `event:order`, `tool:called`, `tool:count`, `turns:max`, `cost:max`, `final:answer`, `error:category`, `no:error`.
 
 ---
 
@@ -255,6 +261,8 @@ class PermissionRuntime {
 
 - `readJournal(filePath): ReadResult` (returns `{ events, warnings }`, validates against all 32 `RunEvent` types).
 - `replayEvents(events, observer?)`.
+- `filterEvents(events, { types?, runId?, since?, until? })`.
+- `formatTimeline(events)` (subagent-indented chronological tree with paired tool durations and summary footer).
 - `computeStats(events): RunSummary` (includes `subagentCount`, `totalInputTokens`, `totalOutputTokens`, `totalCostUsd`).
 - `ReadError`.
 
@@ -262,5 +270,6 @@ class PermissionRuntime {
 
 ## `@helm/cli`
 
-- Executable binary (`dist/bin/run.js`): `helm [repl]`, `helm run`, `helm plugin add|list|remove`, `helm replay`, `helm eval`, `--help`, `--version`.
+- Executable binary (`dist/bin/run.js`): `helm [repl]`, `helm ask` / `-p` / `--print`, `helm sessions [list|show|delete|export]`, `helm doctor`, `helm init`, `helm run`, `helm plugin add|list|remove`, `helm replay [--stats] [--timeline] [--filter] [--run-id]`, `helm eval [--json] [--concurrency]`, `--help`, `--version`.
+- Helpers: `SessionStore` (`src/session-store.ts`), `computeUnifiedDiff` / `renderUnifiedDiff` (`src/diff.ts`), `expandFileMentions` (`src/mentions.ts`), `scaffoldWorkspace` (`src/init.ts`).
 - Exports `startRepl(config: ReplConfig)` from `src/repl.ts`.

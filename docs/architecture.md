@@ -11,38 +11,42 @@ Helm is a TypeScript-first Agent Harness — the infrastructure layer between yo
 │  │ Input    │  │ Output   │  │ Status   │  │ Slash    │   │
 │  │ Frame    │  │ Cards    │  │ Bar      │  │ Commands │   │
 │  └──────────┘  └──────────┘  └──────────┘  └──────────┘   │
-│  Subcommands: repl, run, plugin, replay, eval               │
+│  Subcommands: repl, ask/-p, sessions, doctor, init, run,    │
+│               plugin, replay, eval                          │
+│  Helpers: SessionStore, diff, @file mentions, !shell        │
 └─────────────────────────────────────────────────────────────┘
                               │
                               ▼
 ┌─────────────────────────────────────────────────────────────┐
 │                       AgentLoop                             │
-│  Provider → Messages → Tool Calls → Journal Append          │
-│     ↑         │           │                                 │
-│     └─ Retry ─┘  Compaction / ContextBuilder / Hooks        │
+│  Provider/Fallback → Messages → Tool Calls → Journal Append │
+│     ↑                  │           │                        │
+│     └───── Retry ──────┘  Compaction / ContextBuilder/Hooks │
 └─────────────────────────────────────────────────────────────┘
                               │
         ┌─────────────────────┼─────────────────────┐
         ▼                     ▼                     ▼
 ┌──────────────────┐  ┌──────────────────┐  ┌──────────────────┐
 │ ToolRuntime      │  │ PermissionRuntime│  │ HookRuntime      │
-│ • 6 file tools   │  │ • deny-first     │  │ • 8 events       │
-│   incl. grep     │  │ • risk policy    │  │ • TrustRegistry  │
-│ • bash + safety  │  │ • TTY approval   │  │ • JSON stdin/out │
-│ • subagent       │  │   [y/N/a]        │  └──────────────────┘
-│ • MCP & plugins  │  └──────────────────┘
+│ • 8 file tools   │  │ • deny-first     │  │ • 8 events       │
+│ • bash + safety  │  │ • risk policy    │  │ • TrustRegistry  │
+│ • 3 git tools    │  │ • TTY approval   │  │ • JSON stdin/out │
+│ • 2 task tools   │  │   [y/N/a]        │  └──────────────────┘
+│ • web_fetch      │  └──────────────────┘
+│ • subagent       │
+│ • MCP & plugins  │
 └──────────────────┘
 ```
 
 ## Data Flow
 
-1. **User Input** → REPL processes slash commands or runs `user:prompt` hooks, creates a prompt checkpoint, and invokes `AgentLoop.run()`.
+1. **User Input** → REPL handles slash commands, `!command` shell escapes, or `@file[:start-end]`/`@dir/` mention expansion, runs `user:prompt` hooks, creates a prompt checkpoint, and invokes `AgentLoop.run()`.
 2. **Context & Compaction** → `ContextBuilder` estimates tokens against `TokenBudget`; `Compaction` compacts history when thresholds are reached.
-3. **Provider Call** → `Provider.send()` calls the LLM (with retries & `StreamingBus` deltas); `onProviderResponse` updates telemetry, `UsageTracker`, and budget enforcement.
+3. **Provider Call** → `Provider.send()` (optionally wrapped in `FallbackProvider`) calls the LLM with retries & `StreamingBus` deltas; `onProviderResponse` updates telemetry, incremental `UsageTracker`, and budget enforcement.
 4. **Permission Check & Approval** → `ToolRuntime.checkPermission()` enforces deny-first rules and `PermissionPolicy`, invoking the interactive TTY `ApprovalHandler` (`[y/N/a]`) when no explicit policy applies.
-5. **Hooks & Telemetry** → `pre:tool` and `post:tool` hooks run around tool execution; `onToolStart` / `onToolComplete` track W3C trace spans, pre-edit checkpoint snapshots, and matching memory rules.
-6. **Tool Execution** → sandboxed file tools, `bash`, subagents, MCP tools, or plugin tools run with `AbortSignal`.
-7. **Journal & Replay** → all 32 `RunEvent` types are appended to the JSONL journal for inspection via `@helm/replay` (`helm replay`).
+5. **Hooks & Telemetry** → `pre:tool` and `post:tool` hooks run around tool execution (with clean `rawOutput` passed to `post:tool`); `onToolStart` / `onToolComplete` track W3C trace spans, pre-edit checkpoint snapshots (`write`, `edit`, `multi_edit`, `delete_file`), colorized unified diff previews, and matching memory rules.
+6. **Tool Execution** → sandboxed file/git/task tools, `bash`, `web_fetch`, subagents, MCP tools, or plugin tools run with `AbortSignal` (with optional concurrent execution of `LOW`-risk tools).
+7. **Journal, Sessions & Replay** → all 32 `RunEvent` types are appended to the JSONL journal for inspection via `@helm/replay` (`helm replay --timeline`); conversations persist via `SessionStore` for `--continue` / `--resume` / `helm sessions`.
 8. **Auto-Memory** → post-turn triggers write learned facts to `.helm/memory/auto.md` when enabled.
 
 ## 15-Package Dependency Graph
