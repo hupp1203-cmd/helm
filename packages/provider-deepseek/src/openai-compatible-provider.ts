@@ -2,6 +2,7 @@ import type { Message, ToolCall, TokenUsageSummary } from "@helm/core";
 import { HelmError, providerError, type StreamingBus } from "@helm/core";
 import OpenAI from "openai";
 import type { ChatCompletionMessageParam } from "openai/resources/chat/completions";
+import type { ResponseFormatOption } from "./json-schema.js";
 import type { ConfigurableProvider } from "./presets.js";
 
 // ── Configuration ──────────────────────────────────────────────────────────
@@ -29,6 +30,8 @@ export interface OpenAICompatibleProviderOptions {
   stream?: boolean;
   /** Optional reasoning effort level forwarded as `reasoning_effort` when set. */
   reasoningEffort?: "low" | "medium" | "high";
+  /** Optional structured output format (`json_object` or `json_schema`). */
+  responseFormat?: ResponseFormatOption;
   /**
    * Streaming text callback. When set, each text delta from the SSE
    * stream is passed here before assembly.
@@ -415,6 +418,45 @@ function isStreamOptionsUnsupportedError(err: unknown): boolean {
   return false;
 }
 
+function isJsonSchemaUnsupportedError(err: unknown): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  const apiErr = err as Record<string, unknown>;
+  if (apiErr.status !== 400) return false;
+  const matches = (s: string): boolean => {
+    const lower = s.toLowerCase();
+    return (
+      lower.includes("json_schema") ||
+      lower.includes("response_format") ||
+      lower.includes("structured output")
+    );
+  };
+  if (matches(getErrorMessage(err))) return true;
+  if (typeof apiErr.error === "object" && apiErr.error !== null) {
+    const nested = apiErr.error as Record<string, unknown>;
+    if (typeof nested.param === "string" && matches(nested.param)) return true;
+    if (typeof nested.message === "string" && matches(nested.message)) return true;
+  }
+  return false;
+}
+
+function buildOpenAIResponseFormat(
+  fmt: ResponseFormatOption | undefined,
+  downgradeSchema: boolean,
+): OpenAI.Chat.Completions.ChatCompletionCreateParams["response_format"] | undefined {
+  if (!fmt) return undefined;
+  if (fmt.type === "json_object" || downgradeSchema) {
+    return { type: "json_object" };
+  }
+  return {
+    type: "json_schema",
+    json_schema: {
+      name: fmt.name,
+      schema: fmt.schema,
+      ...(fmt.strict !== undefined ? { strict: fmt.strict } : {}),
+    },
+  };
+}
+
 // ── Provider ───────────────────────────────────────────────────────────────
 
 export class OpenAICompatibleProvider implements ConfigurableProvider {
@@ -427,6 +469,8 @@ export class OpenAICompatibleProvider implements ConfigurableProvider {
   private includeUsage: boolean;
   private stream: boolean;
   private reasoningEffort?: "low" | "medium" | "high";
+  private responseFormat?: ResponseFormatOption;
+  private jsonSchemaUnsupported = false;
   private onText?: (text: string) => void;
   private _streamingBus?: StreamingBus;
 
@@ -461,6 +505,7 @@ export class OpenAICompatibleProvider implements ConfigurableProvider {
     this.includeUsage = options.includeUsage ?? true;
     this.stream = options.stream ?? true;
     this.reasoningEffort = options.reasoningEffort;
+    this.responseFormat = options.responseFormat;
     this.onText = options.onText;
     this._streamingBus = options.streamingBus;
   }
@@ -493,6 +538,7 @@ export class OpenAICompatibleProvider implements ConfigurableProvider {
     this.model = normalized.apiModel;
     this.rawModel = normalized.rawModel;
     this.contextWindowHint = normalized.contextWindowHint;
+    this.jsonSchemaUnsupported = false;
   }
 
   /** Get active max_tokens limit for completions. */
@@ -506,6 +552,19 @@ export class OpenAICompatibleProvider implements ConfigurableProvider {
       throw new Error("maxTokens must be a positive finite integer");
     }
     this.maxTokens = maxTokens;
+  }
+
+  /** Get active structured output response format. */
+  getResponseFormat(): ResponseFormatOption | undefined {
+    return this.responseFormat;
+  }
+
+  /** Update or clear structured output response format for subsequent requests. */
+  setResponseFormat(format: ResponseFormatOption | undefined): void {
+    this.responseFormat = format;
+    if (!format) {
+      this.jsonSchemaUnsupported = false;
+    }
   }
 
   /** Set or replace the StreamingBus (used by REPL after construction). */
@@ -550,15 +609,39 @@ export class OpenAICompatibleProvider implements ConfigurableProvider {
 
     try {
       if (!this.stream) {
-        const completion = await this.client.chat.completions.create(
-          {
-            ...baseParams,
-            stream: false,
-          },
-          {
-            signal,
-          },
-        );
+        let completion!: OpenAI.Chat.Completions.ChatCompletion;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const responseFormat = buildOpenAIResponseFormat(
+            this.responseFormat,
+            this.jsonSchemaUnsupported,
+          );
+          try {
+            completion = await this.client.chat.completions.create(
+              {
+                ...baseParams,
+                ...(responseFormat ? { response_format: responseFormat } : {}),
+                stream: false,
+              },
+              {
+                signal,
+              },
+            );
+            break;
+          } catch (createErr) {
+            if (isAbortLikeError(createErr, signal)) {
+              throw createErr;
+            }
+            if (
+              this.responseFormat?.type === "json_schema" &&
+              !this.jsonSchemaUnsupported &&
+              isJsonSchemaUnsupportedError(createErr)
+            ) {
+              this.jsonSchemaUnsupported = true;
+              continue;
+            }
+            throw createErr;
+          }
+        }
 
         if (signal?.aborted) {
           const err = new Error("The operation was aborted");
@@ -633,35 +716,41 @@ export class OpenAICompatibleProvider implements ConfigurableProvider {
         };
       }
 
-      let stream: AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>;
-      try {
-        stream = await this.client.chat.completions.create(
-          {
-            ...baseParams,
-            stream: true,
-            ...(this.includeUsage ? { stream_options: { include_usage: true } } : {}),
-          },
-          {
-            signal,
-          },
+      let stream!: AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const responseFormat = buildOpenAIResponseFormat(
+          this.responseFormat,
+          this.jsonSchemaUnsupported,
         );
-      } catch (createErr) {
-        if (
-          this.includeUsage &&
-          !isAbortLikeError(createErr, signal) &&
-          isStreamOptionsUnsupportedError(createErr)
-        ) {
-          this.includeUsage = false;
+        try {
           stream = await this.client.chat.completions.create(
             {
               ...baseParams,
+              ...(responseFormat ? { response_format: responseFormat } : {}),
               stream: true,
+              ...(this.includeUsage ? { stream_options: { include_usage: true } } : {}),
             },
             {
               signal,
             },
           );
-        } else {
+          break;
+        } catch (createErr) {
+          if (isAbortLikeError(createErr, signal)) {
+            throw createErr;
+          }
+          if (this.includeUsage && isStreamOptionsUnsupportedError(createErr)) {
+            this.includeUsage = false;
+            continue;
+          }
+          if (
+            this.responseFormat?.type === "json_schema" &&
+            !this.jsonSchemaUnsupported &&
+            isJsonSchemaUnsupportedError(createErr)
+          ) {
+            this.jsonSchemaUnsupported = true;
+            continue;
+          }
           throw createErr;
         }
       }

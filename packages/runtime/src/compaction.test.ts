@@ -288,3 +288,98 @@ describe("Compaction with system prompt", () => {
     expect(toolSnapshots).toEqual([0, 2]);
   });
 });
+
+describe("pruneToolOutputs and pre-compaction pruning", () => {
+  it("prunes oversized tool outputs outside keepRecentTurns while preserving toolCallId pairing and immutability", async () => {
+    const { pruneToolOutputs } = await import("./compaction.js");
+    const bigOld = "HEAD_START_" + "x".repeat(3000) + "_TAIL_END";
+    const bigRecent = "RECENT_START_" + "y".repeat(3000) + "_RECENT_END";
+
+    const messages: Message[] = [
+      userMsg("Investigate logs"),
+      asstMsg("Turn 1", [{ id: "tc-old", name: "read", args: { filePath: "old.log" } }]),
+      toolMsg("tc-old", bigOld),
+      asstMsg("Turn 2", [{ id: "tc-small", name: "echo", args: {} }]),
+      toolMsg("tc-small", "small ok"),
+      asstMsg("Turn 3", [{ id: "tc-rec1", name: "read", args: { filePath: "new.log" } }]),
+      toolMsg("tc-rec1", bigRecent),
+      asstMsg("Turn 4", [{ id: "tc-rec2", name: "echo", args: {} }]),
+      toolMsg("tc-rec2", "latest"),
+    ];
+
+    const res = pruneToolOutputs(messages, {
+      keepRecentTurns: 2,
+      maxToolOutputChars: 1000,
+    });
+
+    expect(res.prunedCount).toBe(1);
+    expect(res.charsSaved).toBeGreaterThan(2500);
+    expect(res.messages).toHaveLength(messages.length);
+
+    // Original input array and message objects are untouched
+    expect(messages[2]!.content).toBe(bigOld);
+
+    // Pruned tool message retains role, toolCallId, and concise head+tail preview
+    const prunedMsg = res.messages[2]!;
+    expect(prunedMsg.role).toBe("tool");
+    if (prunedMsg.role === "tool") {
+      expect(prunedMsg.toolCallId).toBe("tc-old");
+      expect(prunedMsg.content).toMatch(/^\[Pruned tool output: original \d+ chars; preview: /);
+      expect(prunedMsg.content).toContain("HEAD_START_");
+      expect(prunedMsg.content).toContain("...");
+      expect(prunedMsg.content).toContain("_TAIL_END");
+      expect(prunedMsg.content.length).toBeLessThan(500);
+    }
+
+    // Small old tool output and recent oversized tool output remain completely intact
+    expect(res.messages[4]!.content).toBe("small ok");
+    expect(res.messages[6]!.content).toBe(bigRecent);
+    expect(res.messages[8]!.content).toBe("latest");
+  });
+
+  it("Compaction uses zero-LLM pruning fast path when pruneStaleToolOutputs is true and falls through otherwise", async () => {
+    let providerCalls = 0;
+    const provider = {
+      async send(): Promise<Message> {
+        providerCalls++;
+        return { role: "assistant", content: "LLM summary text." };
+      },
+    };
+
+    const comp = new Compaction({
+      strategy: "summarize",
+      provider,
+      tokenCounter: new CharTokenCounter(),
+      keepRecentTurns: 2,
+      pruneStaleToolOutputs: true,
+      pruneThresholdChars: 500,
+    });
+
+    // Conversation with a huge stale tool output -> pruned without invoking provider!
+    const withHugeTool: Message[] = [
+      userMsg("Start"),
+      asstMsg("Turn 1", [{ id: "tc1", name: "read", args: {} }]),
+      toolMsg("tc1", "BEGIN_" + "A".repeat(4000) + "_FINISH"),
+      asstMsg("Turn 2", [{ id: "tc2", name: "echo", args: {} }]),
+      toolMsg("tc2", "ok2"),
+      asstMsg("Turn 3", [{ id: "tc3", name: "echo", args: {} }]),
+      toolMsg("tc3", "ok3"),
+    ];
+
+    const fastRes = await comp.compact(withHugeTool, makeTools());
+    expect(fastRes.didCompact).toBe(true);
+    expect(providerCalls).toBe(0);
+    expect(fastRes.prunedToolOutputs).toBe(1);
+    expect(fastRes.pruneCharsSaved).toBeGreaterThan(3000);
+    expect(fastRes.tokensEstimatedAfter).toBeLessThan(fastRes.tokensEstimatedBefore);
+    expect(fastRes.messages).toHaveLength(withHugeTool.length);
+    expect(fastRes.messages[2]!.content).toContain("[Pruned tool output:");
+
+    // Second compaction on the already-pruned messages (no oversized outputs left) falls through to summarize!
+    const secondRes = await comp.compact(fastRes.messages, makeTools());
+    expect(secondRes.didCompact).toBe(true);
+    expect(providerCalls).toBe(1);
+    expect(secondRes.strategyUsed).toBe("summarize");
+    expect(secondRes.summaryText).toBe("LLM summary text.");
+  });
+});

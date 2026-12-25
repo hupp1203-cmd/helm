@@ -37,6 +37,8 @@ export interface ParsedReplArgs {
   apiKey?: string;
   baseUrl?: string;
   maxTokens?: number;
+  promptCaching?: boolean;
+  noToolStream: boolean;
   reasoningEffort?: ReasoningEffort;
   stream?: boolean;
   toolTimeoutMs?: number;
@@ -105,6 +107,9 @@ export function parseReplArgs(
     typeof base.maxTokens === "number" && Number.isInteger(base.maxTokens) && base.maxTokens > 0
       ? base.maxTokens
       : undefined;
+  let promptCaching: boolean | undefined =
+    typeof base.promptCaching === "boolean" ? base.promptCaching : undefined;
+  let noToolStream = base.noToolStream ?? false;
   let reasoningEffort: ReasoningEffort | undefined =
     base.reasoningEffort && isReasoningEffort(base.reasoningEffort)
       ? base.reasoningEffort
@@ -212,6 +217,12 @@ export function parseReplArgs(
       baseUrl = val;
     } else if (arg.startsWith("--max-tokens=")) {
       maxTokens = parsePositiveIntFlag("--max-tokens", arg.slice("--max-tokens=".length));
+    } else if (arg === "--prompt-cache") {
+      promptCaching = true;
+    } else if (arg === "--no-prompt-cache") {
+      promptCaching = false;
+    } else if (arg === "--no-tool-stream") {
+      noToolStream = true;
     } else if (arg.startsWith("--reasoning-effort=")) {
       const effort = arg.slice("--reasoning-effort=".length).trim();
       if (!isReasoningEffort(effort)) {
@@ -405,6 +416,8 @@ export function parseReplArgs(
     apiKey,
     baseUrl,
     maxTokens,
+    promptCaching,
+    noToolStream,
     reasoningEffort,
     stream,
     toolTimeoutMs,

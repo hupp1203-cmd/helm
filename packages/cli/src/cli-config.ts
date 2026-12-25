@@ -327,6 +327,10 @@ export interface HelmSettings {
   stream?: boolean;
   /** Per-tool execution timeout in ms. */
   toolTimeoutMs?: number;
+  /** Enable Anthropic ephemeral prompt caching (--prompt-cache). */
+  promptCaching?: boolean;
+  /** Disable live tool output streaming in TTY REPL (--no-tool-stream). */
+  noToolStream?: boolean;
   /** System prompt. null = no system message. Omit = auto-derived. */
   systemPrompt?: string | null;
   tools?: string;
@@ -451,19 +455,20 @@ Usage:
   helm [repl] [flags]                                   Start interactive REPL (default)
   helm ask "<prompt>" [flags]                           Headless one-shot prompt execution
   helm -p|--print "<prompt>" [flags]                    Alias for helm ask (also reads piped stdin)
-  helm sessions [list|show|delete|export] [flags]       Manage saved sessions
+  helm sessions [list|show|delete|export|search|prune] [flags]
   helm doctor [--json] [--workspace=<dir>]              Check environment, keys, and config health
   helm init [--force] [--workspace=<dir>]               Scaffold .helm/settings.json and memory template
   helm run <tools.json> <script.jsonl> <perms.json> [runId] [flags]
   helm plugin <add <pkg> | list | remove <name>>        Manage installed plugins
   helm replay <journal.jsonl> [--stats] [--timeline] [--json] [--export=md|html] [--output=<path>] [--filter=<type>] [--run-id=<id>]
-  helm eval <suite.json> [--json] [--markdown] [--output=<path>] [--concurrency=<n>]
+  helm replay compare <baseline.jsonl> <candidate.jsonl> [--json] [--output=<path>]
+  helm eval <suite.json> [--json] [--markdown] [--output=<path>] [--concurrency=<n>] [--provider=...]
 
 Global flags:
   -h, --help                                            Show this help message
   -v, --version                                         Show version number
 
-Provider flags (REPL & ask):
+Provider flags (REPL, ask & eval):
   --provider=<scripted|deepseek|openai|openrouter|ollama|groq|cloudbase|anthropic|cloudbase-anthropic|custom>
   --fallback-provider=<deepseek|openai|openrouter|ollama|groq|cloudbase|anthropic|cloudbase-anthropic|custom>
   --fallback-model=<name>                               Model override for fallback provider
@@ -471,6 +476,7 @@ Provider flags (REPL & ask):
   --api-key=<key>                                       API key (overrides provider env var)
   --base-url=<url>                                      Custom OpenAI/Anthropic-compatible base URL
   --max-tokens=<n>                                      Max output tokens per response (default: 16384)
+  --prompt-cache | --no-prompt-cache                    Enable Anthropic ephemeral prompt caching
   --reasoning-effort=<low|medium|high>                  Reasoning effort hint (OpenAI-compatible models)
   --no-stream                                           Disable SSE streaming (use non-streaming completions)
   --script=<script.jsonl>                               Script JSONL file for scripted ask mode
@@ -489,6 +495,7 @@ Session & tool flags (REPL & ask):
   --token-budget=<n>                                    Context window token budget
   --budget-mode=<context-window|cumulative>             Budget enforcement mode (default: context-window)
   --show-thinking | --no-thinking                       Stream live reasoning deltas (default: off)
+  --no-tool-stream                                      Disable live tool stdout/stderr preview in TTY REPL
   --timeout=<ms>                                        Wall-clock timeout (ask/run)
   --tool-timeout=<ms>                                   Default per-tool execution timeout
   --subagent                                            Enable spawn_subagent tool
@@ -498,9 +505,11 @@ Session & tool flags (REPL & ask):
   --no-web-fetch                                        Disable built-in web_fetch tool
   --no-parallel-tools                                   Run read-only tools sequentially
 
-Ask output flags:
+Ask output & structured output flags:
   --output-format=<text|json|stream-json>               Output format (default: text)
   --json                                                Alias for --output-format=json
+  --response-format=<text|json>                         Request valid JSON object output
+  --schema=<schema.json>                                Enforce & validate JSON Schema output (1 auto-retry)
 
 REPL-only flags:
   --compaction=<summarize|truncate>

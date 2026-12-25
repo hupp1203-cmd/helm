@@ -1,7 +1,17 @@
 import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import type { EvalCase } from "@helm/eval";
-import { isPlainObject, loadJson, parsePositiveIntFlag } from "../cli-config.js";
+import {
+  VALID_PROVIDER_KINDS,
+  VALID_REASONING_EFFORTS,
+  isPlainObject,
+  isProviderKind,
+  isReasoningEffort,
+  loadJson,
+  parsePositiveIntFlag,
+} from "../cli-config.js";
+import { buildProvider } from "../provider-factory.js";
+import type { ReasoningEffort, ReplProviderKind } from "../repl-types.js";
 
 function writeOutputFile(outputPath: string, content: string): void {
   const fullPath = resolve(outputPath);
@@ -9,7 +19,74 @@ function writeOutputFile(outputPath: string, content: string): void {
   writeFileSync(fullPath, content.endsWith("\n") ? content : content + "\n", "utf-8");
 }
 
+async function runReplayCompare(args: string[]): Promise<void> {
+  const usage =
+    "Usage: helm replay compare <baseline.jsonl> <candidate.jsonl> [--json] [--output=<path>]";
+  const files: string[] = [];
+  let asJson = false;
+  let outputPath: string | undefined;
+
+  for (const arg of args) {
+    if (arg === "--help" || arg === "-h") {
+      console.log(usage);
+      return;
+    } else if (arg === "--json") {
+      asJson = true;
+    } else if (arg.startsWith("--output=")) {
+      const p = arg.slice("--output=".length).trim();
+      if (!p) {
+        console.error("Invalid --output: path cannot be empty.");
+        process.exit(1);
+      }
+      outputPath = p;
+    } else if (arg.startsWith("-")) {
+      console.error(`Unknown flag for replay compare: ${arg}`);
+      process.exit(1);
+    } else {
+      files.push(arg);
+    }
+  }
+
+  if (files.length !== 2) {
+    console.error(usage);
+    process.exit(1);
+  }
+
+  const [baselineFile, candidateFile] = files as [string, string];
+  const { readJournal, compareRuns, formatComparisonMarkdown } = await import("@helm/replay");
+
+  const baseRead = readJournal(resolve(baselineFile));
+  const candRead = readJournal(resolve(candidateFile));
+
+  for (const w of baseRead.warnings) {
+    console.error(`[warn:baseline] line ${w.line}: ${w.message}`);
+  }
+  for (const w of candRead.warnings) {
+    console.error(`[warn:candidate] line ${w.line}: ${w.message}`);
+  }
+
+  const comparison = compareRuns(baseRead.events, candRead.events);
+  const output = asJson
+    ? JSON.stringify(comparison, null, 2)
+    : formatComparisonMarkdown(comparison, {
+        baseline: basename(baselineFile),
+        candidate: basename(candidateFile),
+      });
+
+  if (outputPath) {
+    writeOutputFile(outputPath, output);
+    console.error(`Wrote comparison report to ${resolve(outputPath)}`);
+  } else {
+    console.log(output);
+  }
+}
+
 export async function runReplayCommand(args: string[]): Promise<void> {
+  if (args[0] === "compare") {
+    await runReplayCompare(args.slice(1));
+    return;
+  }
+
   let journalFile: string | undefined;
   let showStats = false;
   let showTimeline = false;
@@ -20,7 +97,8 @@ export async function runReplayCommand(args: string[]): Promise<void> {
   let filterRunId: string | undefined;
 
   const usage =
-    "Usage: helm replay <journal.jsonl> [--stats] [--timeline] [--json] [--export=md|html] [--output=<path>] [--filter=<type>] [--run-id=<id>]";
+    "Usage: helm replay <journal.jsonl> [--stats] [--timeline] [--json] [--export=md|html] [--output=<path>] [--filter=<type>] [--run-id=<id>]\n" +
+    "       helm replay compare <baseline.jsonl> <candidate.jsonl> [--json] [--output=<path>]";
 
   for (const arg of args) {
     if (arg === "--help" || arg === "-h") {
@@ -173,9 +251,17 @@ export async function runEvalCommand(args: string[]): Promise<void> {
   let asMarkdown = false;
   let outputPath: string | undefined;
   let concurrency: number | undefined;
+  let providerKind: ReplProviderKind | undefined;
+  let baseUrl: string | undefined;
+  let model: string | undefined;
+  let apiKey: string | undefined;
+  let maxTokens: number | undefined;
+  let promptCaching: boolean | undefined;
+  let reasoningEffort: ReasoningEffort | undefined;
+  let stream: boolean | undefined;
 
   const usage =
-    "Usage: helm eval <suite.json> [--json] [--markdown] [--output=<path>] [--concurrency=<n>]";
+    "Usage: helm eval <suite.json> [--json] [--markdown] [--output=<path>] [--concurrency=<n>] [--provider=<kind>] [--base-url=<url>] [--model=<name>] [--api-key=<key>] [--max-tokens=<n>] [--prompt-cache]";
 
   for (const arg of args) {
     if (arg === "--help" || arg === "-h") {
@@ -197,6 +283,45 @@ export async function runEvalCommand(args: string[]): Promise<void> {
         "--concurrency",
         arg.slice("--concurrency=".length),
       );
+    } else if (arg.startsWith("--provider=")) {
+      const p = arg.slice("--provider=".length);
+      if (!isProviderKind(p)) {
+        console.error(
+          `Invalid --provider: ${p}. Must be one of: ${VALID_PROVIDER_KINDS.join(", ")}.`,
+        );
+        process.exit(1);
+      }
+      providerKind = p;
+    } else if (arg.startsWith("--base-url=")) {
+      const val = arg.slice("--base-url=".length).trim();
+      if (!val) {
+        console.error("Invalid --base-url: value cannot be empty.");
+        process.exit(1);
+      }
+      baseUrl = val;
+    } else if (arg.startsWith("--model=")) {
+      model = arg.slice("--model=".length);
+    } else if (arg.startsWith("--api-key=")) {
+      apiKey = arg.slice("--api-key=".length);
+    } else if (arg.startsWith("--max-tokens=")) {
+      maxTokens = parsePositiveIntFlag("--max-tokens", arg.slice("--max-tokens=".length));
+    } else if (arg === "--prompt-cache") {
+      promptCaching = true;
+    } else if (arg === "--no-prompt-cache") {
+      promptCaching = false;
+    } else if (arg.startsWith("--reasoning-effort=")) {
+      const effort = arg.slice("--reasoning-effort=".length).trim();
+      if (!isReasoningEffort(effort)) {
+        console.error(
+          `Invalid --reasoning-effort: ${effort}. Must be one of: ${VALID_REASONING_EFFORTS.join(", ")}.`,
+        );
+        process.exit(1);
+      }
+      reasoningEffort = effort;
+    } else if (arg === "--no-stream") {
+      stream = false;
+    } else if (arg === "--stream") {
+      stream = true;
     } else if (arg.startsWith("-")) {
       console.error(`Unknown flag for eval: ${arg}`);
       process.exit(1);
@@ -224,9 +349,49 @@ export async function runEvalCommand(args: string[]): Promise<void> {
     process.exit(1);
   }
 
+  let defaultProvider: Awaited<ReturnType<typeof buildProvider>>["provider"] | undefined;
+  let providerFactory: ((evalCase: EvalCase) => Awaited<ReturnType<typeof buildProvider>>["provider"]) | undefined;
+
+  if (providerKind && providerKind !== "scripted") {
+    const built = await buildProvider({
+      providerKind,
+      model,
+      apiKey,
+      baseUrl,
+      maxTokens,
+      promptCaching,
+      reasoningEffort,
+      stream,
+      allowModuleFallback: false,
+    });
+    defaultProvider = built.provider;
+    if (concurrency && concurrency > 1) {
+      const mod = await import("@helm/provider-deepseek");
+      const presetKind = providerKind;
+      providerFactory = () =>
+        mod.createProviderFromPreset(presetKind, {
+          apiKey,
+          model,
+          baseURL: baseUrl,
+          maxTokens,
+          ...(promptCaching !== undefined ? { promptCaching } : {}),
+          ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+          ...(stream !== undefined ? { stream } : {}),
+        });
+    }
+  }
+
   const { EvalRunner, formatEvalMarkdown } = await import("@helm/eval");
   const runner = new EvalRunner();
-  const result = await runner.runSuite(cases, concurrency ? { concurrency } : undefined);
+  const suiteOpts = {
+    ...(concurrency ? { concurrency } : {}),
+    ...(defaultProvider ? { defaultProvider } : {}),
+    ...(providerFactory ? { providerFactory } : {}),
+  };
+  const result = await runner.runSuite(
+    cases,
+    Object.keys(suiteOpts).length > 0 ? suiteOpts : undefined,
+  );
 
   const output = asJson
     ? JSON.stringify(result, null, 2)

@@ -81,35 +81,120 @@ function destroyTransportStderr(transport: Transport | null): void {
   }
 }
 
-const closedTransports = new WeakSet<Transport>();
+const STDIO_CLOSE_GRACE_MS = 400;
+const PID_POLL_INTERVAL_MS = 25;
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    // EPERM indicates the process exists but cannot be signaled by this user
+    return code === "EPERM";
+  }
+}
+
+function unrefDelay(ms: number): { promise: Promise<void>; cancel: () => void } {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let resolveFn!: () => void;
+  const promise = new Promise<void>((resolve) => {
+    resolveFn = resolve;
+    timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+  return {
+    promise,
+    cancel: () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      resolveFn();
+    },
+  };
+}
+
+/**
+ * Terminate a child PID if it is still alive: sends SIGTERM, polls briefly up
+ * to `forceDelayMs`, and escalates to SIGKILL if the process does not exit.
+ * Safely ignores ESRCH/EPERM so cleanup never throws.
+ */
+async function terminatePidIfAlive(pid: number, forceDelayMs = 300): Promise<void> {
+  if (!isPidAlive(pid)) return;
+
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ESRCH" || code === "EPERM") return;
+  }
+
+  const deadline = Date.now() + Math.max(0, forceDelayMs);
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) return;
+    const waitMs = Math.min(PID_POLL_INTERVAL_MS, Math.max(1, deadline - Date.now()));
+    const d = unrefDelay(waitMs);
+    await d.promise;
+  }
+
+  if (!isPidAlive(pid)) return;
+
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ESRCH" || code === "EPERM") return;
+  }
+
+  // Brief reap poll so immediate post-close liveness checks observe ESRCH
+  const reapDeadline = Date.now() + 200;
+  while (Date.now() < reapDeadline) {
+    if (!isPidAlive(pid)) return;
+    const d = unrefDelay(PID_POLL_INTERVAL_MS);
+    await d.promise;
+  }
+}
+
+const closingTransports = new WeakMap<Transport, Promise<void>>();
 
 async function closeClientAndTransport(
   sdkClient: Client | null,
   transport: Transport | null,
 ): Promise<void> {
-  if (transport && closedTransports.has(transport)) {
-    return;
-  }
   if (transport) {
-    closedTransports.add(transport);
-  }
-  const closedViaClient = Boolean(sdkClient && transport && sdkClient.transport === transport);
-  let clientCloseFailed = false;
-  if (sdkClient) {
-    try {
-      await sdkClient.close();
-    } catch {
-      clientCloseFailed = true;
+    const existing = closingTransports.get(transport);
+    if (existing) {
+      return existing;
     }
   }
-  if (transport && (!closedViaClient || clientCloseFailed)) {
-    try {
-      await transport.close();
-    } catch {
-      // Best-effort cleanup
+
+  const closeTask = (async () => {
+    const closedViaClient = Boolean(sdkClient && transport && sdkClient.transport === transport);
+    let clientCloseFailed = false;
+    if (sdkClient) {
+      try {
+        await sdkClient.close();
+      } catch {
+        clientCloseFailed = true;
+      }
     }
+    if (transport && (!closedViaClient || clientCloseFailed)) {
+      try {
+        await transport.close();
+      } catch {
+        // Best-effort cleanup
+      }
+    }
+    destroyTransportStderr(transport);
+  })();
+
+  if (transport) {
+    closingTransports.set(transport, closeTask);
   }
-  destroyTransportStderr(transport);
+
+  return closeTask;
 }
 
 /**
@@ -238,6 +323,69 @@ export class McpClient {
       const stderr = transport.stderr as (NodeJS.EventEmitter & { resume?: () => void }) | null;
       stderr?.on("error", () => {});
       stderr?.resume?.();
+
+      // Wrap start/close so the spawned child PID is tracked and concurrent
+      // closes (including SDK's fire-and-forget `void this.close()` on connect
+      // timeout) coalesce onto a single bounded shutdown that terminates hung
+      // subprocesses instead of relying on the SDK's 2000ms unref'd timer.
+      const origStart = transport.start.bind(transport);
+      const origClose = transport.close.bind(transport);
+      let childPid: number | null = null;
+      let closeRequested = false;
+      let closePromise: Promise<void> | null = null;
+
+      transport.start = async () => {
+        const startPromise = origStart();
+        if (transport.pid !== null) {
+          childPid = transport.pid;
+        }
+        await startPromise;
+        if (transport.pid !== null) {
+          childPid = transport.pid;
+        }
+        if (closeRequested && childPid !== null) {
+          await terminatePidIfAlive(childPid).catch(() => {});
+        }
+      };
+
+      transport.close = () => {
+        if (closePromise) return closePromise;
+        closeRequested = true;
+        if (transport.pid !== null) {
+          childPid = transport.pid;
+        }
+        closePromise = (async () => {
+          let origDone = false;
+          const origPromise = Promise.resolve()
+            .then(() => origClose())
+            .catch(() => {})
+            .finally(() => {
+              origDone = true;
+            });
+
+          const grace = unrefDelay(STDIO_CLOSE_GRACE_MS);
+          try {
+            await Promise.race([origPromise, grace.promise]);
+          } finally {
+            grace.cancel();
+          }
+
+          if (childPid !== null && isPidAlive(childPid)) {
+            await terminatePidIfAlive(childPid).catch(() => {});
+          }
+
+          if (!origDone) {
+            const settle = unrefDelay(100);
+            try {
+              await Promise.race([origPromise, settle.promise]);
+            } finally {
+              settle.cancel();
+            }
+          }
+        })().catch(() => {});
+        return closePromise;
+      };
+
       return transport;
     });
   }

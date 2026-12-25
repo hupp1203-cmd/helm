@@ -297,10 +297,17 @@ describe("bash tool", () => {
 
   it("escalates to SIGKILL and destroys streams so SIGTERM-trapping commands and stdio-inheriting grandchildren never hang", async () => {
     const { dir, guard, safety } = setupWorkspace();
+    let stubbornPid: number | undefined;
     try {
+      const pidFile = path.join(dir, "stubborn.pid");
       fs.writeFileSync(
         path.join(dir, "stubborn.mjs"),
-        'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);\n',
+        [
+          'import { writeFileSync } from "node:fs";',
+          'process.on("SIGTERM", () => {});',
+          'writeFileSync("stubborn.pid", String(process.pid));',
+          'setInterval(() => {}, 1000);',
+        ].join("\n") + "\n",
       );
       fs.writeFileSync(
         path.join(dir, "grandchild.mjs"),
@@ -323,12 +330,31 @@ describe("bash tool", () => {
       const stubborn = JSON.parse(
         await tool.execute({
           command: "node stubborn.mjs",
-          timeout: 150,
+          timeout: 250,
         }),
       );
       expect(Date.now() - t0).toBeLessThan(3000);
       expect(stubborn.timedOut).toBe(true);
       expect(stubborn.killed).toBe(true);
+
+      // Verify the SIGTERM-trapping child process was actually killed via SIGKILL (no orphan leak)
+      stubbornPid = Number(fs.readFileSync(pidFile, "utf-8").trim());
+      expect(Number.isInteger(stubbornPid) && stubbornPid > 0).toBe(true);
+      const deadline = Date.now() + 500;
+      let isGone = false;
+      while (Date.now() < deadline) {
+        try {
+          process.kill(stubbornPid, 0);
+          await new Promise((r) => setTimeout(r, 20));
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === "ESRCH") {
+            isGone = true;
+            break;
+          }
+          throw err;
+        }
+      }
+      expect(isGone).toBe(true);
 
       // Detached grandchild inheriting stdio must not hang bash after timeout
       const t1 = Date.now();
@@ -342,6 +368,13 @@ describe("bash tool", () => {
       expect(grandchild.timedOut).toBe(true);
       expect(grandchild.killed).toBe(true);
     } finally {
+      if (stubbornPid !== undefined) {
+        try {
+          process.kill(stubbornPid, "SIGKILL");
+        } catch {
+          // already dead
+        }
+      }
       cleanup(dir);
     }
   });
@@ -427,6 +460,66 @@ describe("bash tool", () => {
       expect(await tr.execute("bash_kill", { taskId: "bg-nope" })).toContain("not found");
     } finally {
       await bgManager.killAll();
+      cleanup(dir);
+    }
+  });
+
+  it("streams decoded stdout and stderr chunks in real time via ToolExecutionContext.onOutput and stops once truncated", async () => {
+    const { dir, guard, safety } = setupWorkspace();
+    try {
+      fs.writeFileSync(
+        path.join(dir, "emit.mjs"),
+        [
+          'process.stdout.write("chunk-1\\n");',
+          'process.stderr.write("err-1\\n");',
+          'setTimeout(() => {',
+          '  process.stdout.write("chunk-2\\n");',
+          '}, 25);',
+        ].join("\n"),
+      );
+      fs.writeFileSync(
+        path.join(dir, "flood.mjs"),
+        'const block = "x".repeat(64 * 1024); for (let i = 0; i < 6; i++) process.stdout.write(block);\n',
+      );
+
+      const tool = createBashTool({ guard, safety, workspaceRoot: dir });
+      const seen: Array<{ stream: "stdout" | "stderr"; text: string }> = [];
+      const res = JSON.parse(
+        await tool.execute(
+          { command: "node emit.mjs" },
+          undefined,
+          { onOutput: (chunk) => seen.push(chunk) },
+        ),
+      );
+      expect(res.exitCode).toBe(0);
+      const streamedOut = seen
+        .filter((c) => c.stream === "stdout")
+        .map((c) => c.text)
+        .join("");
+      const streamedErr = seen
+        .filter((c) => c.stream === "stderr")
+        .map((c) => c.text)
+        .join("");
+      expect(streamedOut).toBe("chunk-1\nchunk-2\n");
+      expect(streamedErr).toBe("err-1\n");
+
+      // Truncated output stops forwarding to onOutput beyond 256KB
+      let floodChars = 0;
+      const floodRes = JSON.parse(
+        await tool.execute(
+          { command: "node flood.mjs" },
+          undefined,
+          {
+            onOutput: ({ stream, text }) => {
+              if (stream === "stdout") floodChars += text.length;
+            },
+          },
+        ),
+      );
+      expect(floodRes.exitCode).toBe(0);
+      expect(floodRes.stdout).toContain("[Output truncated — exceeded size limit]");
+      expect(floodChars).toBe(256 * 1024);
+    } finally {
       cleanup(dir);
     }
   });

@@ -222,4 +222,33 @@ describe("provider presets", () => {
     expect(seenCalls[1]?.headers["Authorization"]).toBe("Bearer cb-token");
     expect(seenCalls[1]?.headers["x-api-key"]).toBeUndefined();
   });
+
+  it("forwards promptCaching and responseFormat through createProviderFromPreset via ConfigurableProvider", () => {
+    const schemaFmt = {
+      type: "json_schema" as const,
+      name: "result",
+      schema: { type: "object", properties: { ok: { type: "boolean" } } },
+      strict: true,
+    };
+
+    const ant = createProviderFromPreset("anthropic", {
+      env: { ANTHROPIC_API_KEY: "sk-ant-1" },
+      promptCaching: true,
+      responseFormat: schemaFmt,
+    });
+    expect(ant.getPromptCaching?.()).toBe(true);
+    expect(ant.getResponseFormat?.()).toEqual(schemaFmt);
+    ant.setPromptCaching?.(false);
+    expect(ant.getPromptCaching?.()).toBe(false);
+    ant.setResponseFormat?.({ type: "json_object" });
+    expect(ant.getResponseFormat?.()).toEqual({ type: "json_object" });
+
+    const oai = createProviderFromPreset("openai", {
+      env: { OPENAI_API_KEY: "sk-oai-1" },
+      responseFormat: { type: "json_object" },
+    });
+    expect(oai.getResponseFormat?.()).toEqual({ type: "json_object" });
+    oai.setResponseFormat?.(undefined);
+    expect(oai.getResponseFormat?.()).toBeUndefined();
+  });
 });

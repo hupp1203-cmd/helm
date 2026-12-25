@@ -13,6 +13,7 @@ export const EXTRA_DIRECT_COMMANDS: MenuEntry[] = [
   { name: "/plan", description: "Toggle read-only plan mode (/plan [on|off])" },
   { name: "/bg", description: "Manage background shell tasks (/bg [list|output <id>|kill <id>|kill-all])" },
   { name: "/retry", description: "Roll back and re-run the last user prompt" },
+  { name: "/undo", description: "Undo the latest file edit checkpoint (code-only restore)" },
   { name: "/context", description: "Show token budget breakdown and usage bar" },
   { name: "/diff", description: "Show colorized git diff for workspace or a file (/diff [file])" },
   { name: "/tasks", description: "Show current session task checklist" },

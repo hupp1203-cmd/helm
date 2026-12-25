@@ -26,6 +26,8 @@ export function createStreamAndJournalController(opts: {
   getShowThinking: () => boolean;
   isTurnAborted: () => boolean;
   isJournalClosed: () => boolean;
+  isTTY?: boolean;
+  enableToolStream?: boolean;
 }): StreamAndJournalController {
   const {
     journal,
@@ -35,6 +37,8 @@ export function createStreamAndJournalController(opts: {
     getShowThinking,
     isTurnAborted,
     isJournalClosed,
+    isTTY = false,
+    enableToolStream = true,
   } = opts;
 
   let streamedTextThisTurn = false;
@@ -46,10 +50,40 @@ export function createStreamAndJournalController(opts: {
   // avoiding double-printing the final assistant reply (which renderAssistantCard renders once).
   let pendingNonStreamedText: string | null = null;
   let callSeq = 0;
+  const toolLineBuffers = new Map<string, string>();
   const pendingCalls = new Map<
     string,
     { name: string; args: Record<string, unknown>; startMs: number }
   >();
+
+  const emitToolStreamLine = (stream: "stdout" | "stderr", rawLine: string): void => {
+    const cleaned = sanitize(rawLine).replace(/\r/g, "").trimEnd();
+    if (!cleaned) return;
+    const clipped = cleaned.length > 160 ? cleaned.slice(0, 159) + "…" : cleaned;
+    const prefix = stream === "stderr" ? theme.warning("  │ ") : theme.dim("  │ ");
+    status.emit(prefix + (stream === "stderr" ? theme.warning(clipped) : theme.dim(clipped)));
+  };
+
+  const flushToolStreamBuffer = (toolCallId?: string): void => {
+    if (toolCallId) {
+      for (const stream of ["stdout", "stderr"] as const) {
+        const key = `${toolCallId}:${stream}`;
+        const rem = toolLineBuffers.get(key);
+        if (rem) {
+          emitToolStreamLine(stream, rem);
+          toolLineBuffers.delete(key);
+        }
+      }
+      return;
+    }
+    for (const [key, rem] of toolLineBuffers) {
+      if (rem) {
+        const stream = key.endsWith(":stderr") ? "stderr" : "stdout";
+        emitToolStreamLine(stream, rem);
+      }
+    }
+    toolLineBuffers.clear();
+  };
 
   const resetInnerTurnStreamState = (): void => {
     streamedTextThisTurn = false;
@@ -57,6 +91,7 @@ export function createStreamAndJournalController(opts: {
     streamingThinkingActive = false;
     thinkingCharsThisInnerTurn = 0;
     pendingNonStreamedText = null;
+    toolLineBuffers.clear();
     status.state.thinkingChars = 0;
   };
 
@@ -120,6 +155,20 @@ export function createStreamAndJournalController(opts: {
       pendingNonStreamedText = null;
       streamedTextEndedWithNewline = event.text.endsWith("\n");
       process.stdout.write(event.text);
+    } else if (event.type === "tool_output_delta") {
+      if (!isTTY || !enableToolStream) return;
+      const key = `${event.toolCallId}:${event.stream}`;
+      const combined = (toolLineBuffers.get(key) ?? "") + event.text;
+      const lines = combined.split("\n");
+      const tail = lines.pop() ?? "";
+      if (tail) {
+        toolLineBuffers.set(key, tail);
+      } else {
+        toolLineBuffers.delete(key);
+      }
+      for (const line of lines) {
+        emitToolStreamLine(event.stream, line);
+      }
     }
   });
 
@@ -159,6 +208,9 @@ export function createStreamAndJournalController(opts: {
       case "tool:result": {
         const toolName = String(e.toolName ?? "");
         const rawId = typeof e.toolCallId === "string" && e.toolCallId ? e.toolCallId : "";
+        if (isTTY && enableToolStream) {
+          flushToolStreamBuffer(rawId || undefined);
+        }
         let matchedKey = rawId && pendingCalls.has(rawId) ? rawId : "";
         if (!matchedKey) {
           const fallbackPrefix = `${String(e.runId ?? "")}_${toolName}`;
@@ -280,6 +332,7 @@ export function createStreamAndJournalController(opts: {
     },
     clearPendingCalls: () => {
       pendingCalls.clear();
+      toolLineBuffers.clear();
     },
     dispose: () => {
       unsubscribeStreaming?.();

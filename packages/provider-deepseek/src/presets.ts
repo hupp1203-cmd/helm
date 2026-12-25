@@ -1,4 +1,5 @@
 import type { Provider, StreamingBus } from "@helm/core";
+import type { ResponseFormatOption } from "./json-schema.js";
 import {
   OpenAICompatibleProvider,
   normalizeModelId,
@@ -20,6 +21,10 @@ export interface ConfigurableProvider extends Provider {
   getMaxTokens(): number;
   setMaxTokens(maxTokens: number): void;
   setStreamingBus(bus: StreamingBus | undefined): void;
+  getResponseFormat?(): ResponseFormatOption | undefined;
+  setResponseFormat?(format: ResponseFormatOption | undefined): void;
+  getPromptCaching?(): boolean;
+  setPromptCaching?(enabled: boolean): void;
 }
 
 export type ProviderPresetName =
@@ -273,6 +278,7 @@ export function createProviderFromPreset(
     // Shared options
     temperature,
     timeout,
+    responseFormat,
     onText,
     streamingBus,
     // OpenAI-only options
@@ -306,6 +312,7 @@ export function createProviderFromPreset(
       ...(resolved.defaultHeaders ? { defaultHeaders: resolved.defaultHeaders } : {}),
       ...(temperature !== undefined ? { temperature } : {}),
       ...(timeout !== undefined ? { timeout } : {}),
+      ...(responseFormat !== undefined ? { responseFormat } : {}),
       ...(onText ? { onText } : {}),
       ...(streamingBus ? { streamingBus } : {}),
       ...(anthropicVersion !== undefined ? { anthropicVersion } : {}),
@@ -324,6 +331,7 @@ export function createProviderFromPreset(
     ...(resolved.defaultHeaders ? { defaultHeaders: resolved.defaultHeaders } : {}),
     ...(temperature !== undefined ? { temperature } : {}),
     ...(timeout !== undefined ? { timeout } : {}),
+    ...(responseFormat !== undefined ? { responseFormat } : {}),
     ...(onText ? { onText } : {}),
     ...(streamingBus ? { streamingBus } : {}),
     ...(maxRetries !== undefined ? { maxRetries } : {}),

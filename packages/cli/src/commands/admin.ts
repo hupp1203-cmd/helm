@@ -3,27 +3,43 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { MemoryStore } from "@helm/memory";
-import { getHelmVersion, isPlainObject, loadSettings } from "../cli-config.js";
+import {
+  getHelmVersion,
+  isPlainObject,
+  loadSettings,
+  parseNonNegativeIntFlag,
+  parsePositiveNumberFlag,
+} from "../cli-config.js";
 import { SessionStore } from "../session-store.js";
 import { scaffoldWorkspace } from "../init.js";
 
 export function runSessionsCommand(args: string[]): void {
   let subcmd: string | undefined;
-  let targetId: string | undefined;
+  const positionalRest: string[] = [];
   let sessionsDir: string | undefined;
+  let workspaceRoot: string | undefined;
   let asJson = false;
   let exportFormat: "md" | "json" = "md";
+  let keep: number | undefined;
+  let olderThanDays: number | undefined;
+
+  const usage =
+    "Usage: helm sessions [list|show <id>|delete <id>|export <id> [--format=md|json]|search <query>|prune [--keep=<n>] [--older-than=<days>]] [--sessions-dir=<dir>] [--workspace=<dir>] [--json]";
 
   for (const arg of args) {
     if (arg === "--help" || arg === "-h") {
-      console.log(
-        "Usage: helm sessions [list|show <id>|delete <id>|export <id> [--format=md|json]] [--sessions-dir=<dir>] [--json]",
-      );
+      console.log(usage);
       return;
     } else if (arg === "--json") {
       asJson = true;
     } else if (arg.startsWith("--sessions-dir=")) {
       sessionsDir = arg.slice("--sessions-dir=".length);
+    } else if (arg.startsWith("--workspace=")) {
+      workspaceRoot = arg.slice("--workspace=".length);
+    } else if (arg.startsWith("--keep=")) {
+      keep = parseNonNegativeIntFlag("--keep", arg.slice("--keep=".length));
+    } else if (arg.startsWith("--older-than=")) {
+      olderThanDays = parsePositiveNumberFlag("--older-than", arg.slice("--older-than=".length));
     } else if (arg.startsWith("--format=")) {
       const f = arg.slice("--format=".length);
       if (f !== "md" && f !== "json") {
@@ -36,11 +52,8 @@ export function runSessionsCommand(args: string[]): void {
       process.exit(1);
     } else if (!subcmd) {
       subcmd = arg;
-    } else if (!targetId) {
-      targetId = arg;
     } else {
-      console.error(`Unexpected argument for sessions: ${arg}`);
-      process.exit(1);
+      positionalRest.push(arg);
     }
   }
 
@@ -48,7 +61,11 @@ export function runSessionsCommand(args: string[]): void {
   const action = subcmd ?? "list";
 
   if (action === "list") {
-    const entries = store.list();
+    if (positionalRest.length > 0) {
+      console.error(`Unexpected argument for sessions list: ${positionalRest[0]}`);
+      process.exit(1);
+    }
+    const entries = store.list({ workspaceRoot });
     if (asJson) {
       console.log(JSON.stringify(entries, null, 2));
       return;
@@ -66,6 +83,55 @@ export function runSessionsCommand(args: string[]): void {
     return;
   }
 
+  if (action === "search") {
+    const query = positionalRest.join(" ").trim();
+    if (!query) {
+      console.error("Usage: helm sessions search <query> [--sessions-dir=<dir>] [--json]");
+      process.exit(1);
+    }
+    const entries = store.search(query, { workspaceRoot });
+    if (asJson) {
+      console.log(JSON.stringify(entries, null, 2));
+      return;
+    }
+    if (entries.length === 0) {
+      console.log(`No sessions matching "${query}".`);
+      return;
+    }
+    console.log(`Matching sessions (${entries.length}):`);
+    for (const e of entries) {
+      console.log(
+        `  ${e.id}  ${e.turnCount} turn(s)  $${e.costUsd.toFixed(6)}  ${e.title}  (${e.updatedAt})`,
+      );
+    }
+    return;
+  }
+
+  if (action === "prune") {
+    if (positionalRest.length > 0) {
+      console.error(`Unexpected argument for sessions prune: ${positionalRest[0]}`);
+      process.exit(1);
+    }
+    if (keep === undefined && olderThanDays === undefined) {
+      console.error("Usage: helm sessions prune [--keep=<n>] [--older-than=<days>]");
+      process.exit(1);
+    }
+    const result = store.prune({ keep, olderThanDays, workspaceRoot });
+    if (asJson) {
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
+    console.log(
+      `Pruned ${result.removed.length} session(s); ${result.kept} session(s) remaining.`,
+    );
+    return;
+  }
+
+  if (positionalRest.length > 1) {
+    console.error(`Unexpected argument for sessions: ${positionalRest[1]}`);
+    process.exit(1);
+  }
+  const targetId = positionalRest[0];
   if (!targetId) {
     console.error(`Usage: helm sessions ${action} <id>`);
     process.exit(1);

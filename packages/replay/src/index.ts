@@ -1421,6 +1421,296 @@ export function formatHtmlReport(events: RunEvent[]): string {
 </html>`;
 }
 
+// ── A/B Run Comparison ────────────────────────────────────────────────────
+
+export interface MetricDelta {
+  baseline: number | null;
+  candidate: number | null;
+  /** Candidate minus baseline (`null` when either side is `null`). */
+  delta: number | null;
+  /** Percentage change `((candidate - baseline) / baseline) * 100`, or `null` when baseline is `0` or either side is `null`. */
+  pctChange: number | null;
+}
+
+export interface ToolComparisonEntry {
+  toolName: string;
+  baselineCount: number;
+  candidateCount: number;
+  countDelta: number;
+  countPctChange: number | null;
+  baselineErrorCount: number;
+  candidateErrorCount: number;
+  errorCountDelta: number;
+  baselineAvgMs: number;
+  candidateAvgMs: number;
+  avgMsDelta: number;
+  avgMsPctChange: number | null;
+}
+
+export interface RunComparisonSide {
+  runId: string | null;
+  summary: RunSummary;
+  cacheHitRate: number;
+  toolMetrics: Record<string, ToolLatencyStats>;
+}
+
+export interface RunComparison {
+  baseline: RunComparisonSide;
+  candidate: RunComparisonSide;
+  deltas: {
+    turns: MetricDelta;
+    durationMs: MetricDelta;
+    exitCode: { baseline: number | null; candidate: number | null; changed: boolean };
+    errorCount: MetricDelta;
+    retryAttemptCount: MetricDelta;
+    totalInputTokens: MetricDelta;
+    totalCachedTokens: MetricDelta;
+    totalOutputTokens: MetricDelta;
+    totalReasoningTokens: MetricDelta;
+    cacheHitRate: MetricDelta;
+    totalCostUsd: MetricDelta;
+  };
+  tools: Record<string, ToolComparisonEntry>;
+}
+
+function roundTo(value: number, decimals: number): number {
+  const factor = 10 ** decimals;
+  return Math.round(value * factor) / factor;
+}
+
+function computeCacheHitRate(summary: RunSummary): number {
+  const inTok = summary.totalInputTokens ?? 0;
+  const cachedTok = summary.totalCachedTokens ?? 0;
+  if (inTok <= 0 || cachedTok <= 0) return 0;
+  return roundTo(Math.min(1, Math.max(0, cachedTok / inTok)), 6);
+}
+
+function computeMetricDelta(
+  baseline: number | null,
+  candidate: number | null,
+  decimals = 6,
+): MetricDelta {
+  if (baseline === null || candidate === null) {
+    return { baseline, candidate, delta: null, pctChange: null };
+  }
+  const b = roundTo(baseline, decimals);
+  const c = roundTo(candidate, decimals);
+  const delta = roundTo(candidate - baseline, decimals);
+  const pctChange =
+    baseline === 0 ? null : roundTo(((candidate - baseline) / baseline) * 100, 2);
+  return { baseline: b, candidate: c, delta, pctChange };
+}
+
+/**
+ * Compare two journal event streams (baseline vs candidate) across run metrics,
+ * token/cache/cost totals, and per-tool call counts, errors, and average latencies.
+ */
+export function compareRuns(
+  baselineEvents: RunEvent[],
+  candidateEvents: RunEvent[],
+): RunComparison {
+  const baseSummary = computeStats(baselineEvents);
+  const candSummary = computeStats(candidateEvents);
+  const baseTools = computeToolMetrics(baselineEvents);
+  const candTools = computeToolMetrics(candidateEvents);
+  const baseHitRate = computeCacheHitRate(baseSummary);
+  const candHitRate = computeCacheHitRate(candSummary);
+
+  const allToolNames = Array.from(
+    new Set([...Object.keys(baseTools), ...Object.keys(candTools)]),
+  ).sort((a, b) => a.localeCompare(b));
+
+  const tools: Record<string, ToolComparisonEntry> = {};
+  for (const toolName of allToolNames) {
+    const b = baseTools[toolName];
+    const c = candTools[toolName];
+    const baselineCount = b?.count ?? 0;
+    const candidateCount = c?.count ?? 0;
+    const countDelta = candidateCount - baselineCount;
+    const countPctChange =
+      baselineCount === 0 ? null : roundTo((countDelta / baselineCount) * 100, 2);
+
+    const baselineErrorCount = b?.errorCount ?? 0;
+    const candidateErrorCount = c?.errorCount ?? 0;
+    const errorCountDelta = candidateErrorCount - baselineErrorCount;
+
+    const baselineAvgMs = b?.avgMs ?? 0;
+    const candidateAvgMs = c?.avgMs ?? 0;
+    const avgMsDelta = roundMs(candidateAvgMs - baselineAvgMs);
+    const avgMsPctChange =
+      baselineAvgMs === 0 ? null : roundTo((avgMsDelta / baselineAvgMs) * 100, 2);
+
+    tools[toolName] = {
+      toolName,
+      baselineCount,
+      candidateCount,
+      countDelta,
+      countPctChange,
+      baselineErrorCount,
+      candidateErrorCount,
+      errorCountDelta,
+      baselineAvgMs,
+      candidateAvgMs,
+      avgMsDelta,
+      avgMsPctChange,
+    };
+  }
+
+  return {
+    baseline: {
+      runId: findRootRunId(baselineEvents),
+      summary: baseSummary,
+      cacheHitRate: baseHitRate,
+      toolMetrics: baseTools,
+    },
+    candidate: {
+      runId: findRootRunId(candidateEvents),
+      summary: candSummary,
+      cacheHitRate: candHitRate,
+      toolMetrics: candTools,
+    },
+    deltas: {
+      turns: computeMetricDelta(baseSummary.turnCount, candSummary.turnCount, 0),
+      durationMs: computeMetricDelta(baseSummary.durationMs, candSummary.durationMs, 2),
+      exitCode: {
+        baseline: baseSummary.exitCode,
+        candidate: candSummary.exitCode,
+        changed: baseSummary.exitCode !== candSummary.exitCode,
+      },
+      errorCount: computeMetricDelta(baseSummary.errorCount, candSummary.errorCount, 0),
+      retryAttemptCount: computeMetricDelta(
+        baseSummary.retryAttemptCount,
+        candSummary.retryAttemptCount,
+        0,
+      ),
+      totalInputTokens: computeMetricDelta(
+        baseSummary.totalInputTokens ?? 0,
+        candSummary.totalInputTokens ?? 0,
+        0,
+      ),
+      totalCachedTokens: computeMetricDelta(
+        baseSummary.totalCachedTokens ?? 0,
+        candSummary.totalCachedTokens ?? 0,
+        0,
+      ),
+      totalOutputTokens: computeMetricDelta(
+        baseSummary.totalOutputTokens ?? 0,
+        candSummary.totalOutputTokens ?? 0,
+        0,
+      ),
+      totalReasoningTokens: computeMetricDelta(
+        baseSummary.totalReasoningTokens ?? 0,
+        candSummary.totalReasoningTokens ?? 0,
+        0,
+      ),
+      cacheHitRate: computeMetricDelta(baseHitRate, candHitRate, 6),
+      totalCostUsd: computeMetricDelta(
+        baseSummary.totalCostUsd ?? 0,
+        candSummary.totalCostUsd ?? 0,
+        6,
+      ),
+    },
+    tools,
+  };
+}
+
+function formatSignedInt(delta: number | null): string {
+  if (delta === null) return "N/A";
+  if (delta === 0) return "0";
+  return delta > 0 ? `+${formatInt(delta)}` : `-${formatInt(Math.abs(delta))}`;
+}
+
+function formatSignedMs(delta: number | null): string {
+  if (delta === null) return "N/A";
+  if (delta === 0) return "0ms";
+  const sign = delta > 0 ? "+" : "-";
+  return `${sign}${formatMs(Math.abs(delta))}`;
+}
+
+function formatSignedUsd(delta: number | null): string {
+  if (delta === null) return "N/A";
+  if (delta === 0) return "$0.000000";
+  const sign = delta > 0 ? "+" : "-";
+  return `${sign}$${Math.abs(delta).toFixed(6)}`;
+}
+
+function formatSignedPct(pct: number | null): string {
+  if (pct === null) return "N/A";
+  if (pct === 0) return "0.0%";
+  const sign = pct > 0 ? "+" : "-";
+  return `${sign}${Math.abs(pct).toFixed(1)}%`;
+}
+
+function formatPctPoints(delta: number | null): string {
+  if (delta === null) return "N/A";
+  const pp = roundTo(delta * 100, 1);
+  if (pp === 0) return "0.0pp";
+  const sign = pp > 0 ? "+" : "-";
+  return `${sign}${Math.abs(pp).toFixed(1)}pp`;
+}
+
+/**
+ * Render a structured Markdown A/B comparison report table for two runs.
+ */
+export function formatComparisonMarkdown(
+  comparison: RunComparison,
+  labels?: { baseline?: string; candidate?: string },
+): string {
+  const baseLabel = escapeMarkdownCell(
+    labels?.baseline ?? comparison.baseline.runId ?? "Baseline",
+  );
+  const candLabel = escapeMarkdownCell(
+    labels?.candidate ?? comparison.candidate.runId ?? "Candidate",
+  );
+  const d = comparison.deltas;
+
+  const lines: string[] = [
+    "# Helm Run Comparison",
+    "",
+    `Comparing **${baseLabel}** (baseline) vs **${candLabel}** (candidate).`,
+    "",
+    "## Summary Comparison",
+    "",
+    `| Metric | ${baseLabel} | ${candLabel} | Delta | % Change |`,
+    "| --- | ---: | ---: | ---: | ---: |",
+    `| Turns | ${formatInt(d.turns.baseline ?? 0)} | ${formatInt(d.turns.candidate ?? 0)} | ${formatSignedInt(d.turns.delta)} | ${formatSignedPct(d.turns.pctChange)} |`,
+    `| Duration | ${d.durationMs.baseline !== null ? formatMs(d.durationMs.baseline) : "N/A"} | ${d.durationMs.candidate !== null ? formatMs(d.durationMs.candidate) : "N/A"} | ${formatSignedMs(d.durationMs.delta)} | ${formatSignedPct(d.durationMs.pctChange)} |`,
+    `| Exit Code | ${d.exitCode.baseline !== null ? String(d.exitCode.baseline) : "N/A"} | ${d.exitCode.candidate !== null ? String(d.exitCode.candidate) : "N/A"} | ${d.exitCode.changed ? "changed" : "unchanged"} | - |`,
+    `| Errors | ${formatInt(d.errorCount.baseline ?? 0)} | ${formatInt(d.errorCount.candidate ?? 0)} | ${formatSignedInt(d.errorCount.delta)} | ${formatSignedPct(d.errorCount.pctChange)} |`,
+    `| Retries | ${formatInt(d.retryAttemptCount.baseline ?? 0)} | ${formatInt(d.retryAttemptCount.candidate ?? 0)} | ${formatSignedInt(d.retryAttemptCount.delta)} | ${formatSignedPct(d.retryAttemptCount.pctChange)} |`,
+    `| Input Tokens | ${formatInt(d.totalInputTokens.baseline ?? 0)} | ${formatInt(d.totalInputTokens.candidate ?? 0)} | ${formatSignedInt(d.totalInputTokens.delta)} | ${formatSignedPct(d.totalInputTokens.pctChange)} |`,
+    `| Cached Tokens | ${formatInt(d.totalCachedTokens.baseline ?? 0)} | ${formatInt(d.totalCachedTokens.candidate ?? 0)} | ${formatSignedInt(d.totalCachedTokens.delta)} | ${formatSignedPct(d.totalCachedTokens.pctChange)} |`,
+    `| Cache Hit Rate | ${((d.cacheHitRate.baseline ?? 0) * 100).toFixed(1)}% | ${((d.cacheHitRate.candidate ?? 0) * 100).toFixed(1)}% | ${formatPctPoints(d.cacheHitRate.delta)} | ${formatSignedPct(d.cacheHitRate.pctChange)} |`,
+    `| Output Tokens | ${formatInt(d.totalOutputTokens.baseline ?? 0)} | ${formatInt(d.totalOutputTokens.candidate ?? 0)} | ${formatSignedInt(d.totalOutputTokens.delta)} | ${formatSignedPct(d.totalOutputTokens.pctChange)} |`,
+    `| Reasoning Tokens | ${formatInt(d.totalReasoningTokens.baseline ?? 0)} | ${formatInt(d.totalReasoningTokens.candidate ?? 0)} | ${formatSignedInt(d.totalReasoningTokens.delta)} | ${formatSignedPct(d.totalReasoningTokens.pctChange)} |`,
+    `| Cost | $${(d.totalCostUsd.baseline ?? 0).toFixed(6)} | $${(d.totalCostUsd.candidate ?? 0).toFixed(6)} | ${formatSignedUsd(d.totalCostUsd.delta)} | ${formatSignedPct(d.totalCostUsd.pctChange)} |`,
+    "",
+    "## Tool Comparison",
+    "",
+  ];
+
+  const toolEntries = Object.values(comparison.tools);
+  if (toolEntries.length === 0) {
+    lines.push("_No tool calls recorded in either run._");
+  } else {
+    lines.push(
+      `| Tool | ${baseLabel} Calls | ${candLabel} Calls | Call Delta | ${baseLabel} Avg | ${candLabel} Avg | Avg Delta |`,
+    );
+    lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: |");
+    for (const t of toolEntries) {
+      const countPct =
+        t.countPctChange !== null ? ` (${formatSignedPct(t.countPctChange)})` : "";
+      const avgPct =
+        t.avgMsPctChange !== null ? ` (${formatSignedPct(t.avgMsPctChange)})` : "";
+      lines.push(
+        `| \`${escapeMarkdownCell(t.toolName)}\` | ${formatInt(t.baselineCount)} | ${formatInt(t.candidateCount)} | ${formatSignedInt(t.countDelta)}${countPct} | ${formatMs(t.baselineAvgMs)} | ${formatMs(t.candidateAvgMs)} | ${formatSignedMs(t.avgMsDelta)}${avgPct} |`,
+      );
+    }
+  }
+
+  return lines.join("\n");
+}
+
 // ── ReadError ─────────────────────────────────────────────────────────────
 
 export class ReadError extends Error {

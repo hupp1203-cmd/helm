@@ -1,9 +1,21 @@
 // packages/usage/src/storage.ts
 
-import { appendFileSync, readFileSync, readdirSync, mkdirSync, existsSync } from "node:fs";
+import {
+  appendFileSync,
+  readFileSync,
+  readdirSync,
+  mkdirSync,
+  existsSync,
+  writeFileSync,
+  renameSync,
+  unlinkSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { UsageRecord, UsageStats } from "./types.js";
+import type { UsageRecord, UsageStats, PeriodStats } from "./types.js";
+
+const DAILY_FILE_RE = /^(\d{4}-\d{2}-\d{2})\.jsonl$/;
+const MS_PER_DAY = 86_400_000;
 
 /**
  * Usage storage — writes usage records to JSONL files.
@@ -123,12 +135,29 @@ export class UsageStorage {
   }
 
   /** Get daily stats for today (UTC). */
-  getDailyStats(): UsageStats {
+  getDailyStats(): PeriodStats {
     return this.aggregate(this.loadToday());
   }
 
+  /** Get rolling 7-day stats (today and the preceding 6 UTC days). */
+  getWeeklyStats(): PeriodStats {
+    const now = new Date();
+    const allRecords: UsageRecord[] = [];
+    for (let i = 6; i >= 0; i--) {
+      const d = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - i),
+      );
+      const dateStr = d.toISOString().slice(0, 10);
+      const records = this.loadDay(dateStr);
+      for (const r of records) {
+        allRecords.push(r);
+      }
+    }
+    return this.aggregate(allRecords);
+  }
+
   /** Get monthly stats (all records for current UTC month, sorted by filename). */
-  getMonthlyStats(): UsageStats {
+  getMonthlyStats(): PeriodStats {
     const now = new Date();
     const year = now.getUTCFullYear();
     const month = String(now.getUTCMonth() + 1).padStart(2, "0");
@@ -149,5 +178,80 @@ export class UsageStorage {
     } catch {
       return this.aggregate([]);
     }
+  }
+
+  /**
+   * Remove usage records older than `days` days from storage using atomic
+   * temp-file + rename rewrites (and deleting empty day files).
+   * Returns the total number of records removed.
+   */
+  pruneOlderThan(days: number): number {
+    if (typeof days !== "number" || !Number.isFinite(days) || days < 0) {
+      return 0;
+    }
+
+    const cutoffMs = Date.now() - days * MS_PER_DAY;
+    let totalRemoved = 0;
+
+    let files: string[];
+    try {
+      files = readdirSync(this.dir).sort();
+    } catch {
+      return 0;
+    }
+
+    for (const file of files) {
+      const match = DAILY_FILE_RE.exec(file);
+      if (!match) continue;
+      const dateStr = match[1]!;
+      const filePath = join(this.dir, file);
+      const records = this.loadDay(dateStr);
+      if (records.length === 0) continue;
+
+      const fallbackMs = Date.parse(`${dateStr}T23:59:59.999Z`);
+      const kept: UsageRecord[] = [];
+      let removedInFile = 0;
+
+      for (const rec of records) {
+        const parsedMs = Date.parse(rec.timestamp);
+        const recMs = Number.isFinite(parsedMs) ? parsedMs : fallbackMs;
+        if (Number.isFinite(recMs) && recMs < cutoffMs) {
+          removedInFile += 1;
+        } else {
+          kept.push(rec);
+        }
+      }
+
+      if (removedInFile === 0) continue;
+
+      if (kept.length === 0) {
+        try {
+          unlinkSync(filePath);
+          totalRemoved += removedInFile;
+        } catch {
+          // Non-fatal
+        }
+        continue;
+      }
+
+      const tmpPath = join(
+        this.dir,
+        `.${file}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`,
+      );
+      try {
+        const content = kept.map((r) => JSON.stringify(r)).join("\n") + "\n";
+        writeFileSync(tmpPath, content, "utf-8");
+        renameSync(tmpPath, filePath);
+        totalRemoved += removedInFile;
+      } catch {
+        try {
+          unlinkSync(tmpPath);
+        } catch {
+          // Ignore cleanup failure
+        }
+      }
+    }
+
+    return totalRemoved;
   }
 }

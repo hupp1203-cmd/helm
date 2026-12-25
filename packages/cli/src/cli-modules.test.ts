@@ -1,9 +1,9 @@
 import { describe, it, expect, vi } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { JsonlJournal, StreamingBus } from "@helm/core";
-import { WorkspaceGuard } from "@helm/runtime";
+import { JsonlJournal, RiskLevel, StreamingBus } from "@helm/core";
+import { PermissionRuntime, WorkspaceGuard } from "@helm/runtime";
 import { buildTheme } from "./theme.js";
 import { renderStatusBar } from "./status-bar.js";
 import { argsPreview, formatToolSummary } from "./transcript.js";
@@ -24,6 +24,14 @@ import {
 } from "./repl-ui.js";
 import { extractApplyPatchPaths } from "./repl-turn.js";
 import { createStreamAndJournalController } from "./repl-journal.js";
+import { buildPreApprovalDiff, createApprovalHandler } from "./repl-approval.js";
+import {
+  MultilineContinuationBuffer,
+  completeAtPath,
+  completeSlashInput,
+} from "./repl-input.js";
+import { TurnStateMachine } from "./state-machine.js";
+import { SessionStore } from "./session-store.js";
 
 describe("CLI modular unit tests", () => {
   it("resolves package version, presets, READ_ONLY_BUILTINS, and model annotations", () => {
@@ -39,6 +47,13 @@ describe("CLI modular unit tests", () => {
     expect(READ_ONLY_BUILTINS.has("bash_output")).toBe(true);
     expect(READ_ONLY_BUILTINS.has("bash_kill")).toBe(false);
     expect(READ_ONLY_BUILTINS.has("apply_patch")).toBe(false);
+    // Git write tools must NEVER be auto-allowed in READ_ONLY_BUILTINS
+    expect(READ_ONLY_BUILTINS.has("git_status")).toBe(true);
+    expect(READ_ONLY_BUILTINS.has("git_diff")).toBe(true);
+    expect(READ_ONLY_BUILTINS.has("git_log")).toBe(true);
+    expect(READ_ONLY_BUILTINS.has("git_branch")).toBe(false);
+    expect(READ_ONLY_BUILTINS.has("git_stage")).toBe(false);
+    expect(READ_ONLY_BUILTINS.has("git_commit")).toBe(false);
 
     expect(parseModelAnnotation("hy4-flash[1m]")).toEqual({
       model: "hy4-flash",
@@ -86,11 +101,13 @@ describe("CLI modular unit tests", () => {
     }
   });
 
-  it("parseReplArgs parses Sprint 2 flags and settings defaults cleanly", () => {
+  it("parseReplArgs parses Sprint 2 & Sprint 3 flags and settings defaults cleanly", () => {
     const parsed = parseReplArgs(
       [
         "--provider=cloudbase-anthropic",
         "--fallback-provider=anthropic",
+        "--prompt-cache",
+        "--no-tool-stream",
         "--reasoning-effort=high",
         "--no-stream",
         "--tool-timeout=4500",
@@ -101,18 +118,24 @@ describe("CLI modular unit tests", () => {
     expect(parsed.providerKind).toBe("cloudbase-anthropic");
     expect(parsed.fallbackProvider).toBe("anthropic");
     expect(parsed.model).toBe("hy4-flash[1m]");
+    expect(parsed.promptCaching).toBe(true);
+    expect(parsed.noToolStream).toBe(true);
     expect(parsed.reasoningEffort).toBe("high");
     expect(parsed.stream).toBe(false);
     expect(parsed.toolTimeoutMs).toBe(4500);
     expect(parsed.retries).toBe(0);
 
-    const fromSettings = parseReplArgs([], {
+    const fromSettings = parseReplArgs(["--no-prompt-cache"], {
       provider: "anthropic",
+      promptCaching: true,
+      noToolStream: true,
       reasoningEffort: "low",
       stream: false,
       toolTimeoutMs: 7500,
     });
     expect(fromSettings.providerKind).toBe("anthropic");
+    expect(fromSettings.promptCaching).toBe(false);
+    expect(fromSettings.noToolStream).toBe(true);
     expect(fromSettings.reasoningEffort).toBe("low");
     expect(fromSettings.stream).toBe(false);
     expect(fromSettings.toolTimeoutMs).toBe(7500);
@@ -120,7 +143,7 @@ describe("CLI modular unit tests", () => {
 
   it("visLen/padVis/truncVis handle CJK, emoji, SGR colors, and OSC hyperlinks accurately", () => {
     const osc = "\x1b]8;;https://example.com\x07你好\x1b]8;;\x07";
-    expect(visLen(osc)).toBe(4); // 2 CJK chars = 4 columns
+    expect(visLen(osc)).toBe(4);
     expect(visLen("\x1b[32m🚀Hi\x1b[0m")).toBe(4);
     expect(visLen(padVis("你好", 6))).toBe(6);
 
@@ -171,8 +194,11 @@ describe("CLI modular unit tests", () => {
     expect(bar85).toContain("3bg");
   });
 
-  it("formats argsPreview and summaries for Sprint 2 tools (bg bash, bash_output, bash_kill, apply_patch, grep filesOnly)", () => {
+  it("formats argsPreview and summaries for Sprint 2 & Sprint 3 tools (bg bash, apply_patch, git_branch/stage/commit)", () => {
     expect(argsPreview({ taskId: "bg-1", tailLines: 20 })).toBe("(bg-1)");
+    expect(argsPreview({ action: "create", name: "feat/x" })).toBe("(feat/x)");
+    expect(argsPreview({ paths: ["a.ts", "b.ts"] })).toBe('(["a.ts","b.ts"])');
+    expect(argsPreview({ message: "feat: ship it" })).toBe("(feat: ship it)");
     expect(
       argsPreview({
         patch: "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-old\n+new\n--- a/src/b.ts\n+++ b/src/b.ts\n@@ -1 +1 @@\n-1\n+2\n",
@@ -213,6 +239,37 @@ describe("CLI modular unit tests", () => {
         }),
       ),
     ).toBe("2 files patched: a.ts +2/-1, b.ts (new +5)");
+
+    expect(
+      formatToolSummary(
+        "git_branch",
+        JSON.stringify({ action: "list", current: "main", branches: ["main", "feat/x"] }),
+      ),
+    ).toBe("2 branches (current: main)");
+    expect(
+      formatToolSummary(
+        "git_branch",
+        JSON.stringify({ action: "create", branch: "feat/x", created: true }),
+      ),
+    ).toBe("created branch feat/x");
+    expect(
+      formatToolSummary(
+        "git_branch",
+        JSON.stringify({ action: "checkout", branch: "feat/x", checkedOut: true }),
+      ),
+    ).toBe("checked out feat/x");
+    expect(
+      formatToolSummary(
+        "git_stage",
+        JSON.stringify({ staged: ["src/a.ts", "src/b.ts"] }),
+      ),
+    ).toBe("staged 2 files (src/a.ts, …)");
+    expect(
+      formatToolSummary(
+        "git_commit",
+        JSON.stringify({ committed: true, shortHash: "abc1234", message: "feat: test", files: ["a.ts"] }),
+      ),
+    ).toBe('committed abc1234 "feat: test" (1 file)');
 
     expect(
       formatToolSummary(
@@ -258,7 +315,149 @@ describe("CLI modular unit tests", () => {
     }
   });
 
-  it("stream-journal deduplicates non-streaming final assistant:text while flushing intermediate narration before tool:call", async () => {
+  it("buildPreApprovalDiff & createApprovalHandler preview diffs for write/edit/multi_edit/apply_patch and handle [y/N/a/d]", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "helm-approval-"));
+    try {
+      const guard = new WorkspaceGuard(dir);
+      writeFileSync(join(dir, "app.ts"), "const x = 1;\nconst y = 2;\n", "utf-8");
+
+      const editDiff = buildPreApprovalDiff(
+        "edit",
+        { filePath: "app.ts", oldString: "const x = 1;", newString: "const x = '$& $$';" },
+        guard,
+        dir,
+      );
+      expect(editDiff).toContain("-const x = 1;");
+      expect(editDiff).toContain("+const x = '$& $$';");
+
+      const multiDiff = buildPreApprovalDiff(
+        "multi_edit",
+        {
+          filePath: "app.ts",
+          edits: [
+            { oldString: "const x = 1;", newString: "const x = '$$10';" },
+            { oldString: "const y = 2;", newString: "const y = '$&20';" },
+          ],
+        },
+        guard,
+        dir,
+      );
+      expect(multiDiff).toContain("+const x = '$$10';");
+      expect(multiDiff).toContain("+const y = '$&20';");
+
+      const writeNewDiff = buildPreApprovalDiff(
+        "write",
+        { filePath: "new.ts", content: "export const ok = true;\n" },
+        guard,
+        dir,
+      );
+      expect(writeNewDiff).toContain("+export const ok = true;");
+
+      const patchDiff = buildPreApprovalDiff(
+        "apply_patch",
+        { patch: "--- a/app.ts\n+++ b/app.ts\n@@ -1 +1 @@\n-const x = 1;\n+const x = 9;" },
+        guard,
+        dir,
+      );
+      expect(patchDiff).toContain("+const x = 9;");
+
+      // Outside workspace returns null safely
+      expect(buildPreApprovalDiff("write", { filePath: "../../evil.txt", content: "x" }, guard, dir)).toBeNull();
+
+      // Interactive [d] -> full diff -> [a] -> allow for session
+      const promptsSeen: string[] = [];
+      const answers = ["d", "a"];
+      const permRuntime = new PermissionRuntime();
+      const sm = new TurnStateMachine();
+      sm.send("sending");
+      sm.send("running");
+      const status = createStatusController();
+      const handler = createApprovalHandler({
+        isTTY: true,
+        isClosing: () => false,
+        status,
+        sm,
+        permissionRuntime: permRuntime,
+        workspaceGuard: guard,
+        workspaceRoot: dir,
+        getActiveTurnController: () => null,
+        setPendingApproval: () => {},
+        promptUser: async (promptText) => {
+          promptsSeen.push(promptText);
+          return answers.shift() ?? "n";
+        },
+      });
+
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      try {
+        const approved = await handler({
+          toolName: "edit",
+          args: { filePath: "app.ts", oldString: "const x = 1;", newString: "const x = 42;" },
+          riskLevel: RiskLevel.MEDIUM,
+          reason: "File edit requires approval",
+        });
+        expect(approved).toBe(true);
+        expect(promptsSeen[0]).toContain("[y/N/a(lways)/d(iff)]");
+        expect(promptsSeen[1]).toContain("[y/N/a(lways)]");
+        expect(permRuntime.check("edit", {}).allowed).toBe(true);
+      } finally {
+        logSpy.mockRestore();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("completeAtPath, completeSlashInput, and MultilineContinuationBuffer work cleanly", () => {
+    const dir = mkdtempSync(join(tmpdir(), "helm-tab-complete-"));
+    try {
+      mkdirSync(join(dir, "src"), { recursive: true });
+      mkdirSync(join(dir, ".git"), { recursive: true });
+      writeFileSync(join(dir, ".gitignore"), "ignored.log\n", "utf-8");
+      writeFileSync(join(dir, "src", "alpha.ts"), "export const a = 1;\n", "utf-8");
+      writeFileSync(join(dir, "src", "alpine.ts"), "export const b = 2;\n", "utf-8");
+      writeFileSync(join(dir, "ignored.log"), "secret\n", "utf-8");
+      const guard = new WorkspaceGuard(dir);
+
+      // @path directory completion
+      const dirRes = completeAtPath("check @sr", 9, dir, guard);
+      expect(dirRes.replacementLine).toBe("check @src/");
+
+      // @path LCP completion inside directory
+      const lcpRes = completeAtPath("read @src/al", 12, dir, guard);
+      expect(lcpRes.matches).toEqual(["src/alpha.ts", "src/alpine.ts"]);
+      expect(lcpRes.replacementLine).toBe("read @src/alp");
+
+      // .gitignore respected & traversal blocked
+      expect(completeAtPath("@ign", 4, dir, guard).matches).toEqual([]);
+      expect(completeAtPath("@../../etc", 10, dir, guard).matches).toEqual([]);
+
+      // Slash subcommand completion
+      expect(completeSlashInput("/theme d", ["/theme", "/plan"]).replacementLine).toBe("/theme dark");
+      expect(completeSlashInput("/mode auto-a", ["/mode"]).replacementLine).toBe("/mode auto-approve");
+      expect(completeSlashInput("/bg k", ["/bg"]).matches).toEqual(["kill", "kill-all"]);
+      expect(completeSlashInput("/bg k", ["/bg"]).replacementLine).toBe("/bg kill");
+      expect(completeSlashInput("/checkpoint r", ["/checkpoint"]).replacementLine).toBe("/checkpoint restore");
+      expect(completeSlashInput("/hooks t", ["/hooks"]).replacementLine).toBe("/hooks trust");
+
+      // Multiline trailing backslash continuation
+      const ml = new MultilineContinuationBuffer();
+      expect(ml.push("first line \\")).toEqual({ complete: false });
+      expect(ml.active).toBe(true);
+      expect(ml.push("second line \\")).toEqual({ complete: false });
+      expect(ml.push("third line")).toEqual({
+        complete: true,
+        text: "first line \nsecond line \nthird line",
+      });
+      expect(ml.active).toBe(false);
+      // Even number of trailing backslashes does NOT continue
+      expect(ml.push("literal \\\\")).toEqual({ complete: true, text: "literal \\\\" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("stream-journal deduplicates non-streaming final assistant:text and gates tool_output_delta on isTTY && enableToolStream", async () => {
     const dir = mkdtempSync(join(tmpdir(), "helm-journal-dedup-"));
     const journalPath = join(dir, "j.jsonl");
     const journal = new JsonlJournal(journalPath);
@@ -277,9 +476,21 @@ describe("CLI modular unit tests", () => {
         getShowThinking: () => false,
         isTurnAborted: () => false,
         isJournalClosed: () => false,
+        isTTY: true,
+        enableToolStream: true,
       });
 
-      // Inner turn 0: intermediate narration before tool call SHOULD print when tool:call arrives
+      // Live tool_output_delta emitted in TTY mode
+      bus.emit({
+        type: "tool_output_delta",
+        toolCallId: "tc-stream-1",
+        toolName: "bash",
+        stream: "stdout",
+        text: "step 1\npartial",
+      });
+      expect(emitted.some((l) => l.includes("step 1"))).toBe(true);
+
+      // Inner turn 0: intermediate narration before tool call prints when tool:call arrives
       await journal.append({
         type: "assistant:text",
         runId: "r1",
@@ -287,13 +498,14 @@ describe("CLI modular unit tests", () => {
         content: "Checking file first...",
         timestamp: Date.now(),
       });
-      expect(emitted).toHaveLength(0);
+      expect(emitted.some((l) => l.includes("Checking file first..."))).toBe(false);
 
       await journal.append({
         type: "tool:call",
         runId: "r1",
         turnIndex: 0,
         toolName: "read",
+        toolCallId: "tc-stream-1",
         args: { filePath: "a.txt" },
         timestamp: Date.now(),
       });
@@ -304,11 +516,14 @@ describe("CLI modular unit tests", () => {
         runId: "r1",
         turnIndex: 0,
         toolName: "read",
+        toolCallId: "tc-stream-1",
         output: JSON.stringify({ path: "a.txt", content: "hi", totalLines: 1 }),
         timestamp: Date.now(),
       });
+      // Buffered tail "partial" flushed before tool card
+      expect(emitted.some((l) => l.includes("partial"))).toBe(true);
 
-      // Inner turn 1: final reply (no following tool:call) must NOT be printed by journal interceptor
+      // Final non-streamed reply is NOT emitted directly by journal interceptor
       const beforeFinal = emitted.length;
       await journal.append({
         type: "assistant:text",
@@ -320,8 +535,95 @@ describe("CLI modular unit tests", () => {
       expect(emitted.length).toBe(beforeFinal);
       ctrl.clearPendingNonStreamedText();
       ctrl.dispose();
+
+      // Non-TTY controller suppresses tool_output_delta cleanly
+      const nonTtyEmitted: string[] = [];
+      const status2 = createStatusController();
+      vi.spyOn(status2, "emit").mockImplementation((line) => nonTtyEmitted.push(line));
+      const bus2 = new StreamingBus();
+      const ctrl2 = createStreamAndJournalController({
+        journal,
+        streamingBus: bus2,
+        status: status2,
+        getTurnCount: () => 1,
+        getShowThinking: () => false,
+        isTurnAborted: () => false,
+        isJournalClosed: () => false,
+        isTTY: false,
+        enableToolStream: true,
+      });
+      bus2.emit({
+        type: "tool_output_delta",
+        toolCallId: "tc-2",
+        toolName: "bash",
+        stream: "stdout",
+        text: "hidden in non-tty\n",
+      });
+      expect(nonTtyEmitted).toHaveLength(0);
+      ctrl2.dispose();
     } finally {
       await journal.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("SessionStore.search and SessionStore.prune filter and prune sessions atomically", () => {
+    const dir = mkdtempSync(join(tmpdir(), "helm-session-sp-"));
+    try {
+      const store = new SessionStore(dir);
+      const now = Date.parse("2026-12-25T00:00:00.000Z");
+      store.save({
+        id: "s-old",
+        title: "Old migration",
+        workspaceRoot: "/ws",
+        provider: "anthropic",
+        model: "claude-sonnet-4",
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+        turnCount: 1,
+        costUsd: 0.01,
+        messages: [{ role: "user", content: "Migrate database schema" }],
+      });
+      store.save({
+        id: "s-mid",
+        title: "UI polish",
+        workspaceRoot: "/ws",
+        provider: "anthropic",
+        model: "claude-sonnet-4",
+        createdAt: "2026-12-20T00:00:00.000Z",
+        updatedAt: "2026-12-20T00:00:00.000Z",
+        turnCount: 2,
+        costUsd: 0.02,
+        messages: [{ role: "user", content: "Fix dark theme contrast" }],
+      });
+      store.save({
+        id: "s-new",
+        title: "API work",
+        workspaceRoot: "/ws",
+        provider: "anthropic",
+        model: "claude-sonnet-4",
+        createdAt: "2026-12-24T00:00:00.000Z",
+        updatedAt: "2026-12-24T00:00:00.000Z",
+        turnCount: 3,
+        costUsd: 0.03,
+        messages: [{ role: "user", content: "Add GraphQL resolver" }],
+      });
+
+      // Search hits message content as well as title
+      expect(store.search("graphql").map((e) => e.id)).toEqual(["s-new"]);
+      expect(store.search("migration").map((e) => e.id)).toEqual(["s-old"]);
+
+      // Prune olderThanDays=10 removes s-old only
+      const p1 = store.prune({ olderThanDays: 10, nowMs: now });
+      expect(p1.removed).toEqual(["s-old"]);
+      expect(p1.kept).toBe(2);
+
+      // Prune keep=1 removes s-mid, keeping s-new
+      const p2 = store.prune({ keep: 1, nowMs: now });
+      expect(p2.removed).toEqual(["s-mid"]);
+      expect(p2.kept).toBe(1);
+      expect(store.list().map((e) => e.id)).toEqual(["s-new"]);
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });

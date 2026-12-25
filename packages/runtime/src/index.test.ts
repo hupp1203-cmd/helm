@@ -16,6 +16,13 @@ import {
   parseUnifiedDiff,
   FILE_TOOL_RISK_LEVELS,
   BACKGROUND_TOOL_RISK_LEVELS,
+  GIT_TOOL_RISK_LEVELS,
+  validateBranchName,
+  isSensitivePath,
+  createGitBranchTool,
+  createGitStageTool,
+  createGitCommitTool,
+  pruneToolOutputs,
   type AgentLoopOptions,
   type MessageRecord,
   type ToolRuntimeOptions,
@@ -53,7 +60,7 @@ describe("@helm/runtime", () => {
     expect(trOpts.defaultTimeoutMs).toBe(1000);
   });
 
-  it("should export Sprint 2 background task, patch, glob, and gitignore helpers", () => {
+  it("should export Sprint 2 & Sprint 3 background task, patch, glob, git, and compaction helpers", () => {
     expect(typeof BackgroundTaskManager).toBe("function");
     expect(typeof createBashOutputTool).toBe("function");
     expect(typeof createBashKillTool).toBe("function");
@@ -64,8 +71,17 @@ describe("@helm/runtime", () => {
     expect(typeof GitignoreMatcher).toBe("function");
     expect(typeof loadRootGitignore).toBe("function");
     expect(typeof parseUnifiedDiff).toBe("function");
+    expect(typeof validateBranchName).toBe("function");
+    expect(typeof isSensitivePath).toBe("function");
+    expect(typeof createGitBranchTool).toBe("function");
+    expect(typeof createGitStageTool).toBe("function");
+    expect(typeof createGitCommitTool).toBe("function");
+    expect(typeof pruneToolOutputs).toBe("function");
     expect(FILE_TOOL_RISK_LEVELS.apply_patch).toBe(RiskLevel.HIGH);
     expect(BACKGROUND_TOOL_RISK_LEVELS.bash_output).toBe(RiskLevel.LOW);
     expect(BACKGROUND_TOOL_RISK_LEVELS.bash_kill).toBe(RiskLevel.HIGH);
+    expect(GIT_TOOL_RISK_LEVELS.git_branch).toBe(RiskLevel.MEDIUM);
+    expect(GIT_TOOL_RISK_LEVELS.git_stage).toBe(RiskLevel.MEDIUM);
+    expect(GIT_TOOL_RISK_LEVELS.git_commit).toBe(RiskLevel.HIGH);
   });
 });

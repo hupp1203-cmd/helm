@@ -993,11 +993,27 @@ export class AgentLoop {
                       toolCallId: p.tc.id,
                     });
                     try {
+                      const bus = this.options.streamingBus;
                       const out = await this.toolRuntime.execute(
                         p.tc.name,
                         p.currentArgs,
                         controller.signal,
-                        { skipPermissionCheck: true },
+                        {
+                          skipPermissionCheck: true,
+                          ...(bus
+                            ? {
+                                onOutput: ({ stream, text }) => {
+                                  bus.emit({
+                                    type: "tool_output_delta",
+                                    toolCallId: p.tc.id,
+                                    toolName: p.tc.name,
+                                    stream,
+                                    text,
+                                  });
+                                },
+                              }
+                            : {}),
+                        },
                       );
                       return {
                         p,
@@ -1087,11 +1103,27 @@ export class AgentLoop {
 
                 let output: string;
                 try {
+                  const bus = this.options.streamingBus;
                   output = await this.toolRuntime.execute(
                     tc.name,
                     prepared.currentArgs,
                     controller.signal,
-                    { skipPermissionCheck: true },
+                    {
+                      skipPermissionCheck: true,
+                      ...(bus
+                        ? {
+                            onOutput: ({ stream, text }) => {
+                              bus.emit({
+                                type: "tool_output_delta",
+                                toolCallId: tc.id,
+                                toolName: tc.name,
+                                stream,
+                                text,
+                              });
+                            },
+                          }
+                        : {}),
+                    },
                   );
                 } catch (err) {
                   if (isAborted()) {

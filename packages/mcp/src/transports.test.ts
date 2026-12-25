@@ -2,6 +2,9 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { createServer, type Server as HttpServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { McpClient } from "./client.js";
 
 /**
@@ -52,8 +55,31 @@ rl.on("line", (line) => {
 `;
 
 const HANGING_STDIO_SERVER_SCRIPT = `
+const fs = require("node:fs");
+if (process.env.HELM_MCP_TEST_PID_FILE) {
+  fs.writeFileSync(process.env.HELM_MCP_TEST_PID_FILE, String(process.pid), "utf-8");
+}
 setInterval(() => {}, 10000);
 `;
+
+const SIGTERM_TRAPPING_STDIO_SERVER_SCRIPT = `
+const fs = require("node:fs");
+process.on("SIGTERM", () => {});
+if (process.env.HELM_MCP_TEST_PID_FILE) {
+  fs.writeFileSync(process.env.HELM_MCP_TEST_PID_FILE, String(process.pid), "utf-8");
+}
+setInterval(() => {}, 10000);
+`;
+
+function expectPidDead(pid: number): void {
+  let errCode: string | undefined;
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    errCode = (err as NodeJS.ErrnoException).code;
+  }
+  expect(errCode).toBe("ESRCH");
+}
 
 async function readBody(req: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
@@ -122,23 +148,67 @@ describe("MCP real transports lifecycle & cleanup", () => {
   });
 
   it("stdio transport times out and cleans up hung child process on failed connect", async () => {
-    const client = new McpClient({
-      name: "hung-stdio",
-      command: process.execPath,
-      args: ["-e", HANGING_STDIO_SERVER_SCRIPT],
-      timeoutMs: 250,
-    });
-    activeClients.push(client);
-
-    await expect(
-      client.connect({
+    const tmpDir = mkdtempSync(join(tmpdir(), "helm-mcp-hung-"));
+    const pidFile = join(tmpDir, "child.pid");
+    try {
+      const client = new McpClient({
         name: "hung-stdio",
         command: process.execPath,
         args: ["-e", HANGING_STDIO_SERVER_SCRIPT],
-      }),
-    ).rejects.toThrow(/timed out/i);
+        env: { HELM_MCP_TEST_PID_FILE: pidFile },
+        timeoutMs: 350,
+      });
+      activeClients.push(client);
 
-    expect(client.available).toBe(false);
+      await expect(
+        client.connect({
+          name: "hung-stdio",
+          command: process.execPath,
+          args: ["-e", HANGING_STDIO_SERVER_SCRIPT],
+          env: { HELM_MCP_TEST_PID_FILE: pidFile },
+        }),
+      ).rejects.toThrow(/timed out/i);
+
+      expect(client.available).toBe(false);
+
+      const childPid = Number.parseInt(readFileSync(pidFile, "utf-8").trim(), 10);
+      expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
+      expectPidDead(childPid);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("stdio transport escalates to SIGKILL when hung child traps SIGTERM on failed connect", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "helm-mcp-sigterm-"));
+    const pidFile = join(tmpDir, "child.pid");
+    try {
+      const client = new McpClient({
+        name: "stubborn-stdio",
+        command: process.execPath,
+        args: ["-e", SIGTERM_TRAPPING_STDIO_SERVER_SCRIPT],
+        env: { HELM_MCP_TEST_PID_FILE: pidFile },
+        timeoutMs: 350,
+      });
+      activeClients.push(client);
+
+      await expect(
+        client.connect({
+          name: "stubborn-stdio",
+          command: process.execPath,
+          args: ["-e", SIGTERM_TRAPPING_STDIO_SERVER_SCRIPT],
+          env: { HELM_MCP_TEST_PID_FILE: pidFile },
+        }),
+      ).rejects.toThrow(/timed out/i);
+
+      expect(client.available).toBe(false);
+
+      const childPid = Number.parseInt(readFileSync(pidFile, "utf-8").trim(), 10);
+      expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
+      expectPidDead(childPid);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it("streamableHttp transport connects, executes tools, propagates JSON-RPC errors, and closes cleanly", async () => {

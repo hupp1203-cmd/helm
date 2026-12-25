@@ -66,10 +66,16 @@ export interface ReplConfig {
   onSwitchModel?: (model: string) => void;
   /** Read normalized active model info from underlying primary provider (even when wrapped in FallbackProvider). */
   getModelInfo?: () => ModelInfo;
+  /** Enable Anthropic ephemeral prompt caching (--prompt-cache). */
+  promptCaching?: boolean;
+  /** Read current promptCaching flag from underlying provider. */
+  getPromptCaching?: () => boolean | undefined;
   /** Token budget enforcement mode (--budget-mode; default "context-window"). */
   budgetMode?: BudgetMode;
   /** Stream live reasoning/thinking deltas (--show-thinking). */
   showThinking?: boolean;
+  /** Disable live tool stdout/stderr streaming in TTY REPL (--no-tool-stream). */
+  noToolStream?: boolean;
   /** Whether provider streaming is enabled (--no-stream sets false). */
   stream?: boolean;
   /** Optional reasoning effort level (--reasoning-effort). */

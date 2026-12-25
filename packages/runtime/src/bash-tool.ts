@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import { StringDecoder } from "node:string_decoder";
-import type { Tool } from "@helm/core";
+import type { Tool, ToolExecutionContext } from "@helm/core";
 import { RiskLevel } from "@helm/core";
 import { WorkspaceGuard } from "./workspace-guard.js";
 import { BashSafety } from "./bash-safety.js";
@@ -94,6 +94,7 @@ export function createBashTool(opts: BashToolOptions): Tool {
     async execute(
       args: Record<string, unknown>,
       signal?: AbortSignal,
+      context?: ToolExecutionContext,
     ): Promise<string> {
       const command = String(args.command ?? "");
       if (!command) return "Error: command is required";
@@ -205,11 +206,34 @@ export function createBashTool(opts: BashToolOptions): Tool {
         let stdoutTruncated = false;
         let stderrTruncated = false;
         let killed = false;
+        let forceKilled = false;
+        let closed = false;
         let timedOut = false;
         let settled = false;
         let exitCodeSeen: number | null = null;
         let forceHandle: ReturnType<typeof setTimeout> | undefined;
         let forceSettleHandle: ReturnType<typeof setTimeout> | undefined;
+
+        const isProcessGroupAlive = (pgid: number): boolean => {
+          if (process.platform === "win32" || !Number.isInteger(pgid) || pgid <= 0) {
+            return false;
+          }
+          try {
+            process.kill(-pgid, 0);
+            return true;
+          } catch (err) {
+            return (err as NodeJS.ErrnoException)?.code === "EPERM";
+          }
+        };
+
+        const emitOutput = (stream: "stdout" | "stderr", text: string) => {
+          if (text.length === 0 || !context?.onOutput) return;
+          try {
+            context.onOutput({ stream, text });
+          } catch {
+            // Isolate observer errors
+          }
+        };
 
         const destroyStreams = () => {
           try {
@@ -260,8 +284,20 @@ export function createBashTool(opts: BashToolOptions): Tool {
           if (settled) return;
           settled = true;
           cleanupTimersAndListeners();
-          stdout += stdoutDecoder.end();
-          stderr += stderrDecoder.end();
+          const tailOut = stdoutDecoder.end();
+          if (tailOut.length > 0) {
+            stdout += tailOut;
+            if (!stdoutTruncated) {
+              emitOutput("stdout", tailOut);
+            }
+          }
+          const tailErr = stderrDecoder.end();
+          if (tailErr.length > 0) {
+            stderr += tailErr;
+            if (!stderrTruncated) {
+              emitOutput("stderr", tailErr);
+            }
+          }
 
           const truncationNote = "\n[Output truncated — exceeded size limit]";
           const payload: Record<string, unknown> = {
@@ -294,9 +330,14 @@ export function createBashTool(opts: BashToolOptions): Tool {
           killPg("SIGTERM");
           forceHandle = setTimeout(() => {
             if (!settled) {
+              forceKilled = true;
               killPg("SIGKILL");
               destroyStreams();
-              scheduleForceSettle();
+              if (closed) {
+                settlePayload(exitCodeSeen);
+              } else {
+                scheduleForceSettle();
+              }
             }
           }, forceKillDelayMs);
           forceHandle.unref?.();
@@ -320,12 +361,16 @@ export function createBashTool(opts: BashToolOptions): Tool {
           if (stdoutTruncated) return;
           const remaining = MAX_OUTPUT_BYTES - stdoutBytes;
           if (chunk.length > remaining) {
-            stdout += stdoutDecoder.write(chunk.subarray(0, remaining));
+            const decoded = stdoutDecoder.write(chunk.subarray(0, remaining));
+            stdout += decoded;
             stdoutBytes = MAX_OUTPUT_BYTES;
             stdoutTruncated = true;
+            emitOutput("stdout", decoded);
           } else {
-            stdout += stdoutDecoder.write(chunk);
+            const decoded = stdoutDecoder.write(chunk);
+            stdout += decoded;
             stdoutBytes += chunk.length;
+            emitOutput("stdout", decoded);
           }
         });
 
@@ -333,24 +378,45 @@ export function createBashTool(opts: BashToolOptions): Tool {
           if (stderrTruncated) return;
           const remaining = MAX_OUTPUT_BYTES - stderrBytes;
           if (chunk.length > remaining) {
-            stderr += stderrDecoder.write(chunk.subarray(0, remaining));
+            const decoded = stderrDecoder.write(chunk.subarray(0, remaining));
+            stderr += decoded;
             stderrBytes = MAX_OUTPUT_BYTES;
             stderrTruncated = true;
+            emitOutput("stderr", decoded);
           } else {
-            stderr += stderrDecoder.write(chunk);
+            const decoded = stderrDecoder.write(chunk);
+            stderr += decoded;
             stderrBytes += chunk.length;
+            emitOutput("stderr", decoded);
           }
         });
 
         child.on("exit", (code) => {
           exitCodeSeen = code;
           if (killed && !settled) {
-            // Main process exited after kill, but a grandchild may still hold stdio open.
-            scheduleForceSettle();
+            // Only fast-settle when no members of -child.pid are still alive (e.g. a detached
+            // grandchild in a separate PGID holding stdio open) or after SIGKILL has been sent.
+            if (forceKilled || child.pid === undefined || !isProcessGroupAlive(child.pid)) {
+              scheduleForceSettle();
+            }
           }
         });
 
         child.on("close", (exitCode) => {
+          closed = true;
+          if (exitCode !== null) {
+            exitCodeSeen = exitCode;
+          }
+          if (
+            killed &&
+            !settled &&
+            !forceKilled &&
+            child.pid !== undefined &&
+            isProcessGroupAlive(child.pid)
+          ) {
+            // Do not cancel forceHandle while SIGTERM-trapping members of -child.pid remain alive.
+            return;
+          }
           settlePayload(exitCode);
         });
 

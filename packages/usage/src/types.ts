@@ -110,3 +110,6 @@ export interface UsageStats {
   /** Period end. */
   period_end: string;
 }
+
+/** Rolling or calendar period summary stats (daily, weekly, monthly). */
+export type PeriodStats = UsageStats;

@@ -126,6 +126,7 @@ export async function runManualCompaction(
       tokenCounter: ctx.tokenCounter,
       keepRecentTurns: ctx.config.compactionKeepTurns,
       systemPrompt: ctx.systemMessage?.content ?? null,
+      pruneStaleToolOutputs: true,
     });
     const compacted = await compactor.compact(
       ctx.getMessageHistory() as unknown as Message[],
@@ -382,11 +383,15 @@ export async function handleDirectSlashCommand(
         ? ` (threshold: ${formatRiskLabel(policy.riskThreshold)})`
         : "";
       const toolTimeout = ctx.toolRuntime.getDefaultTimeout();
+      const promptCacheVal = ctx.config.getPromptCaching?.() ?? ctx.config.promptCaching;
+      const promptCacheLabel =
+        promptCacheVal === undefined ? "n/a" : promptCacheVal ? "on" : "off";
       console.log(theme.bold("Session Configuration"));
       console.log(theme.dim(`  Provider:       ${ctx.providerKind} (${ctx.config.providerName})`));
       console.log(theme.dim(`  Base URL:       ${ctx.config.baseUrl ?? "(preset default)"}`));
       console.log(theme.dim(`  Model:          ${modelDisplay}`));
       console.log(theme.dim(`  Max Tokens:     ${effectiveMaxTokens ?? "(provider default)"}`));
+      console.log(theme.dim(`  Prompt Cache:   ${promptCacheLabel}`));
       console.log(theme.dim(`  Token Budget:   ${ctx.getTokenBudget().maxTokens} (${ctx.budgetMode})`));
       console.log(
         theme.dim(
@@ -396,6 +401,7 @@ export async function handleDirectSlashCommand(
       console.log(theme.dim(`  Mode:           ${ctx.status.state.mode}${riskSuffix}`));
       console.log(theme.dim(`  Plan Mode:      ${ctx.getPlanMode() ? "on (read-only)" : "off"}`));
       console.log(theme.dim(`  Thinking:       ${ctx.getShowThinking() ? "on" : "off"}`));
+      console.log(theme.dim(`  Tool Stream:    ${!ctx.config.noToolStream ? "on" : "off"}`));
       console.log(theme.dim(`  Tool Timeout:   ${toolTimeout !== undefined ? `${toolTimeout}ms` : "none"}`));
       console.log(theme.dim(`  Retries:        ${ctx.config.retries ?? 2}`));
       console.log(theme.dim(`  Parallel Tools: ${!ctx.config.noParallelTools ? "on" : "off"}`));
@@ -575,6 +581,19 @@ export async function handleDirectSlashCommand(
       ctx.updateContextPct();
       console.log(theme.dim("Retrying last prompt…"));
       return { kind: "retry", prompt: snap.prompt };
+    }
+
+    case "/undo": {
+      const checkpoints = ctx.checkpointMgr.list();
+      const latestFileEdit = [...checkpoints]
+        .reverse()
+        .find((cp) => cp.type === "file_edit");
+      if (!latestFileEdit) {
+        console.log(theme.dim("No file edit checkpoints to undo."));
+        return { kind: "handled" };
+      }
+      await handleRewindAction(ctx, latestFileEdit.id, "code");
+      return { kind: "handled" };
     }
 
     case "/context": {

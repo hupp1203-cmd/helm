@@ -10,6 +10,13 @@
 export type StreamingEvent =
   | { type: "text_delta"; text: string }
   | { type: "tool_call_delta"; id: string; name: string; argumentsDelta: string }
+  | {
+      type: "tool_output_delta";
+      toolCallId: string;
+      toolName: string;
+      stream: "stdout" | "stderr";
+      text: string;
+    }
   | { type: "thinking_delta"; text: string }
   | { type: "turn_start"; turnIndex: number }
   | { type: "turn_end"; turnIndex: number };
@@ -34,6 +41,10 @@ export interface StreamingStats {
   toolCallDeltaCount: number;
   /** Number of thinking_delta events received. */
   thinkingDeltaCount: number;
+  /** Total tool output characters received via tool_output_delta. */
+  toolOutputChars: number;
+  /** Number of tool_output_delta events received. */
+  toolOutputDeltaCount: number;
 }
 
 export type StreamingEventHandler = (event: StreamingEvent) => void;
@@ -58,6 +69,8 @@ export class StreamingBus {
     textDeltaCount: 0,
     toolCallDeltaCount: 0,
     thinkingDeltaCount: 0,
+    toolOutputChars: 0,
+    toolOutputDeltaCount: 0,
   };
 
   /** Subscribe to streaming events. Returns an unsubscribe function. */
@@ -106,6 +119,8 @@ export class StreamingBus {
       textDeltaCount: 0,
       toolCallDeltaCount: 0,
       thinkingDeltaCount: 0,
+      toolOutputChars: 0,
+      toolOutputDeltaCount: 0,
     };
   }
 
@@ -124,6 +139,10 @@ export class StreamingBus {
       case "tool_call_delta":
         this._stats.toolCallDeltas++;
         this._stats.toolCallDeltaCount++;
+        break;
+      case "tool_output_delta":
+        this._stats.toolOutputChars += event.text.length;
+        this._stats.toolOutputDeltaCount++;
         break;
       case "thinking_delta":
         this._stats.thinkingChars += event.text.length;

@@ -1,4 +1,10 @@
-import type { Tool, PermissionDecision, PermissionPolicy, RiskLevel } from "@helm/core";
+import type {
+  Tool,
+  ToolExecutionContext,
+  PermissionDecision,
+  PermissionPolicy,
+  RiskLevel,
+} from "@helm/core";
 import { type PermissionRuntime } from "./permission-runtime.js";
 
 /** Callback invoked for interactive permission approval when no explicit deny applies. */
@@ -141,7 +147,11 @@ export class ToolRuntime {
     name: string,
     args: Record<string, unknown>,
     signal?: AbortSignal,
-    opts?: { skipPermissionCheck?: boolean; timeoutMs?: number },
+    opts?: {
+      skipPermissionCheck?: boolean;
+      timeoutMs?: number;
+      onOutput?: ToolExecutionContext["onOutput"];
+    },
   ): Promise<string> {
     const tool = this.tools.get(name);
     if (!tool) {
@@ -159,6 +169,19 @@ export class ToolRuntime {
       }
     }
 
+    const rawOnOutput = opts?.onOutput;
+    const execContext: ToolExecutionContext | undefined = rawOnOutput
+      ? {
+          onOutput: (chunk) => {
+            try {
+              rawOnOutput(chunk);
+            } catch {
+              // Isolate output-observer errors so tool execution is never disrupted
+            }
+          },
+        }
+      : undefined;
+
     const effectiveTimeoutMs =
       opts?.timeoutMs !== undefined
         ? validateTimeoutMs(opts.timeoutMs)
@@ -166,7 +189,7 @@ export class ToolRuntime {
 
     if (effectiveTimeoutMs === undefined) {
       try {
-        return await tool.execute(args, signal);
+        return await tool.execute(args, signal, execContext);
       } catch (err) {
         // Re-throw abort/cancellation errors so AgentLoop routes them to cancellation
         if (
@@ -197,7 +220,7 @@ export class ToolRuntime {
 
     const timeoutSentinel = Symbol("tool-timeout");
     const execPromise = Promise.resolve().then(() =>
-      tool.execute(args, linkedController.signal),
+      tool.execute(args, linkedController.signal, execContext),
     );
     // Avoid unhandled rejection if tool rejects after timeout already resolved the race
     execPromise.catch(() => {});

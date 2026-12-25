@@ -1,6 +1,7 @@
 import type { Message, ToolCall, TokenUsageSummary, StreamingBus } from "@helm/core";
 import { HelmError, providerError } from "@helm/core";
 import { normalizeModelId } from "./openai-compatible-provider.js";
+import type { ResponseFormatOption } from "./json-schema.js";
 import type { ConfigurableProvider } from "./presets.js";
 
 // ── Types ──────────────────────────────────────────────────────────────────
@@ -75,6 +76,8 @@ export interface AnthropicProviderOptions {
    * `thinking: { type: "enabled", budget_tokens }`.
    */
   thinkingBudgetTokens?: number;
+  /** Optional structured output format (`json_object` or `json_schema`). */
+  responseFormat?: ResponseFormatOption;
   /** Streaming text callback invoked for each text delta. */
   onText?: (text: string) => void;
   /** StreamingBus for emitting text_delta, thinking_delta, and tool_call_delta events. */
@@ -721,6 +724,13 @@ function createAbortError(message = "The operation was aborted"): Error {
   return err;
 }
 
+function buildAnthropicResponseFormatInstruction(fmt: ResponseFormatOption): string {
+  if (fmt.type === "json_object") {
+    return "Respond ONLY with a valid JSON object. Do not include markdown fences, explanations, or any text outside the JSON.";
+  }
+  return `Respond ONLY with valid JSON conforming to the schema "${fmt.name}". Do not include markdown fences, explanations, or any text outside the JSON.\nJSON Schema:\n${JSON.stringify(fmt.schema)}`;
+}
+
 // ── Provider ───────────────────────────────────────────────────────────────
 
 export class AnthropicProvider implements ConfigurableProvider {
@@ -738,6 +748,7 @@ export class AnthropicProvider implements ConfigurableProvider {
   private authStyle: AnthropicAuthStyle;
   private promptCaching: boolean;
   private thinkingBudgetTokens?: number;
+  private responseFormat?: ResponseFormatOption;
   private onText?: (text: string) => void;
   private _streamingBus?: StreamingBus;
   private fetchFn: typeof fetch;
@@ -789,6 +800,7 @@ export class AnthropicProvider implements ConfigurableProvider {
     this.anthropicVersion = options.anthropicVersion ?? DEFAULT_ANTHROPIC_VERSION;
     this.authStyle = options.authStyle ?? "auto";
     this.promptCaching = options.promptCaching ?? false;
+    this.responseFormat = options.responseFormat;
     this.onText = options.onText;
     this._streamingBus = options.streamingBus;
     this.fetchFn = options.fetchFn ?? globalThis.fetch;
@@ -835,6 +847,26 @@ export class AnthropicProvider implements ConfigurableProvider {
       throw new Error("maxTokens must be a positive finite integer");
     }
     this.maxTokens = maxTokens;
+  }
+
+  /** Get active structured output response format. */
+  getResponseFormat(): ResponseFormatOption | undefined {
+    return this.responseFormat;
+  }
+
+  /** Update or clear structured output response format for subsequent requests. */
+  setResponseFormat(format: ResponseFormatOption | undefined): void {
+    this.responseFormat = format;
+  }
+
+  /** Get whether ephemeral prompt caching is enabled. */
+  getPromptCaching(): boolean {
+    return this.promptCaching;
+  }
+
+  /** Enable or disable ephemeral prompt caching for subsequent requests. */
+  setPromptCaching(enabled: boolean): void {
+    this.promptCaching = enabled;
   }
 
   /** Set or replace the StreamingBus (used by REPL after construction). */
@@ -1075,9 +1107,26 @@ export class AnthropicProvider implements ConfigurableProvider {
       throw createAbortError();
     }
 
-    const { system, messages: anthropicMessages } = helmToAnthropicMessages(messages, {
+    const { system: baseSystem, messages: anthropicMessages } = helmToAnthropicMessages(messages, {
       promptCaching: this.promptCaching,
     });
+    let system = baseSystem;
+    if (this.responseFormat) {
+      const instruction = buildAnthropicResponseFormatInstruction(this.responseFormat);
+      if (system === undefined) {
+        system = this.promptCaching
+          ? [{ type: "text", text: instruction, cache_control: { type: "ephemeral" } }]
+          : instruction;
+      } else if (typeof system === "string") {
+        system = `${system}\n\n${instruction}`;
+      } else if (system.length > 0) {
+        const last = system[system.length - 1]!;
+        system = [
+          ...system.slice(0, -1),
+          { ...last, text: `${last.text}\n\n${instruction}` },
+        ];
+      }
+    }
     const anthropicTools = helmToAnthropicTools(this._tools, this.promptCaching);
 
     const requestBody: Record<string, unknown> = {

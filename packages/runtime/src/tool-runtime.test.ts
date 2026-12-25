@@ -236,4 +236,46 @@ describe("ToolRuntime timeout guard", () => {
     const res = await rt.execute("hung_override", {}, undefined, { timeoutMs: 40 });
     expect(res).toBe('Error: tool "hung_override" timed out after 40ms');
   });
+
+  it("forwards onOutput callback via ToolExecutionContext with and without timeout and isolates observer errors", async () => {
+    const rt = new ToolRuntime();
+    rt.register({
+      name: "streamer",
+      description: "emits output chunks",
+      parameters: {},
+      async execute(_args, _signal, context) {
+        context?.onOutput?.({ stream: "stdout", text: "part1" });
+        context?.onOutput?.({ stream: "stderr", text: "err1" });
+        return "done";
+      },
+    });
+
+    // Without timeout
+    const chunks1: Array<{ stream: string; text: string }> = [];
+    const r1 = await rt.execute("streamer", {}, undefined, {
+      onOutput: (c) => chunks1.push(c),
+    });
+    expect(r1).toBe("done");
+    expect(chunks1).toEqual([
+      { stream: "stdout", text: "part1" },
+      { stream: "stderr", text: "err1" },
+    ]);
+
+    // With timeout enabled
+    const chunks2: Array<{ stream: string; text: string }> = [];
+    const r2 = await rt.execute("streamer", {}, undefined, {
+      timeoutMs: 1000,
+      onOutput: (c) => chunks2.push(c),
+    });
+    expect(r2).toBe("done");
+    expect(chunks2).toEqual(chunks1);
+
+    // Throwing observer does not break tool execution
+    const r3 = await rt.execute("streamer", {}, undefined, {
+      onOutput: () => {
+        throw new Error("observer boom");
+      },
+    });
+    expect(r3).toBe("done");
+  });
 });

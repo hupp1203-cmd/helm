@@ -941,4 +941,66 @@ describe("AnthropicProvider", () => {
       }
     });
   });
+
+  describe("responseFormat & live promptCaching setters", () => {
+    it("injects concise JSON/schema instructions into system and toggles promptCaching live", async () => {
+      const bodies: Record<string, unknown>[] = [];
+      const fetchFn = makeMockFetch((_url, init) => {
+        bodies.push(JSON.parse(String(init.body)));
+        return makeSseResponse([
+          sseFrame("content_block_start", {
+            type: "content_block_start",
+            index: 0,
+            content_block: { type: "text", text: "" },
+          }),
+          sseFrame("content_block_delta", {
+            type: "content_block_delta",
+            index: 0,
+            delta: { type: "text_delta", text: '{"ok":true}' },
+          }),
+          sseFrame("message_stop", { type: "message_stop" }),
+        ]);
+      });
+
+      const provider = makeProvider(fetchFn, {
+        responseFormat: { type: "json_object" },
+      });
+      expect(provider.getResponseFormat()).toEqual({ type: "json_object" });
+      expect(provider.getPromptCaching()).toBe(false);
+
+      // 1. No system message + json_object + promptCaching=false -> top-level string system
+      await provider.send([{ role: "user", content: "Reply" }]);
+      expect(typeof bodies[0]?.system).toBe("string");
+      expect(String(bodies[0]?.system)).toContain("valid JSON object");
+
+      // 2. Existing system message + json_schema + live setPromptCaching(true) -> cached block with schema
+      const schemaFmt = {
+        type: "json_schema" as const,
+        name: "summary_out",
+        schema: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] },
+      };
+      provider.setResponseFormat(schemaFmt);
+      provider.setPromptCaching(true);
+      expect(provider.getResponseFormat()).toEqual(schemaFmt);
+      expect(provider.getPromptCaching()).toBe(true);
+
+      await provider.send([
+        { role: "system", content: "You are concise." },
+        { role: "user", content: "Reply" },
+      ]);
+      expect(Array.isArray(bodies[1]?.system)).toBe(true);
+      const sysBlocks = bodies[1]?.system as Array<{ type: string; text: string; cache_control?: unknown }>;
+      expect(sysBlocks).toHaveLength(1);
+      expect(sysBlocks[0]?.cache_control).toEqual({ type: "ephemeral" });
+      expect(sysBlocks[0]?.text).toContain("You are concise.");
+      expect(sysBlocks[0]?.text).toContain("summary_out");
+      expect(sysBlocks[0]?.text).toContain('"required":["ok"]');
+
+      // 3. Clearing responseFormat and disabling promptCaching restores plain behavior
+      provider.setResponseFormat(undefined);
+      provider.setPromptCaching(false);
+      await provider.send([{ role: "user", content: "Plain" }]);
+      expect("system" in (bodies[2] ?? {})).toBe(false);
+    });
+  });
 });

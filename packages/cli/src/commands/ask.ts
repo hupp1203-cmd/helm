@@ -1,5 +1,5 @@
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import {
   JsonlJournal,
   RiskLevel,
@@ -27,6 +27,7 @@ import {
   registerWebFetchTool,
   type MessageRecord,
 } from "@helm/runtime";
+import type { ResponseFormatOption } from "@helm/provider-deepseek";
 import { UsageTracker } from "@helm/usage";
 import { PromptBuilder } from "@helm/prompt";
 import {
@@ -38,6 +39,7 @@ import {
   VALID_REASONING_EFFORTS,
   isBudgetMode,
   isNonInteractiveStrategy,
+  isPlainObject,
   isPresetKind,
   isProviderKind,
   isReasoningEffort,
@@ -62,6 +64,12 @@ import type {
   ToolDef,
 } from "../repl-types.js";
 
+function sanitizeSchemaName(filePath: string): string {
+  const base = basename(filePath).replace(/\.[^.]+$/, "");
+  const cleaned = base.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+  return cleaned || "output_schema";
+}
+
 export async function runAskMode(rawArgs: string[], base: HelmSettings): Promise<void> {
   let providerKind: ReplProviderKind =
     base.provider && isProviderKind(base.provider) ? base.provider : "scripted";
@@ -77,6 +85,10 @@ export async function runAskMode(rawArgs: string[], base: HelmSettings): Promise
     typeof base.maxTokens === "number" && Number.isInteger(base.maxTokens) && base.maxTokens > 0
       ? base.maxTokens
       : undefined;
+  let promptCaching: boolean | undefined =
+    typeof base.promptCaching === "boolean" ? base.promptCaching : undefined;
+  let responseFormatFlag: "text" | "json" | undefined;
+  let schemaPath: string | undefined;
   let reasoningEffort: ReasoningEffort | undefined =
     base.reasoningEffort && isReasoningEffort(base.reasoningEffort)
       ? base.reasoningEffort
@@ -145,6 +157,20 @@ export async function runAskMode(rawArgs: string[], base: HelmSettings): Promise
         process.exit(1);
       }
       outputFormat = fmt;
+    } else if (arg.startsWith("--response-format=")) {
+      const rf = arg.slice("--response-format=".length).trim().toLowerCase();
+      if (rf !== "text" && rf !== "json") {
+        console.error(`Invalid --response-format: ${rf}. Must be text or json.`);
+        process.exit(1);
+      }
+      responseFormatFlag = rf;
+    } else if (arg.startsWith("--schema=")) {
+      const p = arg.slice("--schema=".length).trim();
+      if (!p) {
+        console.error("Invalid --schema: path cannot be empty.");
+        process.exit(1);
+      }
+      schemaPath = p;
     } else if (arg.startsWith("--provider=")) {
       const p = arg.slice("--provider=".length);
       if (!isProviderKind(p)) {
@@ -174,6 +200,10 @@ export async function runAskMode(rawArgs: string[], base: HelmSettings): Promise
       baseUrl = val;
     } else if (arg.startsWith("--max-tokens=")) {
       maxTokens = parsePositiveIntFlag("--max-tokens", arg.slice("--max-tokens=".length));
+    } else if (arg === "--prompt-cache") {
+      promptCaching = true;
+    } else if (arg === "--no-prompt-cache") {
+      promptCaching = false;
     } else if (arg.startsWith("--reasoning-effort=")) {
       const effort = arg.slice("--reasoning-effort=".length).trim();
       if (!isReasoningEffort(effort)) {
@@ -297,12 +327,39 @@ export async function runAskMode(rawArgs: string[], base: HelmSettings): Promise
     });
   }
 
+  let responseFormat: ResponseFormatOption | undefined;
+  if (schemaPath) {
+    let loadedSchema: unknown;
+    try {
+      loadedSchema = loadJson<unknown>(schemaPath);
+    } catch (err) {
+      console.error(
+        `Failed to load --schema: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      process.exit(1);
+    }
+    if (!isPlainObject(loadedSchema)) {
+      console.error(`Invalid --schema: expected a JSON object in ${schemaPath}`);
+      process.exit(1);
+    }
+    responseFormat = {
+      type: "json_schema",
+      name: sanitizeSchemaName(schemaPath),
+      schema: loadedSchema,
+      strict: true,
+    };
+  } else if (responseFormatFlag === "json") {
+    responseFormat = { type: "json_object" };
+  }
+
   const built = await buildProvider({
     providerKind,
     model,
     apiKey,
     baseUrl,
     maxTokens,
+    promptCaching,
+    responseFormat,
     reasoningEffort,
     stream,
     fallbackProvider,
@@ -514,6 +571,17 @@ export async function runAskMode(rawArgs: string[], base: HelmSettings): Promise
   const contextBuilder = new ContextBuilder(new CharTokenCounter());
 
   let result: Awaited<ReturnType<AgentLoop["run"]>>;
+  let response = "";
+  let schemaValid: boolean | undefined;
+  let parsedJson: unknown = undefined;
+  let validationErrors: string[] = [];
+
+  const extractLastAssistant = (msgs: MessageRecord[], fromIndex: number): string => {
+    const slice = msgs.slice(fromIndex);
+    const last = [...slice].reverse().find((m) => m.role === "assistant" && m.content);
+    return last?.content ?? "";
+  };
+
   try {
     const loop = new AgentLoop(built.provider, toolRuntime, journal, {
       maxTurns,
@@ -547,6 +615,58 @@ export async function runAskMode(rawArgs: string[], base: HelmSettings): Promise
       },
     });
     result = await loop.run(runId, mentionRes.expandedPrompt, history);
+    response = extractLastAssistant(result.messages, history.length);
+
+    if (responseFormat && result.exitCode === 0 && !result.cancelled) {
+      const { extractJsonFromText, validateJsonSchema } = await import("@helm/provider-deepseek");
+
+      const checkOutput = (
+        text: string,
+      ): { valid: boolean; parsed: unknown; errors: string[] } => {
+        const extracted = extractJsonFromText(text);
+        if (!extracted.ok) {
+          return { valid: false, parsed: null, errors: [extracted.error] };
+        }
+        if (responseFormat.type === "json_schema") {
+          const check = validateJsonSchema(extracted.value, responseFormat.schema);
+          return { valid: check.valid, parsed: extracted.value, errors: check.errors };
+        }
+        if (!isPlainObject(extracted.value)) {
+          return {
+            valid: false,
+            parsed: extracted.value,
+            errors: ["Expected a JSON object for --response-format=json"],
+          };
+        }
+        return { valid: true, parsed: extracted.value, errors: [] };
+      };
+
+      let check = checkOutput(response);
+      if (!check.valid && !sigintController.signal.aborted) {
+        const retryStart = result.messages.length;
+        const correctivePrompt =
+          `Your previous response failed JSON validation:\n` +
+          check.errors.map((e) => `- ${e}`).join("\n") +
+          `\nPlease respond ONLY with valid JSON matching the requested ` +
+          (responseFormat.type === "json_schema"
+            ? `schema "${responseFormat.name}".`
+            : "JSON object format.");
+        const retryResult = await loop.run(
+          `${runId}-schema-retry`,
+          correctivePrompt,
+          result.messages,
+        );
+        result = retryResult;
+        if (result.exitCode === 0 && !result.cancelled) {
+          response = extractLastAssistant(result.messages, retryStart);
+          check = checkOutput(response);
+        }
+      }
+
+      schemaValid = check.valid;
+      parsedJson = check.valid ? check.parsed : null;
+      validationErrors = check.errors;
+    }
   } finally {
     process.off("SIGINT", onSigint);
     if (wroteThinking) {
@@ -558,11 +678,6 @@ export async function runAskMode(rawArgs: string[], base: HelmSettings): Promise
     await journal.close();
   }
 
-  const newMessages = result.messages.slice(history.length);
-  const lastAssistant = [...newMessages]
-    .reverse()
-    .find((m) => m.role === "assistant" && m.content);
-  const response = lastAssistant?.content ?? "";
   const costUsd = usageTracker.getSessionCost().total_cost;
   const totalTurns = priorTurns + runTurns;
 
@@ -584,6 +699,13 @@ export async function runAskMode(rawArgs: string[], base: HelmSettings): Promise
     provider: providerKind,
     model: built.model,
     response,
+    ...(responseFormat !== undefined
+      ? {
+          schemaValid: Boolean(schemaValid),
+          parsedJson: schemaValid ? parsedJson : null,
+          ...(validationErrors.length > 0 ? { validationErrors } : {}),
+        }
+      : {}),
     turns: runTurns,
     toolCalls,
     usage: {
@@ -597,7 +719,12 @@ export async function runAskMode(rawArgs: string[], base: HelmSettings): Promise
     exitCode: result.exitCode,
     permissionDenied: result.permissionDenied,
     truncated: Boolean(result.truncated),
-    error: result.exitCode !== 0 ? lastErrorMessage : null,
+    error:
+      result.exitCode !== 0
+        ? lastErrorMessage
+        : schemaValid === false
+          ? `Schema validation failed: ${validationErrors.join("; ")}`
+          : null,
     cancelled: result.cancelled ?? null,
   };
 
@@ -630,5 +757,12 @@ export async function runAskMode(rawArgs: string[], base: HelmSettings): Promise
   }
   if (result.exitCode !== 0) {
     process.exit(result.exitCode);
+  }
+  if (schemaValid === false) {
+    console.error("Error: structured output validation failed:");
+    for (const err of validationErrors) {
+      console.error(`  - ${err}`);
+    }
+    process.exit(1);
   }
 }

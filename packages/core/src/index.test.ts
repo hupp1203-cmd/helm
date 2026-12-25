@@ -7,6 +7,7 @@ import {
   type ToolCall,
   type Provider,
   type Tool,
+  type ToolExecutionContext,
 } from "./index.js";
 
 describe("@helm/core", () => {
@@ -59,13 +60,22 @@ describe("@helm/core", () => {
     expect(typeof p.send).toBe("function");
   });
 
-  it("should export Tool as a type (compile-time check)", () => {
+  it("should export Tool and ToolExecutionContext as types (compile-time check)", async () => {
+    const chunks: string[] = [];
+    const ctx: ToolExecutionContext = {
+      onOutput: ({ stream, text }) => chunks.push(`${stream}:${text}`),
+    };
     const t: Tool = {
       name: "test",
       description: "a test tool",
       parameters: {},
-      execute: async () => "ok",
+      execute: async (_args, _signal, context) => {
+        context?.onOutput?.({ stream: "stdout", text: "hi" });
+        return "ok";
+      },
     };
     expect(t.name).toBe("test");
+    expect(await t.execute({}, undefined, ctx)).toBe("ok");
+    expect(chunks).toEqual(["stdout:hi"]);
   });
 });

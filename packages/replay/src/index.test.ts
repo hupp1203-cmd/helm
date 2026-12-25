@@ -6,10 +6,13 @@ import {
   computeToolMetrics,
   formatMarkdownReport,
   formatHtmlReport,
+  compareRuns,
+  formatComparisonMarkdown,
   ReadError,
   type ReadResult,
   type RunSummary,
   type ToolLatencyStats,
+  type RunComparison,
 } from "./index.js";
 import { JsonlJournal, type RunEvent } from "@helm/core";
 import * as fs from "node:fs";
@@ -1185,5 +1188,138 @@ describe("formatHtmlReport", () => {
     expect(html).toContain("No token usage recorded.");
     expect(html).toContain("No tool calls recorded.");
     expect(html).toContain("No events.");
+  });
+});
+
+// ── compareRuns & formatComparisonMarkdown tests ──────────────────────────
+
+describe("compareRuns & formatComparisonMarkdown", () => {
+  it("computes accurate absolute and percentage deltas across all metrics and tools", () => {
+    const baseline: RunEvent[] = [
+      { type: "run:start", runId: "base-run", timestamp: 1000 },
+      { type: "turn:start", runId: "base-run", turnIndex: 0, timestamp: 1010 },
+      { type: "tool:call", runId: "base-run", turnIndex: 0, toolName: "read", toolCallId: "b1", args: {}, timestamp: 1020 },
+      { type: "tool:result", runId: "base-run", turnIndex: 0, toolName: "read", toolCallId: "b1", output: "ok", timestamp: 1060 },
+      { type: "tool:call", runId: "base-run", turnIndex: 0, toolName: "read", toolCallId: "b2", args: {}, timestamp: 1070 },
+      { type: "tool:result", runId: "base-run", turnIndex: 0, toolName: "read", toolCallId: "b2", output: "Error: enoent", timestamp: 1150 },
+      { type: "error", runId: "base-run", message: "429", errorType: "provider", errorCategory: "rate_limit", timestamp: 1200 },
+      { type: "retry", runId: "base-run", turnIndex: 0, phase: "attempt", attemptNumber: 2, maxAttempts: 3, errorMessage: "429", delayMs: 50, timestamp: 1210 },
+      { type: "turn:start", runId: "base-run", turnIndex: 1, timestamp: 1300 },
+      {
+        type: "usage:record",
+        runId: "base-run",
+        turnIndex: 0,
+        inputTokens: 10_000,
+        cachedTokens: 2_000,
+        outputTokens: 2_000,
+        reasoningTokens: 500,
+        costUsd: 0.01,
+        timestamp: 1500,
+      },
+      { type: "run:end", runId: "base-run", exitCode: 1, timestamp: 3000 },
+    ];
+
+    const candidate: RunEvent[] = [
+      { type: "run:start", runId: "cand-run", timestamp: 5000 },
+      { type: "turn:start", runId: "cand-run", turnIndex: 0, timestamp: 5010 },
+      { type: "tool:call", runId: "cand-run", turnIndex: 0, toolName: "read", toolCallId: "c1", args: {}, timestamp: 5020 },
+      { type: "tool:result", runId: "cand-run", turnIndex: 0, toolName: "read", toolCallId: "c1", output: "ok", timestamp: 5050 },
+      { type: "tool:call", runId: "cand-run", turnIndex: 0, toolName: "grep", toolCallId: "c2", args: {}, timestamp: 5060 },
+      { type: "tool:result", runId: "cand-run", turnIndex: 0, toolName: "grep", toolCallId: "c2", output: "match", timestamp: 5080 },
+      {
+        type: "usage:record",
+        runId: "cand-run",
+        turnIndex: 0,
+        inputTokens: 8_000,
+        cachedTokens: 6_000,
+        outputTokens: 1_500,
+        reasoningTokens: 250,
+        costUsd: 0.005,
+        timestamp: 5500,
+      },
+      { type: "run:end", runId: "cand-run", exitCode: 0, timestamp: 6000 },
+    ];
+
+    const cmp: RunComparison = compareRuns(baseline, candidate);
+    expect(cmp.baseline.runId).toBe("base-run");
+    expect(cmp.candidate.runId).toBe("cand-run");
+
+    // Turns: 2 -> 1 (-1, -50%)
+    expect(cmp.deltas.turns).toEqual({ baseline: 2, candidate: 1, delta: -1, pctChange: -50 });
+    // Duration: 2000ms -> 1000ms (-1000ms, -50%)
+    expect(cmp.deltas.durationMs).toEqual({ baseline: 2000, candidate: 1000, delta: -1000, pctChange: -50 });
+    // Exit code: 1 -> 0 (changed)
+    expect(cmp.deltas.exitCode).toEqual({ baseline: 1, candidate: 0, changed: true });
+    // Errors: 1 -> 0 (-1, -100%); Retries: 1 -> 0 (-1, -100%)
+    expect(cmp.deltas.errorCount).toEqual({ baseline: 1, candidate: 0, delta: -1, pctChange: -100 });
+    expect(cmp.deltas.retryAttemptCount).toEqual({ baseline: 1, candidate: 0, delta: -1, pctChange: -100 });
+    // Tokens & cache hit rate
+    expect(cmp.deltas.totalInputTokens).toEqual({ baseline: 10_000, candidate: 8_000, delta: -2_000, pctChange: -20 });
+    expect(cmp.deltas.totalCachedTokens).toEqual({ baseline: 2_000, candidate: 6_000, delta: 4_000, pctChange: 200 });
+    expect(cmp.deltas.totalOutputTokens).toEqual({ baseline: 2_000, candidate: 1_500, delta: -500, pctChange: -25 });
+    expect(cmp.deltas.totalReasoningTokens).toEqual({ baseline: 500, candidate: 250, delta: -250, pctChange: -50 });
+    // Cache hit rate: 0.2 -> 0.75 (+0.55, +275%)
+    expect(cmp.deltas.cacheHitRate).toEqual({ baseline: 0.2, candidate: 0.75, delta: 0.55, pctChange: 275 });
+    // Cost: 0.01 -> 0.005 (-0.005, -50%)
+    expect(cmp.deltas.totalCostUsd).toEqual({ baseline: 0.01, candidate: 0.005, delta: -0.005, pctChange: -50 });
+
+    // Per-tool deltas:
+    // read: base count=2 avg=(40+80)/2=60ms err=1; cand count=1 avg=30ms err=0
+    expect(cmp.tools.read).toEqual({
+      toolName: "read",
+      baselineCount: 2,
+      candidateCount: 1,
+      countDelta: -1,
+      countPctChange: -50,
+      baselineErrorCount: 1,
+      candidateErrorCount: 0,
+      errorCountDelta: -1,
+      baselineAvgMs: 60,
+      candidateAvgMs: 30,
+      avgMsDelta: -30,
+      avgMsPctChange: -50,
+    });
+    // grep: only in candidate (zero baseline -> pctChange === null, no Infinity/NaN)
+    expect(cmp.tools.grep).toEqual({
+      toolName: "grep",
+      baselineCount: 0,
+      candidateCount: 1,
+      countDelta: 1,
+      countPctChange: null,
+      baselineErrorCount: 0,
+      candidateErrorCount: 0,
+      errorCountDelta: 0,
+      baselineAvgMs: 0,
+      candidateAvgMs: 20,
+      avgMsDelta: 20,
+      avgMsPctChange: null,
+    });
+
+    const md = formatComparisonMarkdown(cmp, { baseline: "v1 | base", candidate: "v2" });
+    expect(md).toContain("# Helm Run Comparison");
+    expect(md).toContain("| Metric | v1 \\| base | v2 | Delta | % Change |");
+    expect(md).toContain("| Turns | 2 | 1 | -1 | -50.0% |");
+    expect(md).toContain("| Duration | 2.00s | 1.00s | -1.00s | -50.0% |");
+    expect(md).toContain("| Exit Code | 1 | 0 | changed | - |");
+    expect(md).toContain("| Cache Hit Rate | 20.0% | 75.0% | +55.0pp | +275.0% |");
+    expect(md).toContain("| Cost | $0.010000 | $0.005000 | -$0.005000 | -50.0% |");
+    expect(md).toContain("| `read` | 2 | 1 | -1 (-50.0%) | 60ms | 30ms | -30ms (-50.0%) |");
+    expect(md).toContain("| `grep` | 0 | 1 | +1 | 0ms | 20ms | +20ms |");
+  });
+
+  it("handles zero baselines, empty runs, and null durations safely without NaN/Infinity", () => {
+    const cmp = compareRuns([], []);
+    expect(cmp.deltas.turns.pctChange).toBeNull();
+    expect(cmp.deltas.durationMs).toEqual({ baseline: null, candidate: null, delta: null, pctChange: null });
+    expect(cmp.deltas.totalCostUsd.pctChange).toBeNull();
+    expect(cmp.deltas.exitCode).toEqual({ baseline: null, candidate: null, changed: false });
+    expect(cmp.tools).toEqual({});
+
+    const md = formatComparisonMarkdown(cmp);
+    expect(md).toContain("| Metric | Baseline | Candidate | Delta | % Change |");
+    expect(md).toContain("| Duration | N/A | N/A | N/A | N/A |");
+    expect(md).toContain("_No tool calls recorded in either run._");
+    expect(md).not.toContain("NaN");
+    expect(md).not.toContain("Infinity");
   });
 });

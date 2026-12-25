@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { SkillRegistry } from "./registry.js";
-import { createBuiltinSkills, createCostSkill } from "./builtins.js";
+import { createBuiltinSkills, createCostSkill, createHistorySkill } from "./builtins.js";
 import type { BuiltinDeps } from "./builtins.js";
 import type { SkillContext } from "./types.js";
 
@@ -44,6 +44,7 @@ describe("builtin skills", () => {
     expect(result).toContain("/plugins");
     expect(result).toContain("/usage");
     expect(result).toContain("/cost");
+    expect(result).toContain("/history");
   });
 
   it("/tools lists all tool names", async () => {
@@ -271,5 +272,55 @@ describe("builtin skills", () => {
     const standalone = createCostSkill(makeDeps({ getCostBreakdown: () => "" }));
     expect(standalone.name).toBe("cost");
     expect(await standalone.handler("", makeCtx())).toBe("Cost breakdown not available.");
+  });
+
+  it("/history returns numbered prompt history with default limit 20 and custom [n]", async () => {
+    const prompts = Array.from({ length: 25 }, (_, i) => `prompt-${i + 1}`);
+    const receivedLimits: Array<number | undefined> = [];
+    const deps = makeDeps({
+      getPromptHistory: (limit) => {
+        receivedLimits.push(limit);
+        return limit !== undefined ? prompts.slice(-limit) : prompts;
+      },
+    });
+    for (const s of createBuiltinSkills(deps)) deps.registry.register(s);
+
+    const defResult = await deps.registry.execute("history", "", makeCtx());
+    expect(receivedLimits[0]).toBe(20);
+    expect(defResult).toContain("Prompt history (20):");
+    expect(defResult).toContain(" 1. prompt-6");
+    expect(defResult).toContain("20. prompt-25");
+
+    const customResult = await deps.registry.execute("history", "3", makeCtx());
+    expect(receivedLimits[1]).toBe(3);
+    expect(customResult).toContain("Prompt history (3):");
+    expect(customResult).toContain("  1. prompt-23");
+    expect(customResult).toContain("  3. prompt-25");
+  });
+
+  it("/history handles unavailable, empty, invalid args, and multiline entries cleanly", async () => {
+    const depsOmitted = makeDeps();
+    for (const s of createBuiltinSkills(depsOmitted)) depsOmitted.registry.register(s);
+    expect(await depsOmitted.registry.execute("history", "", makeCtx())).toBe(
+      "Prompt history not available.",
+    );
+
+    const emptySkill = createHistorySkill(makeDeps({ getPromptHistory: () => [] }));
+    expect(emptySkill.name).toBe("history");
+    expect(await emptySkill.handler("", makeCtx())).toBe("No prompt history yet.");
+    expect(await emptySkill.handler("0", makeCtx())).toContain("Usage: /history [n]");
+    expect(await emptySkill.handler("-2", makeCtx())).toContain("Usage: /history [n]");
+    expect(await emptySkill.handler("abc", makeCtx())).toContain("Usage: /history [n]");
+
+    const multiSkill = createHistorySkill(
+      makeDeps({ getPromptHistory: () => ["line1\nline2", "single", "extra"] }),
+    );
+    const out = await multiSkill.handler("2", makeCtx());
+    expect(out).toContain("Prompt history (2):");
+    expect(out).toContain("1. single");
+    expect(out).toContain("2. extra");
+
+    const allOut = await multiSkill.handler("5", makeCtx());
+    expect(allOut).toContain("1. line1 ↵ line2");
   });
 });

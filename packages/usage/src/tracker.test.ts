@@ -370,4 +370,38 @@ describe("UsageTracker", () => {
     expect(daily.sessions).toBe(1);
     expect(daily.total_cost).toBeCloseTo(0.175, 6);
   });
+
+  it("exposes getWeeklyStats() and pruneUsage(days) on UsageTracker", async () => {
+    const { writeFileSync } = await import("node:fs");
+    const oldIso = new Date(Date.now() - 45 * 86_400_000).toISOString();
+    const oldDay = oldIso.slice(0, 10);
+    writeFileSync(
+      join(tempDir, `${oldDay}.jsonl`),
+      JSON.stringify({
+        session_id: "old-sess",
+        timestamp: oldIso,
+        model: "deepseek-chat",
+        provider: "deepseek",
+        tokens: { input_tokens: 500, cached_tokens: 0, output_tokens: 100, reasoning_tokens: 0 },
+        cost: { input_cost: 0.00007, cached_cost: 0, output_cost: 0.000028, reasoning_cost: 0, total_cost: 0.000098 },
+        duration_ms: 1000,
+      }) + "\n",
+    );
+
+    const tracker = new UsageTracker("deepseek", "deepseek-chat", {
+      priceTable: TEST_PRICES,
+      storageDir: tempDir,
+    });
+    tracker.recordTokens({ input_tokens: 1000, cached_tokens: 0, output_tokens: 200, reasoning_tokens: 0 });
+    tracker.saveSession();
+
+    const weekly = tracker.getWeeklyStats();
+    expect(weekly.sessions).toBe(1);
+    expect(weekly.total_input_tokens).toBe(1000);
+
+    expect(tracker.pruneUsage(30)).toBe(1);
+    expect(tracker.pruneUsage(30)).toBe(0);
+    // Current session stays intact
+    expect(tracker.getWeeklyStats().sessions).toBe(1);
+  });
 });

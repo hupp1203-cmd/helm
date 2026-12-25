@@ -5,7 +5,7 @@ import {
   CharTokenCounter,
   type TokenCounter,
 } from "@helm/runtime";
-import type { ConfigurableProvider } from "@helm/provider-deepseek";
+import type { ConfigurableProvider, ResponseFormatOption } from "@helm/provider-deepseek";
 import { loadScriptMessages } from "./cli-config.js";
 import type {
   ModelInfo,
@@ -20,6 +20,8 @@ export interface BuildProviderOptions {
   apiKey?: string;
   baseUrl?: string;
   maxTokens?: number;
+  promptCaching?: boolean;
+  responseFormat?: ResponseFormatOption;
   reasoningEffort?: ReasoningEffort;
   stream?: boolean;
   fallbackProvider?: PresetProviderKind;
@@ -37,10 +39,12 @@ export interface BuiltProvider {
   contextWindowHint?: number;
   maxTokens?: number;
   baseUrl?: string;
+  promptCaching?: boolean;
   onSwitchModel?: (model: string) => void;
   getModelInfo?: () => ModelInfo;
   getMaxTokens?: () => number | undefined;
   onSetMaxTokens?: (maxTokens: number) => void;
+  getPromptCaching?: () => boolean | undefined;
 }
 
 export async function buildProvider(opts: BuildProviderOptions): Promise<BuiltProvider> {
@@ -92,6 +96,8 @@ export async function buildProvider(opts: BuildProviderOptions): Promise<BuiltPr
     baseURL: opts.baseUrl,
     maxTokens: opts.maxTokens,
     streamingBus: opts.streamingBus,
+    ...(opts.promptCaching !== undefined ? { promptCaching: opts.promptCaching } : {}),
+    ...(opts.responseFormat !== undefined ? { responseFormat: opts.responseFormat } : {}),
     ...(opts.stream !== undefined ? { stream: opts.stream } : {}),
     ...(opts.reasoningEffort !== undefined ? { reasoningEffort: opts.reasoningEffort } : {}),
   });
@@ -101,12 +107,15 @@ export async function buildProvider(opts: BuildProviderOptions): Promise<BuiltPr
     rawModel: primary.getRawModel(),
     contextWindowHint: primary.getContextWindowHint(),
   });
+  const getPromptCaching = (): boolean | undefined => primary.getPromptCaching?.();
 
   if (opts.fallbackProvider) {
     const fallback: ConfigurableProvider = mod.createProviderFromPreset(opts.fallbackProvider, {
       model: opts.fallbackModel,
       maxTokens: opts.maxTokens,
       streamingBus: opts.streamingBus,
+      ...(opts.promptCaching !== undefined ? { promptCaching: opts.promptCaching } : {}),
+      ...(opts.responseFormat !== undefined ? { responseFormat: opts.responseFormat } : {}),
       ...(opts.stream !== undefined ? { stream: opts.stream } : {}),
       ...(opts.reasoningEffort !== undefined ? { reasoningEffort: opts.reasoningEffort } : {}),
     });
@@ -119,6 +128,7 @@ export async function buildProvider(opts: BuildProviderOptions): Promise<BuiltPr
       contextWindowHint: primary.getContextWindowHint() ?? resolvedPrimary.contextWindowHint,
       maxTokens: primary.getMaxTokens(),
       baseUrl: resolvedPrimary.baseURL,
+      promptCaching: getPromptCaching(),
       onSwitchModel: (nextModel: string) => primary.setModel(nextModel),
       getModelInfo,
       getMaxTokens: () => primary.getMaxTokens(),
@@ -126,6 +136,7 @@ export async function buildProvider(opts: BuildProviderOptions): Promise<BuiltPr
         primary.setMaxTokens(n);
         fallback.setMaxTokens(n);
       },
+      getPromptCaching,
     };
   }
 
@@ -137,10 +148,12 @@ export async function buildProvider(opts: BuildProviderOptions): Promise<BuiltPr
     contextWindowHint: primary.getContextWindowHint() ?? resolvedPrimary.contextWindowHint,
     maxTokens: primary.getMaxTokens(),
     baseUrl: resolvedPrimary.baseURL,
+    promptCaching: getPromptCaching(),
     onSwitchModel: (nextModel: string) => primary.setModel(nextModel),
     getModelInfo,
     getMaxTokens: () => primary.getMaxTokens(),
     onSetMaxTokens: (n: number) => primary.setMaxTokens(n),
+    getPromptCaching,
   };
 }
 

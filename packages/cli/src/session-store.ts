@@ -240,6 +240,106 @@ export class SessionStore {
     return true;
   }
 
+  search(
+    query: string,
+    opts: { workspaceRoot?: string; limit?: number } = {},
+  ): SessionIndexEntry[] {
+    const q = query.trim().toLowerCase();
+    if (!q) return [];
+    const entries = this.list({ workspaceRoot: opts.workspaceRoot });
+    const matched: SessionIndexEntry[] = [];
+
+    for (const entry of entries) {
+      const metaHit =
+        entry.id.toLowerCase().includes(q) ||
+        entry.title.toLowerCase().includes(q) ||
+        entry.model.toLowerCase().includes(q) ||
+        entry.provider.toLowerCase().includes(q);
+      if (metaHit) {
+        matched.push(entry);
+        continue;
+      }
+      const full = this.load(entry.id);
+      if (full) {
+        const msgHit = full.messages.some(
+          (m) => typeof m.content === "string" && m.content.toLowerCase().includes(q),
+        );
+        if (msgHit) {
+          matched.push(entry);
+        }
+      }
+    }
+
+    if (opts.limit !== undefined && opts.limit > 0) {
+      return matched.slice(0, opts.limit);
+    }
+    return matched;
+  }
+
+  prune(opts: {
+    keep?: number;
+    olderThanDays?: number;
+    workspaceRoot?: string;
+    nowMs?: number;
+  }): { removed: string[]; kept: number } {
+    const { keep, olderThanDays, workspaceRoot } = opts;
+    if (keep === undefined && olderThanDays === undefined) {
+      return { removed: [], kept: this.list({ workspaceRoot }).length };
+    }
+
+    const nowMs = opts.nowMs ?? Date.now();
+    const cutoffMs =
+      olderThanDays !== undefined && Number.isFinite(olderThanDays) && olderThanDays > 0
+        ? nowMs - olderThanDays * 86_400_000
+        : undefined;
+
+    const fullIndex = this.readIndex();
+    const targetWs = workspaceRoot ? resolve(workspaceRoot) : undefined;
+
+    const scoped = fullIndex
+      .filter((e) => !targetWs || (Boolean(e.workspaceRoot) && resolve(e.workspaceRoot) === targetWs))
+      .sort(compareUpdatedDesc);
+
+    const toRemove = new Set<string>();
+    for (let i = 0; i < scoped.length; i++) {
+      const entry = scoped[i]!;
+      const overKeep = keep !== undefined && i >= keep;
+      let tooOld = false;
+      if (cutoffMs !== undefined) {
+        const ts = Date.parse(entry.updatedAt || entry.createdAt);
+        if (Number.isFinite(ts) && ts < cutoffMs) {
+          tooOld = true;
+        }
+      }
+      if (overKeep || tooOld) {
+        toRemove.add(entry.id);
+      }
+    }
+
+    const removed: string[] = [];
+    for (const id of toRemove) {
+      const file = this.sessionFile(id);
+      if (existsSync(file)) {
+        try {
+          unlinkSync(file);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+      removed.push(id);
+    }
+
+    if (toRemove.size > 0) {
+      const remaining = fullIndex.filter((e) => !toRemove.has(e.id));
+      this.writeIndex(remaining);
+    }
+
+    return {
+      removed,
+      kept: scoped.length - toRemove.size,
+    };
+  }
+
   formatMarkdown(session: SavedSession): string {
     const costUsd = typeof session.costUsd === "number" && Number.isFinite(session.costUsd)
       ? session.costUsd

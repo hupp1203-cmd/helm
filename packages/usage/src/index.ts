@@ -14,4 +14,5 @@ export type {
   BudgetCheckResult,
   UsageRecord,
   UsageStats,
+  PeriodStats,
 } from "./types.js";

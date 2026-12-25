@@ -1608,5 +1608,120 @@ describe("OpenAICompatibleProvider", () => {
       const arg2 = mockClient.chat.completions.create.mock.calls[1][0] as MockCreateArgs;
       expect("reasoning_effort" in arg2).toBe(false);
     });
+
+    it("forwards responseFormat (json_object & json_schema) and supports live getResponseFormat/setResponseFormat", async () => {
+      const mockClient = createMockClient([textChunk('{"ok":true}', "stop")]);
+      const schemaFmt = {
+        type: "json_schema" as const,
+        name: "answer_schema",
+        schema: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] },
+        strict: true,
+      };
+      const provider = makeProvider({ responseFormat: schemaFmt });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (provider as any).client = mockClient;
+
+      expect(provider.getResponseFormat()).toEqual(schemaFmt);
+      await provider.send([{ role: "user", content: "Return JSON" }]);
+      const arg1 = mockClient.chat.completions.create.mock.calls[0][0] as MockCreateArgs;
+      expect(arg1.response_format).toEqual({
+        type: "json_schema",
+        json_schema: {
+          name: "answer_schema",
+          schema: schemaFmt.schema,
+          strict: true,
+        },
+      });
+
+      provider.setResponseFormat({ type: "json_object" });
+      expect(provider.getResponseFormat()).toEqual({ type: "json_object" });
+      await provider.send([{ role: "user", content: "Return JSON obj" }]);
+      const arg2 = mockClient.chat.completions.create.mock.calls[1][0] as MockCreateArgs;
+      expect(arg2.response_format).toEqual({ type: "json_object" });
+
+      provider.setResponseFormat(undefined);
+      expect(provider.getResponseFormat()).toBeUndefined();
+      await provider.send([{ role: "user", content: "Plain" }]);
+      const arg3 = mockClient.chat.completions.create.mock.calls[2][0] as MockCreateArgs;
+      expect("response_format" in arg3).toBe(false);
+    });
+
+    it("falls back from json_schema to json_object on HTTP 400 (including alongside stream_options fallback) and resets on setModel", async () => {
+      const streamOptsErr = Object.assign(new Error("400 Unsupported param: stream_options"), {
+        status: 400,
+      });
+      const schemaErr = Object.assign(
+        new Error("400 response_format type json_schema is not supported"),
+        { status: 400 },
+      );
+      const mockClient = createMockClient([]);
+      vi.mocked(mockClient.chat.completions.create)
+        .mockRejectedValueOnce(streamOptsErr)
+        .mockRejectedValueOnce(schemaErr)
+        .mockResolvedValueOnce(mockStream([textChunk('{"ok":true}', "stop")]))
+        .mockResolvedValueOnce(mockStream([textChunk('{"ok":true}', "stop")]))
+        .mockResolvedValueOnce(mockStream([textChunk('{"ok":true}', "stop")]));
+
+      const provider = makeProvider({
+        responseFormat: {
+          type: "json_schema",
+          name: "res",
+          schema: { type: "object" },
+        },
+      });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (provider as any).client = mockClient;
+
+      // Turn 1: drops stream_options on first 400, downgrades json_schema -> json_object on second 400
+      const res1 = asAssistant(await provider.send([{ role: "user", content: "Go" }]));
+      expect(res1.content).toBe('{"ok":true}');
+      expect(mockClient.chat.completions.create).toHaveBeenCalledTimes(3);
+      expect((mockClient.chat.completions.create.mock.calls[0][0] as MockCreateArgs).response_format).toMatchObject({
+        type: "json_schema",
+      });
+      expect((mockClient.chat.completions.create.mock.calls[2][0] as MockCreateArgs).response_format).toEqual({
+        type: "json_object",
+      });
+
+      // Turn 2: stays downgraded to json_object directly (1 call)
+      await provider.send([{ role: "user", content: "Next" }]);
+      expect(mockClient.chat.completions.create).toHaveBeenCalledTimes(4);
+      expect((mockClient.chat.completions.create.mock.calls[3][0] as MockCreateArgs).response_format).toEqual({
+        type: "json_object",
+      });
+
+      // After setModel(), json_schema is tried again
+      provider.setModel("gpt-4.1");
+      await provider.send([{ role: "user", content: "Retry schema" }]);
+      expect((mockClient.chat.completions.create.mock.calls[4][0] as MockCreateArgs).response_format).toMatchObject({
+        type: "json_schema",
+      });
+    });
+
+    it("falls back from json_schema to json_object on HTTP 400 in non-streaming mode", async () => {
+      const schemaErr = Object.assign(new Error("Invalid response_format"), { status: 400 });
+      const createMock = vi
+        .fn()
+        .mockRejectedValueOnce(schemaErr)
+        .mockResolvedValueOnce({
+          choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: '{"a":1}' } }],
+        });
+      const provider = makeProvider({
+        stream: false,
+        responseFormat: { type: "json_schema", name: "ns_schema", schema: { type: "object" } },
+      });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (provider as any).client = { chat: { completions: { create: createMock } } };
+
+      const res = asAssistant(await provider.send([{ role: "user", content: "Go" }]));
+      expect(res.content).toBe('{"a":1}');
+      expect(createMock).toHaveBeenCalledTimes(2);
+      expect((createMock.mock.calls[0][0] as MockCreateArgs).response_format).toMatchObject({
+        type: "json_schema",
+      });
+      expect((createMock.mock.calls[1][0] as MockCreateArgs).response_format).toEqual({
+        type: "json_object",
+      });
+    });
   });
 });

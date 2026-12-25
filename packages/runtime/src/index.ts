@@ -40,9 +40,14 @@ export type {
   ApplyPatchFileResult,
 } from "./file-tools.js";
 export {
+  validateBranchName,
+  isSensitivePath,
   createGitStatusTool,
   createGitDiffTool,
   createGitLogTool,
+  createGitBranchTool,
+  createGitStageTool,
+  createGitCommitTool,
   registerGitTools,
   GIT_TOOL_RISK_LEVELS,
 } from "./git-tools.js";
@@ -86,7 +91,13 @@ export {
   BACKGROUND_TOOL_RISK_LEVELS,
 } from "./bash-tool.js";
 export type { BashToolOptions } from "./bash-tool.js";
-export { Compaction } from "./compaction.js";
-export type { CompactionOptions, CompactionStrategy, CompactionResult } from "./compaction.js";
+export { Compaction, pruneToolOutputs } from "./compaction.js";
+export type {
+  CompactionOptions,
+  CompactionStrategy,
+  CompactionResult,
+  PruneToolOutputsOptions,
+  PruneToolOutputsResult,
+} from "./compaction.js";
 export { SubagentRuntime, createSubagentTool } from "./subagent-runtime.js";
 export type { SubagentRuntimeOptions, SubagentSpawnArgs, SubagentResult } from "./subagent-runtime.js";

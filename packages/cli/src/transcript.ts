@@ -378,6 +378,10 @@ const ARG_PRIORITY = [
   "todos",
   "edits",
   "patch",
+  "name",
+  "paths",
+  "message",
+  "action",
   "content",
 ] as const;
 
@@ -505,9 +509,9 @@ function isRecord(v: unknown): v is Record<string, unknown> {
  * Produce a crisp, human-readable 1-line summary for a completed tool call.
  * Understands Helm's built-in tool JSON payloads (`bash`, `bash_output`,
  * `bash_kill`, `apply_patch`, `git_status`, `git_diff`, `git_log`,
- * `todo_write`, `todo_read`, `read`, `write`, `edit`, `multi_edit`,
- * `delete_file`, `ls`, `glob`, `grep`, `web_fetch`) and falls back gracefully
- * for custom/MCP/plain-text outputs.
+ * `git_branch`, `git_stage`, `git_commit`, `todo_write`, `todo_read`,
+ * `read`, `write`, `edit`, `multi_edit`, `delete_file`, `ls`, `glob`,
+ * `grep`, `web_fetch`) and falls back gracefully for custom/MCP/plain-text outputs.
  */
 export function formatToolSummary(toolName: string, cleanedOutput: string): string {
   const trimmed = cleanedOutput.trim();
@@ -591,6 +595,51 @@ export function formatToolSummary(toolName: string, cleanedOutput: string): stri
           });
           if (files.length > 3) details.push(`+${files.length - 3} more`);
           return truncateSummary(`${base}: ${details.join(", ")}`);
+        }
+        break;
+      }
+
+      case "git_branch": {
+        if (parsed.action === "list" && Array.isArray(parsed.branches)) {
+          const n = parsed.branches.length;
+          const cur = typeof parsed.current === "string" && parsed.current ? ` (current: ${parsed.current})` : "";
+          return truncateSummary(`${n} ${n === 1 ? "branch" : "branches"}${cur}`);
+        }
+        if (parsed.action === "create" && typeof parsed.branch === "string") {
+          return truncateSummary(`created branch ${parsed.branch}`);
+        }
+        if (parsed.action === "checkout" && typeof parsed.branch === "string") {
+          return truncateSummary(`checked out ${parsed.branch}`);
+        }
+        break;
+      }
+
+      case "git_stage": {
+        if (Array.isArray(parsed.staged)) {
+          const files = parsed.staged.filter((f): f is string => typeof f === "string");
+          const n = files.length;
+          if (n === 0) return "staged 0 files";
+          return truncateSummary(
+            `staged ${n} ${n === 1 ? "file" : "files"} (${files[0]!}${n > 1 ? ", …" : ""})`,
+          );
+        }
+        break;
+      }
+
+      case "git_commit": {
+        if (parsed.committed === true) {
+          const shortHash =
+            typeof parsed.shortHash === "string" && parsed.shortHash
+              ? parsed.shortHash
+              : typeof parsed.hash === "string"
+                ? parsed.hash.slice(0, 7)
+                : "";
+          const msg = typeof parsed.message === "string" ? parsed.message : "";
+          const fileCount = Array.isArray(parsed.files) ? parsed.files.length : 0;
+          const countPart = fileCount > 0 ? ` (${fileCount} ${fileCount === 1 ? "file" : "files"})` : "";
+          return truncateSummary(
+            `committed ${shortHash}${msg ? ` "${msg}"` : ""}${countPart}`.trim(),
+          );
         }
         break;
       }

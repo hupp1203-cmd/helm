@@ -6,7 +6,7 @@ export {
   type TokenUsageSummary,
   type Provider,
 } from "./provider.js";
-export { type Tool } from "./tool.js";
+export { type Tool, type ToolExecutionContext } from "./tool.js";
 export {
   type StreamingEvent,
   type StreamingStats,

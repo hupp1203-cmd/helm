@@ -368,9 +368,19 @@ export class UsageTracker {
     return this.storage.getDailyStats();
   }
 
+  /** Get rolling 7-day weekly stats. */
+  getWeeklyStats() {
+    return this.storage.getWeeklyStats();
+  }
+
   /** Get monthly stats. */
   getMonthlyStats() {
     return this.storage.getMonthlyStats();
+  }
+
+  /** Prune stored usage records older than `days` days; returns removed record count. */
+  pruneUsage(days: number): number {
+    return this.storage.pruneOlderThan(days);
   }
 }
 

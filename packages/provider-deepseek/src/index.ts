@@ -17,6 +17,13 @@ export {
   type AnthropicToolDef,
   type ConvertedAnthropicMessages,
 } from "./anthropic-provider.js";
+export {
+  validateJsonSchema,
+  extractJsonFromText,
+  type ResponseFormatOption,
+  type JsonSchemaValidationResult,
+  type ExtractJsonResult,
+} from "./json-schema.js";
 export { OpenAITokenCounter } from "./token-counter.js";
 export {
   PROVIDER_PRESETS,

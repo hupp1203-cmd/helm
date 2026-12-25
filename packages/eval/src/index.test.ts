@@ -915,3 +915,194 @@ describe("formatEvalMarkdown", () => {
     expect(emptyMd).toContain("_No eval cases executed._");
   });
 });
+
+// ── Suite-level providers & JSON assertions tests ─────────────────────────
+
+describe("json:valid and json:has-keys assertions", () => {
+  it("validates bare JSON, ```json fenced blocks, and fails on invalid JSON or missing assistant message", () => {
+    expect(
+      evaluateAssertion(
+        { type: "json:valid" },
+        [],
+        [{ role: "assistant", content: '{"ok":true,"count":3}' }],
+      ).pass,
+    ).toBe(true);
+
+    expect(
+      evaluateAssertion(
+        { type: "json:valid" },
+        [],
+        [{ role: "assistant", content: 'Here is the JSON:\n```json\n{"status":"ok"}\n```' }],
+      ).pass,
+    ).toBe(true);
+
+    expect(
+      evaluateAssertion(
+        { type: "json:valid" },
+        [],
+        [{ role: "assistant", content: "```\n[1, 2, 3]\n```" }],
+      ).pass,
+    ).toBe(true);
+
+    const invalid = evaluateAssertion(
+      { type: "json:valid" },
+      [],
+      [{ role: "assistant", content: "not valid json" }],
+    );
+    expect(invalid.pass).toBe(false);
+    expect(invalid.message).toContain("not valid JSON");
+
+    const empty = evaluateAssertion({ type: "json:valid" }, [], []);
+    expect(empty.pass).toBe(false);
+    expect(empty.message).toContain("no assistant message");
+  });
+
+  it("checks required keys via both `expected` and `keys` fields and rejects non-objects", () => {
+    const fencedMsg: Message[] = [
+      { role: "assistant", content: '```json\n{"name":"helm","version":2,"ok":true}\n```' },
+    ];
+    expect(
+      evaluateAssertion({ type: "json:has-keys", expected: ["name", "version"] }, [], fencedMsg).pass,
+    ).toBe(true);
+    expect(
+      evaluateAssertion({ type: "json:has-keys", keys: ["name", "ok"] }, [], fencedMsg).pass,
+    ).toBe(true);
+
+    const missing = evaluateAssertion(
+      { type: "json:has-keys", expected: ["name", "missingKey", "otherKey"] },
+      [],
+      fencedMsg,
+    );
+    expect(missing.pass).toBe(false);
+    expect(missing.message).toContain("missingKey, otherKey");
+
+    const arrRes = evaluateAssertion(
+      { type: "json:has-keys", expected: ["id"] },
+      [],
+      [{ role: "assistant", content: "[1, 2, 3]" }],
+    );
+    expect(arrRes.pass).toBe(false);
+    expect(arrRes.message).toContain("got array");
+
+    const nullRes = evaluateAssertion(
+      { type: "json:has-keys", expected: ["id"] },
+      [],
+      [{ role: "assistant", content: "null" }],
+    );
+    expect(nullRes.pass).toBe(false);
+    expect(nullRes.message).toContain("got null");
+
+    // Journal assistant:text fallback when capturedMessages is empty
+    const journalEvents: RunEvent[] = [
+      makeEvent({ type: "assistant:text", turnIndex: 0, content: '{"a":1,"b":2}' }),
+    ];
+    expect(
+      evaluateAssertion({ type: "json:has-keys", expected: ["a", "b"] }, journalEvents, []).pass,
+    ).toBe(true);
+  });
+});
+
+describe("EvalSuiteOptions defaultProvider & providerFactory", () => {
+  const runner = new EvalRunner();
+
+  it("runs an entire suite using defaultProvider while letting per-case provider take precedence", async () => {
+    const defaultProvider: Provider = {
+      async send(messages) {
+        const lastUser = [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
+        return {
+          role: "assistant",
+          content: JSON.stringify({ prompt: lastUser, source: "default" }),
+        };
+      },
+    };
+    const customProvider: Provider = {
+      async send() {
+        return {
+          role: "assistant",
+          content: JSON.stringify({ prompt: "custom", source: "case-override" }),
+        };
+      },
+    };
+
+    const cases: EvalCase[] = [
+      {
+        name: "no-script-uses-default",
+        userMessage: "alpha",
+        assertions: [
+          { type: "json:valid" },
+          { type: "json:has-keys", expected: ["prompt", "source"] },
+          { type: "final:answer", contains: '"source":"default"' },
+        ],
+      },
+      {
+        name: "scripted-case-overridden-by-default-provider",
+        userMessage: "beta",
+        script: [{ role: "assistant", content: "should be ignored when defaultProvider is set" }],
+        assertions: [
+          { type: "json:valid" },
+          { type: "final:answer", contains: '"prompt":"beta"' },
+        ],
+      },
+      {
+        name: "explicit-case-provider-wins",
+        provider: customProvider,
+        assertions: [
+          { type: "json:valid" },
+          { type: "final:answer", contains: '"source":"case-override"' },
+        ],
+      },
+    ];
+
+    const res = await runner.runSuite(cases, { defaultProvider });
+    expect(res.passedCases).toBe(3);
+    expect(res.failedCases).toBe(0);
+  });
+
+  it("uses providerFactory per case for concurrent suites and handles factory errors cleanly", async () => {
+    const createdFor: string[] = [];
+    const cases: EvalCase[] = [
+      {
+        name: "case-a",
+        assertions: [
+          { type: "json:valid" },
+          { type: "json:has-keys", expected: ["caseName"] },
+        ],
+      },
+      {
+        name: "case-b",
+        assertions: [
+          { type: "json:valid" },
+          { type: "json:has-keys", expected: ["caseName"] },
+        ],
+      },
+      {
+        name: "case-boom",
+        assertions: [{ type: "no:error" }],
+      },
+    ];
+
+    const res = await runner.runSuite(cases, {
+      concurrency: 2,
+      providerFactory: (evalCase) => {
+        createdFor.push(evalCase.name);
+        if (evalCase.name === "case-boom") {
+          throw new Error("factory boom");
+        }
+        return {
+          async send() {
+            return {
+              role: "assistant",
+              content: `\`\`\`json\n{"caseName":"${evalCase.name}"}\n\`\`\``,
+            };
+          },
+        };
+      },
+    });
+
+    expect(createdFor.sort()).toEqual(["case-a", "case-b", "case-boom"]);
+    expect(res.passedCases).toBe(2);
+    expect(res.failedCases).toBe(1);
+    expect(res.cases[2]!.caseName).toBe("case-boom");
+    expect(res.cases[2]!.results[0]!.message).toContain("factory boom");
+  });
+});

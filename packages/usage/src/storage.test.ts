@@ -114,4 +114,91 @@ describe("UsageStorage", () => {
     const records = storage.loadToday();
     expect(records).toHaveLength(2);
   });
+
+  it("computes rolling 7-day weekly stats excluding older records", async () => {
+    const { writeFileSync } = await import("node:fs");
+    const utcDayOffset = (daysAgo: number) => {
+      const now = new Date();
+      const d = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - daysAgo, 12, 0, 0),
+      );
+      return { dateStr: d.toISOString().slice(0, 10), iso: d.toISOString() };
+    };
+
+    const today = utcDayOffset(0);
+    const threeDaysAgo = utcDayOffset(3);
+    const sixDaysAgo = utcDayOffset(6);
+    const eightDaysAgo = utcDayOffset(8);
+
+    writeFileSync(
+      join(tempDir, `${today.dateStr}.jsonl`),
+      JSON.stringify({ ...SAMPLE_RECORD, session_id: "s-today", timestamp: today.iso }) + "\n",
+    );
+    writeFileSync(
+      join(tempDir, `${threeDaysAgo.dateStr}.jsonl`),
+      JSON.stringify({ ...SAMPLE_RECORD, session_id: "s-3d", timestamp: threeDaysAgo.iso }) + "\n",
+    );
+    writeFileSync(
+      join(tempDir, `${sixDaysAgo.dateStr}.jsonl`),
+      JSON.stringify({ ...SAMPLE_RECORD, session_id: "s-6d", timestamp: sixDaysAgo.iso }) + "\n",
+    );
+    // Outside rolling 7-day window — must NOT be included
+    writeFileSync(
+      join(tempDir, `${eightDaysAgo.dateStr}.jsonl`),
+      JSON.stringify({ ...SAMPLE_RECORD, session_id: "s-8d", timestamp: eightDaysAgo.iso }) + "\n",
+    );
+
+    const storage = new UsageStorage(tempDir);
+    const weekly = storage.getWeeklyStats();
+    expect(weekly.sessions).toBe(3);
+    expect(weekly.total_input_tokens).toBe(3000);
+    expect(weekly.total_cost).toBeCloseTo(0.000245 * 3, 6);
+    expect(weekly.period_start).toBe(sixDaysAgo.iso);
+    expect(weekly.period_end).toBe(today.iso);
+  });
+
+  it("prunes records older than N days via atomic rewrite and deletes emptied day files", async () => {
+    const { writeFileSync, existsSync, readdirSync } = await import("node:fs");
+    const nowMs = Date.now();
+    const oldIso = new Date(nowMs - 40 * 86_400_000).toISOString();
+    const oldDay = oldIso.slice(0, 10);
+    const recentIso = new Date(nowMs - 2 * 86_400_000).toISOString();
+    const recentDay = recentIso.slice(0, 10);
+
+    // Entirely old day file (2 records -> file deleted)
+    writeFileSync(
+      join(tempDir, `${oldDay}.jsonl`),
+      [
+        JSON.stringify({ ...SAMPLE_RECORD, session_id: "old-1", timestamp: oldIso }),
+        JSON.stringify({ ...SAMPLE_RECORD, session_id: "old-2", timestamp: oldIso }),
+      ].join("\n") + "\n",
+    );
+    // Mixed day file (1 old record + 1 recent record -> atomically rewritten with 1 kept)
+    writeFileSync(
+      join(tempDir, `${recentDay}.jsonl`),
+      [
+        JSON.stringify({ ...SAMPLE_RECORD, session_id: "old-mixed", timestamp: oldIso }),
+        JSON.stringify({ ...SAMPLE_RECORD, session_id: "recent-1", timestamp: recentIso }),
+      ].join("\n") + "\n",
+    );
+    // Non-usage file must stay untouched
+    writeFileSync(join(tempDir, "notes.txt"), "keep me", "utf-8");
+
+    const storage = new UsageStorage(tempDir);
+    expect(storage.pruneOlderThan(-1)).toBe(0);
+    expect(storage.pruneOlderThan(Number.NaN)).toBe(0);
+
+    const removed = storage.pruneOlderThan(30);
+    expect(removed).toBe(3);
+    expect(existsSync(join(tempDir, `${oldDay}.jsonl`))).toBe(false);
+    expect(existsSync(join(tempDir, "notes.txt"))).toBe(true);
+
+    const remaining = storage.loadDay(recentDay);
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0]!.session_id).toBe("recent-1");
+
+    // No stray .tmp files left behind
+    const filesLeft = readdirSync(tempDir);
+    expect(filesLeft.some((f) => f.includes(".tmp."))).toBe(false);
+  });
 });

@@ -25,6 +25,33 @@ export interface CompactionOptions {
   keepRecentTurns?: number;
   /** System prompt to always preserve. */
   systemPrompt?: string | null;
+  /**
+   * When true, prune oversized stale tool outputs outside the most recent
+   * `keepRecentTurns` turns before invoking summarize/truncate compaction
+   * (zero-LLM fast path). Default: false.
+   */
+  pruneStaleToolOutputs?: boolean;
+  /**
+   * Character length threshold above which stale tool outputs are pruned
+   * when `pruneStaleToolOutputs` is enabled. Default: 2000.
+   */
+  pruneThresholdChars?: number;
+}
+
+export interface PruneToolOutputsOptions {
+  /** Number of most recent turns whose tool outputs are kept intact. Default: 2. */
+  keepRecentTurns?: number;
+  /** Maximum characters to keep unpruned in older tool messages. Default: 2000. */
+  maxToolOutputChars?: number;
+}
+
+export interface PruneToolOutputsResult {
+  /** New message list with stale oversized tool outputs replaced by concise previews. */
+  messages: Message[];
+  /** Number of tool messages pruned. */
+  prunedCount: number;
+  /** Total characters saved across all pruned tool messages. */
+  charsSaved: number;
 }
 
 export interface CompactionResult {
@@ -42,8 +69,12 @@ export interface CompactionResult {
   tokensEstimatedBefore: number;
   /** Estimated tokens after compaction. */
   tokensEstimatedAfter: number;
-  /** Human-readable summary (only for "summarize" strategy). */
+  /** Human-readable summary (only for "summarize" strategy or pruning). */
   summaryText?: string;
+  /** Number of stale tool outputs pruned when pruneStaleToolOutputs fast-path ran. */
+  prunedToolOutputs?: number;
+  /** Characters saved by stale tool output pruning. */
+  pruneCharsSaved?: number;
 }
 
 // ── Turn grouping helpers ───────────────────────────────────────────────────
@@ -101,6 +132,71 @@ function splitIntoTurns(messages: Message[]): {
 /** Flatten turns back into a message list. */
 function turnsToMessages(turns: Turn[]): Message[] {
   return turns.flatMap((t) => t.messages);
+}
+
+const DEFAULT_PRUNE_KEEP_RECENT_TURNS = 2;
+const DEFAULT_PRUNE_THRESHOLD_CHARS = 2000;
+
+/**
+ * Fast, zero-LLM pre-compaction pruning of stale oversized tool outputs.
+ *
+ * Replaces `tool` messages outside the most recent `keepRecentTurns` turns
+ * whose content exceeds `maxToolOutputChars` with a concise head+tail preview
+ * while preserving `toolCallId` pairing and leaving recent turns untouched.
+ */
+export function pruneToolOutputs(
+  messages: Message[],
+  opts?: PruneToolOutputsOptions,
+): PruneToolOutputsResult {
+  const keepRecentTurns = opts?.keepRecentTurns ?? DEFAULT_PRUNE_KEEP_RECENT_TURNS;
+  const maxToolOutputChars = opts?.maxToolOutputChars ?? DEFAULT_PRUNE_THRESHOLD_CHARS;
+
+  if (!Number.isInteger(keepRecentTurns) || keepRecentTurns < 0) {
+    throw new Error("keepRecentTurns must be a non-negative integer");
+  }
+  if (!Number.isFinite(maxToolOutputChars) || maxToolOutputChars <= 0) {
+    throw new Error("maxToolOutputChars must be a positive finite number");
+  }
+
+  const { systemMessages, turns } = splitIntoTurns(messages);
+  const protectedStart = Math.max(0, turns.length - keepRecentTurns);
+
+  const out: Message[] = [...systemMessages];
+  let prunedCount = 0;
+  let charsSaved = 0;
+
+  const previewBudget = Math.min(400, Math.max(40, Math.floor(maxToolOutputChars / 4)));
+  const headLen = Math.ceil(previewBudget / 2);
+  const tailLen = Math.floor(previewBudget / 2);
+
+  for (let t = 0; t < turns.length; t++) {
+    const turn = turns[t]!;
+    if (t >= protectedStart) {
+      out.push(...turn.messages);
+      continue;
+    }
+
+    for (const msg of turn.messages) {
+      if (msg.role === "tool" && msg.content.length > maxToolOutputChars) {
+        const head = msg.content.slice(0, headLen).replace(/\s+/g, " ").trim();
+        const tail = msg.content.slice(-tailLen).replace(/\s+/g, " ").trim();
+        const preview =
+          head && tail && msg.content.length > headLen + tailLen
+            ? `${head} ... ${tail}`
+            : head || tail;
+        const prunedContent = `[Pruned tool output: original ${msg.content.length} chars; preview: ${preview}]`;
+        if (prunedContent.length < msg.content.length) {
+          prunedCount++;
+          charsSaved += msg.content.length - prunedContent.length;
+          out.push({ ...msg, content: prunedContent });
+          continue;
+        }
+      }
+      out.push(msg);
+    }
+  }
+
+  return { messages: out, prunedCount, charsSaved };
 }
 
 /** Build a simple context window for token estimation. */
@@ -166,6 +262,8 @@ export class Compaction {
   private tokenCounter: TokenCounter;
   private keepRecentTurns: number;
   private systemPrompt: string | null;
+  private pruneStaleToolOutputs: boolean;
+  private pruneThresholdChars: number;
 
   constructor(options: CompactionOptions) {
     this.strategy = options.strategy ?? "summarize";
@@ -177,6 +275,12 @@ export class Compaction {
     }
     this.keepRecentTurns = keepRecentTurns;
     this.systemPrompt = options.systemPrompt ?? null;
+    this.pruneStaleToolOutputs = options.pruneStaleToolOutputs === true;
+    const pruneThresholdChars = options.pruneThresholdChars ?? DEFAULT_PRUNE_THRESHOLD_CHARS;
+    if (!Number.isFinite(pruneThresholdChars) || pruneThresholdChars <= 0) {
+      throw new Error("pruneThresholdChars must be a positive finite number");
+    }
+    this.pruneThresholdChars = pruneThresholdChars;
 
     if (this.strategy === "summarize" && !this.provider) {
       throw new Error(
@@ -216,6 +320,36 @@ export class Compaction {
       toolDefs,
       this.systemPrompt,
     );
+
+    // Optional zero-LLM fast path: prune oversized stale tool outputs first
+    if (this.pruneStaleToolOutputs) {
+      const pruned = pruneToolOutputs(messages, {
+        keepRecentTurns: this.keepRecentTurns,
+        maxToolOutputChars: this.pruneThresholdChars,
+      });
+      if (pruned.prunedCount > 0) {
+        const tokensAfterPrune = estimateTokens(
+          pruned.messages,
+          this.tokenCounter,
+          toolDefs,
+          this.systemPrompt,
+        );
+        if (tokensAfterPrune < tokensBefore) {
+          return {
+            messages: pruned.messages,
+            didCompact: true,
+            strategyUsed: "truncate",
+            messageCountBefore: messages.length,
+            messageCountAfter: pruned.messages.length,
+            tokensEstimatedBefore: tokensBefore,
+            tokensEstimatedAfter: tokensAfterPrune,
+            prunedToolOutputs: pruned.prunedCount,
+            pruneCharsSaved: pruned.charsSaved,
+            summaryText: `Pruned ${pruned.prunedCount} stale tool output(s) (saved ${pruned.charsSaved} chars)`,
+          };
+        }
+      }
+    }
 
     const { systemMessages, turns } = splitIntoTurns(messages);
 

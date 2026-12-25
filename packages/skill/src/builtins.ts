@@ -38,6 +38,8 @@ export interface BuiltinDeps {
   getUsageStatus?: () => { session: string; daily: string };
   /** Get detailed cost breakdown & cache savings (for `/cost`). */
   getCostBreakdown?: () => string;
+  /** Get recent user prompt history entries (for `/history [n]`). */
+  getPromptHistory?: (limit?: number) => string[];
   /** Get real API token totals for the current session (for `/stats`). */
   getTokenUsage?: () => TokenUsageSnapshot | undefined;
   /** Get memory store (if available). */
@@ -64,6 +66,7 @@ export function createBuiltinSkills(deps: BuiltinDeps): Skill[] {
     createHooksSkill(deps),
     createUsageSkill(deps),
     createCostSkill(deps),
+    createHistorySkill(deps),
     createMemorySkill(deps),
   ];
 }
@@ -252,6 +255,45 @@ export function createCostSkill(deps: BuiltinDeps): Skill {
       const breakdown = deps.getCostBreakdown?.();
       if (!breakdown) return "Cost breakdown not available.";
       return breakdown;
+    },
+  };
+}
+
+const DEFAULT_HISTORY_LIMIT = 20;
+
+/** Create the `/history [n]` built-in skill showing recent numbered prompts (default last 20). */
+export function createHistorySkill(deps: BuiltinDeps): Skill {
+  return {
+    name: "history",
+    description: "Show recent prompt history (/history [n])",
+    handler: async (input, _ctx) => {
+      if (!deps.getPromptHistory) return "Prompt history not available.";
+
+      const trimmed = input.trim();
+      let limit = DEFAULT_HISTORY_LIMIT;
+      if (trimmed.length > 0) {
+        if (!/^\d+$/.test(trimmed)) {
+          return "Usage: /history [n] (n must be a positive integer)";
+        }
+        const parsed = Number.parseInt(trimmed, 10);
+        if (!Number.isSafeInteger(parsed) || parsed < 1) {
+          return "Usage: /history [n] (n must be a positive integer)";
+        }
+        limit = parsed;
+      }
+
+      const entries = deps.getPromptHistory(limit);
+      if (!entries || entries.length === 0) {
+        return "No prompt history yet.";
+      }
+
+      const shown = entries.length > limit ? entries.slice(-limit) : entries;
+      const padWidth = String(shown.length).length;
+      const lines = shown.map((entry, idx) => {
+        const singleLine = entry.replace(/\r?\n/g, " ↵ ").trim();
+        return `  ${String(idx + 1).padStart(padWidth)}. ${singleLine}`;
+      });
+      return `Prompt history (${shown.length}):\n${lines.join("\n")}`;
     },
   };
 }

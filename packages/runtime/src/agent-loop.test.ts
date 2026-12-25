@@ -2413,4 +2413,115 @@ describe("AgentLoop", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  // ── Real-time tool_output_delta streaming ─────────────────────────────
+
+  it("emits tool_output_delta events on StreamingBus for both sequential and parallel tool calls", async () => {
+    const { StreamingBus } = await import("@helm/core");
+    const dir = await mkdtemp(join(tmpdir(), "helm-tool-stream-"));
+    const journalPath = join(dir, "run.jsonl");
+    const journal = new JsonlJournal(journalPath);
+    await journal.open();
+
+    const toolRuntime = new ToolRuntime();
+    toolRuntime.register({
+      name: "stream_low",
+      description: "read-only streaming tool",
+      riskLevel: RiskLevel.LOW,
+      parameters: {},
+      async execute(args, _signal, ctx) {
+        ctx?.onOutput?.({ stream: "stdout", text: `out:${args.tag}` });
+        return `done:${args.tag}`;
+      },
+    });
+    toolRuntime.register({
+      name: "stream_high",
+      description: "high-risk streaming tool",
+      riskLevel: RiskLevel.HIGH,
+      parameters: {},
+      async execute(_args, _signal, ctx) {
+        ctx?.onOutput?.({ stream: "stdout", text: "build ok\n" });
+        ctx?.onOutput?.({ stream: "stderr", text: "warn\n" });
+        return "built";
+      },
+    });
+
+    const bus = new StreamingBus();
+    const toolDeltas: Array<{
+      toolCallId: string;
+      toolName: string;
+      stream: "stdout" | "stderr";
+      text: string;
+    }> = [];
+    bus.on((ev) => {
+      if (ev.type === "tool_output_delta") {
+        toolDeltas.push({
+          toolCallId: ev.toolCallId,
+          toolName: ev.toolName,
+          stream: ev.stream,
+          text: ev.text,
+        });
+      }
+    });
+
+    const provider = new ScriptedProvider([
+      // Turn 0: parallel read-only tools
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [
+          { id: "tc-p1", name: "stream_low", args: { tag: "A" } },
+          { id: "tc-p2", name: "stream_low", args: { tag: "B" } },
+        ],
+      },
+      // Turn 1: sequential high-risk tool
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [{ id: "tc-s1", name: "stream_high", args: {} }],
+      },
+      { role: "assistant", content: "All done." },
+    ]);
+
+    try {
+      const loop = new AgentLoop(provider, toolRuntime, journal, {
+        maxTurns: 5,
+        parallelReadOnlyTools: true,
+        streamingBus: bus,
+      });
+      const result = await loop.run("stream-tool-run", "Run streaming tools");
+      await journal.close();
+
+      expect(result.exitCode).toBe(0);
+      expect(toolDeltas).toContainEqual({
+        toolCallId: "tc-p1",
+        toolName: "stream_low",
+        stream: "stdout",
+        text: "out:A",
+      });
+      expect(toolDeltas).toContainEqual({
+        toolCallId: "tc-p2",
+        toolName: "stream_low",
+        stream: "stdout",
+        text: "out:B",
+      });
+      expect(toolDeltas).toContainEqual({
+        toolCallId: "tc-s1",
+        toolName: "stream_high",
+        stream: "stdout",
+        text: "build ok\n",
+      });
+      expect(toolDeltas).toContainEqual({
+        toolCallId: "tc-s1",
+        toolName: "stream_high",
+        stream: "stderr",
+        text: "warn\n",
+      });
+      expect(bus.stats.toolOutputDeltaCount).toBe(4);
+      expect(bus.stats.toolOutputChars).toBe("out:A".length + "out:B".length + "build ok\n".length + "warn\n".length);
+    } finally {
+      await journal.close().catch(() => {});
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

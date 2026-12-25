@@ -98,10 +98,42 @@ describe("StreamingBus", () => {
       expect(bus.stats.thinkingTokens).toBe(0);
     });
 
+    it("counts tool_output_delta events and chars", () => {
+      const bus = new StreamingBus();
+      const received: StreamingEvent[] = [];
+      bus.on((e) => received.push(e));
+
+      bus.emit({
+        type: "tool_output_delta",
+        toolCallId: "tc1",
+        toolName: "bash",
+        stream: "stdout",
+        text: "hello\n",
+      });
+      bus.emit({
+        type: "tool_output_delta",
+        toolCallId: "tc1",
+        toolName: "bash",
+        stream: "stderr",
+        text: "warn",
+      });
+
+      expect(received).toHaveLength(2);
+      expect(bus.stats.toolOutputChars).toBe(10);
+      expect(bus.stats.toolOutputDeltaCount).toBe(2);
+    });
+
     it("resetStats clears all counters", () => {
       const bus = new StreamingBus();
       bus.emit({ type: "text_delta", text: "hello" });
       bus.emit({ type: "tool_call_delta", id: "tc1", name: "x", argumentsDelta: "" });
+      bus.emit({
+        type: "tool_output_delta",
+        toolCallId: "tc1",
+        toolName: "bash",
+        stream: "stdout",
+        text: "out",
+      });
       bus.emit({ type: "thinking_delta", text: "hmm" });
 
       bus.resetStats();
@@ -115,6 +147,8 @@ describe("StreamingBus", () => {
         textDeltaCount: 0,
         toolCallDeltaCount: 0,
         thinkingDeltaCount: 0,
+        toolOutputChars: 0,
+        toolOutputDeltaCount: 0,
       };
       expect(bus.stats).toEqual(expected);
     });

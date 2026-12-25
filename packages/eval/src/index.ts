@@ -32,6 +32,8 @@ export type EvalAssertion =
   | { type: "tokens:max"; maxTotal?: number; maxInput?: number; maxOutput?: number }
   | { type: "no:truncation" }
   | { type: "final:answer"; contains?: string; matches?: string; regex?: string | RegExp }
+  | { type: "json:valid" }
+  | { type: "json:has-keys"; keys?: string[]; expected?: string[] }
   | { type: "error:category"; errorCategory: string }
   | { type: "no:error" };
 
@@ -59,6 +61,10 @@ export interface EvalSuiteOptions {
   concurrency?: number;
   signal?: AbortSignal;
   stopOnFirstFailure?: boolean;
+  /** Default live/custom provider used for suite cases without an explicit per-case `provider`. */
+  defaultProvider?: Provider;
+  /** Per-case provider factory (preferred over `defaultProvider` for concurrent live suites). */
+  providerFactory?: (evalCase: EvalCase) => Provider;
 }
 
 export interface EvalResult {
@@ -262,6 +268,51 @@ function combineSignals(a?: AbortSignal, b?: AbortSignal): AbortSignal | undefin
     b.addEventListener("abort", abort, { once: true });
   }
   return controller.signal;
+}
+
+function extractFinalAnswerContent(
+  events: RunEvent[],
+  capturedMessages: Message[],
+): string | null {
+  const lastAssistant = [...capturedMessages]
+    .reverse()
+    .find((m) => m.role === "assistant");
+  if (lastAssistant) return lastAssistant.content;
+  const lastAssistantEvent = [...events]
+    .reverse()
+    .find(
+      (e): e is Extract<RunEvent, { type: "assistant:text" }> =>
+        e.type === "assistant:text",
+    );
+  return lastAssistantEvent ? lastAssistantEvent.content : null;
+}
+
+function parseJsonAnswer(
+  content: string,
+): { ok: true; value: unknown } | { ok: false; error: string } {
+  const trimmed = content.trim();
+  if (!trimmed) {
+    return { ok: false, error: "empty assistant answer" };
+  }
+  try {
+    return { ok: true, value: JSON.parse(trimmed) };
+  } catch (directErr) {
+    const fenceRe = /```(?:json)?\s*\r?\n?([\s\S]*?)\r?\n?```/gi;
+    let match: RegExpExecArray | null;
+    while ((match = fenceRe.exec(trimmed)) !== null) {
+      const inner = match[1]!.trim();
+      if (!inner) continue;
+      try {
+        return { ok: true, value: JSON.parse(inner) };
+      } catch {
+        // Try next fenced block if present
+      }
+    }
+    return {
+      ok: false,
+      error: directErr instanceof Error ? directErr.message : String(directErr),
+    };
+  }
 }
 
 // ── Assertion evaluation ──────────────────────────────────────────────────
@@ -629,6 +680,80 @@ export function evaluateAssertion(
       };
     }
 
+    case "json:valid": {
+      const content = extractFinalAnswerContent(events, capturedMessages);
+      if (content === null) {
+        return {
+          assertion,
+          pass: false,
+          actual: null,
+          expected: "valid JSON",
+          message: "no assistant message captured",
+        };
+      }
+      const parsed = parseJsonAnswer(content);
+      return {
+        assertion,
+        pass: parsed.ok,
+        actual: parsed.ok ? parsed.value : content,
+        expected: "valid JSON",
+        message: parsed.ok ? undefined : `final answer is not valid JSON: ${parsed.error}`,
+      };
+    }
+
+    case "json:has-keys": {
+      const requiredKeys = assertion.keys ?? assertion.expected;
+      if (!Array.isArray(requiredKeys)) {
+        return {
+          assertion,
+          pass: false,
+          actual: null,
+          expected: assertion,
+          message: "json:has-keys requires a keys/expected string[]",
+        };
+      }
+      const content = extractFinalAnswerContent(events, capturedMessages);
+      if (content === null) {
+        return {
+          assertion,
+          pass: false,
+          actual: null,
+          expected: requiredKeys,
+          message: "no assistant message captured",
+        };
+      }
+      const parsed = parseJsonAnswer(content);
+      if (!parsed.ok) {
+        return {
+          assertion,
+          pass: false,
+          actual: content,
+          expected: requiredKeys,
+          message: `final answer is not valid JSON: ${parsed.error}`,
+        };
+      }
+      if (parsed.value === null || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
+        const kind = parsed.value === null ? "null" : Array.isArray(parsed.value) ? "array" : typeof parsed.value;
+        return {
+          assertion,
+          pass: false,
+          actual: parsed.value,
+          expected: requiredKeys,
+          message: `expected JSON object with keys [${requiredKeys.join(", ")}], got ${kind}`,
+        };
+      }
+      const obj = parsed.value as Record<string, unknown>;
+      const missing = requiredKeys.filter((k) => !Object.hasOwn(obj, k));
+      const pass = missing.length === 0;
+      return {
+        assertion,
+        pass,
+        actual: Object.keys(obj),
+        expected: requiredKeys,
+        message: pass ? undefined : `missing required JSON key(s): ${missing.join(", ")}`,
+      };
+    }
+
     case "no:error": {
       const errorEvents = events.filter((e) => e.type === "error");
       const pass = errorEvents.length === 0;
@@ -700,7 +825,11 @@ function extractCaseMetrics(
 export class EvalRunner {
   private runSeq = 0;
 
-  async runCase(evalCase: EvalCase, suiteSignal?: AbortSignal): Promise<EvalCaseResult> {
+  async runCase(
+    evalCase: EvalCase,
+    suiteSignal?: AbortSignal,
+    suiteProvider?: Provider,
+  ): Promise<EvalCaseResult> {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "helm-eval-"));
     const journalPath = path.join(tmpDir, "journal.jsonl");
     const wallStart = Date.now();
@@ -722,6 +851,8 @@ export class EvalRunner {
       let baseProvider: Provider;
       if (evalCase.provider) {
         baseProvider = evalCase.provider;
+      } else if (suiteProvider) {
+        baseProvider = suiteProvider;
       } else if (evalCase.script) {
         baseProvider = new ScriptedProvider(evalCase.script);
       } else {
@@ -828,7 +959,12 @@ export class EvalRunner {
         const caseStart = Date.now();
         let result: EvalCaseResult;
         try {
-          result = await this.runCase(evalCase, options.signal);
+          const suiteProvider = evalCase.provider
+            ? undefined
+            : options.providerFactory
+              ? options.providerFactory(evalCase)
+              : options.defaultProvider;
+          result = await this.runCase(evalCase, options.signal, suiteProvider);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           result = {
