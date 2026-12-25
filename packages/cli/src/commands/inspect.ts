@@ -8,6 +8,7 @@ import {
   isProviderKind,
   isReasoningEffort,
   loadJson,
+  parseNonNegativeIntFlag,
   parsePositiveIntFlag,
 } from "../cli-config.js";
 import { buildProvider } from "../provider-factory.js";
@@ -251,6 +252,7 @@ export async function runEvalCommand(args: string[]): Promise<void> {
   let asMarkdown = false;
   let outputPath: string | undefined;
   let concurrency: number | undefined;
+  let retries: number | undefined;
   let providerKind: ReplProviderKind | undefined;
   let baseUrl: string | undefined;
   let model: string | undefined;
@@ -261,7 +263,7 @@ export async function runEvalCommand(args: string[]): Promise<void> {
   let stream: boolean | undefined;
 
   const usage =
-    "Usage: helm eval <suite.json> [--json] [--markdown] [--output=<path>] [--concurrency=<n>] [--provider=<kind>] [--base-url=<url>] [--model=<name>] [--api-key=<key>] [--max-tokens=<n>] [--prompt-cache]";
+    "Usage: helm eval <suite.json> [--json] [--markdown] [--output=<path>] [--concurrency=<n>] [--retries=<n>] [--provider=<kind>] [--base-url=<url>] [--model=<name>] [--api-key=<key>] [--max-tokens=<n>] [--prompt-cache]";
 
   for (const arg of args) {
     if (arg === "--help" || arg === "-h") {
@@ -283,6 +285,8 @@ export async function runEvalCommand(args: string[]): Promise<void> {
         "--concurrency",
         arg.slice("--concurrency=".length),
       );
+    } else if (arg.startsWith("--retries=")) {
+      retries = parseNonNegativeIntFlag("--retries", arg.slice("--retries=".length));
     } else if (arg.startsWith("--provider=")) {
       const p = arg.slice("--provider=".length);
       if (!isProviderKind(p)) {
@@ -365,7 +369,7 @@ export async function runEvalCommand(args: string[]): Promise<void> {
       allowModuleFallback: false,
     });
     defaultProvider = built.provider;
-    if (concurrency && concurrency > 1) {
+    if ((concurrency && concurrency > 1) || (retries !== undefined && retries > 0)) {
       const mod = await import("@helm/provider-deepseek");
       const presetKind = providerKind;
       providerFactory = () =>
@@ -385,6 +389,7 @@ export async function runEvalCommand(args: string[]): Promise<void> {
   const runner = new EvalRunner();
   const suiteOpts = {
     ...(concurrency ? { concurrency } : {}),
+    ...(retries !== undefined ? { retries } : {}),
     ...(defaultProvider ? { defaultProvider } : {}),
     ...(providerFactory ? { providerFactory } : {}),
   };
@@ -393,11 +398,27 @@ export async function runEvalCommand(args: string[]): Promise<void> {
     Object.keys(suiteOpts).length > 0 ? suiteOpts : undefined,
   );
 
+  let terminalText = result.summary;
+  if (!asJson && !asMarkdown) {
+    const metaParts: string[] = [];
+    if (result.p50DurationMs !== undefined || result.p95DurationMs !== undefined) {
+      const p50 = result.p50DurationMs !== undefined ? `${Math.round(result.p50DurationMs)}ms` : "n/a";
+      const p95 = result.p95DurationMs !== undefined ? `${Math.round(result.p95DurationMs)}ms` : "n/a";
+      metaParts.push(`p50=${p50}, p95=${p95}`);
+    }
+    if (result.totalCostUsd !== undefined && result.totalCostUsd > 0) {
+      metaParts.push(`cost=$${result.totalCostUsd.toFixed(6)}`);
+    }
+    if (metaParts.length > 0) {
+      terminalText = `${terminalText}\nLatency/Cost: ${metaParts.join(" · ")}`;
+    }
+  }
+
   const output = asJson
     ? JSON.stringify(result, null, 2)
     : asMarkdown
       ? formatEvalMarkdown(result)
-      : result.summary;
+      : terminalText;
 
   if (outputPath) {
     writeOutputFile(outputPath, output);

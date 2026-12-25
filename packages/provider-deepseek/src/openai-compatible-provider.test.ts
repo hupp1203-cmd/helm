@@ -1723,5 +1723,63 @@ describe("OpenAICompatibleProvider", () => {
         type: "json_object",
       });
     });
+
+    it("classifies HTTP 400/413/422 context length errors as context_overflow (non-retryable) without misclassifying 401/429", async () => {
+      const cases = [
+        { status: 400, msg: "This model's maximum context length is 128000 tokens", code: undefined },
+        { status: 413, msg: "Request too large for model", code: undefined },
+        { status: 422, msg: "Unprocessable entity", code: "context_length_exceeded" },
+      ];
+
+      for (const tc of cases) {
+        const apiErr = Object.assign(new Error(tc.msg), {
+          status: tc.status,
+          ...(tc.code ? { error: { code: tc.code, message: tc.msg } } : {}),
+        });
+        const mockClient = createMockClient([]);
+        vi.mocked(mockClient.chat.completions.create).mockRejectedValueOnce(apiErr);
+        const provider = makeProvider();
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (provider as any).client = mockClient;
+
+        try {
+          await provider.send([{ role: "user", content: "Huge prompt" }]);
+          expect.fail(`Expected HelmError for status ${tc.status}`);
+        } catch (err) {
+          expect(err).toBeInstanceOf(HelmError);
+          const he = err as HelmError;
+          expect(he.agentError.type).toBe("provider");
+          if (he.agentError.type === "provider") {
+            expect(he.agentError.category).toBe("context_overflow");
+            expect(he.agentError.retryable).toBe(false);
+            expect(he.agentError.statusCode).toBe(tc.status);
+          }
+        }
+      }
+
+      // 401/429 must still classify as auth_failure / rate_limit even if message mentions tokens
+      for (const [status, expectedCat] of [
+        [401, "auth_failure"],
+        [429, "rate_limit"],
+      ] as const) {
+        const apiErr = Object.assign(new Error("prompt is too long"), { status });
+        const mockClient = createMockClient([]);
+        vi.mocked(mockClient.chat.completions.create).mockRejectedValueOnce(apiErr);
+        const provider = makeProvider();
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (provider as any).client = mockClient;
+
+        try {
+          await provider.send([{ role: "user", content: "Hi" }]);
+          expect.fail("Expected HelmError");
+        } catch (err) {
+          expect(err).toBeInstanceOf(HelmError);
+          const he = err as HelmError;
+          if (he.agentError.type === "provider") {
+            expect(he.agentError.category).toBe(expectedCat);
+          }
+        }
+      }
+    });
   });
 });

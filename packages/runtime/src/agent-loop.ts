@@ -1,11 +1,13 @@
 import {
   type Provider,
+  type Message,
   type JsonlJournal,
   type TokenBudget,
   type StreamingBus,
   type TokenUsageSummary,
   RiskLevel,
   classifyAgentError,
+  isContextLengthError,
 } from "@helm/core";
 import { type ToolRuntime } from "./tool-runtime.js";
 import {
@@ -15,7 +17,7 @@ import {
 } from "./retry.js";
 import { ContextBuilder, toToolDefs } from "./context-builder.js";
 import { CharTokenCounter } from "./token-counter.js";
-import { type Compaction } from "./compaction.js";
+import { type Compaction, pruneToolOutputs } from "./compaction.js";
 
 /** Minimal hook runtime interface (avoids hard dependency on @helm/hooks). */
 export interface HookRuntimeLike {
@@ -85,6 +87,11 @@ export interface AgentLoopOptions {
    * Increase (e.g. 5 or Infinity) for very long runs.
    */
   maxCompactionsPerRun?: number;
+  /**
+   * Maximum number of automatic context-overflow recovery compactions per run
+   * when a provider rejects a request with a context-length error (default: 2).
+   */
+  maxOverflowRecoveries?: number;
   /**
    * Parent runId for subagents. Top-level runs leave this undefined.
    * When set, the run:start event includes it for run tree reconstruction.
@@ -408,6 +415,8 @@ export class AgentLoop {
 
       let finishedNormally = false;
       let compactionCount = 0;
+      let overflowRecoveries = 0;
+      const maxOverflowRecoveries = this.options.maxOverflowRecoveries ?? 2;
       const budgetMode = this.options.budgetMode ?? "cumulative";
       const maxToolOutputChars =
         this.options.maxToolOutputChars ?? DEFAULT_MAX_TOOL_OUTPUT_CHARS;
@@ -499,6 +508,7 @@ export class AgentLoop {
                   runId,
                   turnIndex,
                   strategy: compactResult.strategyUsed ?? this.options.compaction.strategy,
+                  reason: "budget_warning",
                   messageCountBefore: compactResult.messageCountBefore,
                   messageCountAfter: compactResult.messageCountAfter,
                   tokensEstimatedBefore: compactResult.tokensEstimatedBefore,
@@ -553,6 +563,7 @@ export class AgentLoop {
 
           let response: Awaited<ReturnType<Provider["send"]>> | null = null;
           let providerSucceeded = false;
+          let overflowRecoveredThisTurn = false;
           const providerStartMs = Date.now();
 
           for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -583,6 +594,120 @@ export class AgentLoop {
                 { error: agentError.message, turnIndex },
                 turnIndex,
               );
+
+              // Context-overflow auto-recovery: compact (or prune tool outputs as fallback)
+              // and re-run provider.send ONCE without burning a network retry slot.
+              if (
+                isContextLengthError(err) &&
+                !overflowRecoveredThisTurn &&
+                overflowRecoveries < maxOverflowRecoveries &&
+                this.options.compaction !== undefined
+              ) {
+                const tools = this.toolRuntime.list();
+                const toolDefs = toToolDefs(tools);
+                const estimator =
+                  fallbackContextBuilder ??
+                  this.options.contextBuilder ??
+                  new ContextBuilder(new CharTokenCounter());
+                const tokensBefore = estimator.build({
+                  messages: messages as Message[],
+                  toolDefs,
+                }).estimatedTokens;
+
+                let recoveredMsgs: Message[] = messages as Message[];
+                let tokensAfter = tokensBefore;
+                let strategyUsed: "summarize" | "truncate" = this.options.compaction.strategy;
+                let summaryText: string | undefined;
+                let didShrinkFromCompact = false;
+
+                try {
+                  const compactResult = await this.options.compaction.compact(
+                    messages as Message[],
+                    tools,
+                    controller.signal,
+                  );
+                  if (compactResult.didCompact) {
+                    recoveredMsgs = compactResult.messages;
+                    tokensAfter = compactResult.tokensEstimatedAfter;
+                    strategyUsed = compactResult.strategyUsed ?? this.options.compaction.strategy;
+                    summaryText = compactResult.summaryText;
+                    didShrinkFromCompact = true;
+                  }
+                } catch (compactErr) {
+                  if (
+                    isAborted() ||
+                    (compactErr instanceof Error && compactErr.name === "AbortError")
+                  ) {
+                    break;
+                  }
+                  // Fall through to pruneToolOutputs fallback below
+                }
+
+                if (isAborted()) break;
+
+                if (!didShrinkFromCompact) {
+                  const pruned = pruneToolOutputs(messages as Message[], {
+                    keepRecentTurns: 1,
+                    maxToolOutputChars: 500,
+                  });
+                  recoveredMsgs = pruned.messages;
+                  tokensAfter = estimator.build({
+                    messages: recoveredMsgs,
+                    toolDefs,
+                  }).estimatedTokens;
+                  strategyUsed = "truncate";
+                  if (pruned.prunedCount > 0) {
+                    summaryText = `Pruned ${pruned.prunedCount} tool output(s) after context overflow (saved ${pruned.charsSaved} chars)`;
+                  }
+                }
+
+                if (recoveredMsgs.length < messages.length || tokensAfter < tokensBefore) {
+                  const msgCountBefore = messages.length;
+                  messages.length = 0;
+                  messages.push(...(recoveredMsgs as typeof messages));
+                  overflowRecoveredThisTurn = true;
+                  overflowRecoveries++;
+
+                  if (this.options.tokenBudget) {
+                    if (budgetMode === "context-window") {
+                      this.options.tokenBudget.setUsed(tokensAfter);
+                    } else {
+                      this.options.tokenBudget.reset();
+                    }
+                  }
+
+                  await this.journal.append({
+                    type: "compaction",
+                    runId,
+                    turnIndex,
+                    strategy: strategyUsed,
+                    reason: "context_overflow",
+                    messageCountBefore: msgCountBefore,
+                    messageCountAfter: messages.length,
+                    tokensEstimatedBefore: tokensBefore,
+                    tokensEstimatedAfter: tokensAfter,
+                    ...(summaryText !== undefined ? { summaryText } : {}),
+                    timestamp: Date.now(),
+                  });
+
+                  await this.journal.append({
+                    type: "retry",
+                    runId,
+                    turnIndex,
+                    phase: "attempt",
+                    attemptNumber: attempt,
+                    maxAttempts,
+                    errorMessage: agentError.message,
+                    delayMs: 0,
+                    timestamp: Date.now(),
+                  });
+
+                  this.provider.setTools?.(toolDefs);
+                  // Preserve current network retry slot (works even when maxAttempts === 1)
+                  attempt--;
+                  continue;
+                }
+              }
 
               if (
                 retryPolicy &&

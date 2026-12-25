@@ -49,6 +49,8 @@ export interface EvalCase {
   userMessage?: string;
   maxTurns?: number;
   maxDurationMs?: number;
+  /** Number of retry attempts for this case on failure (overrides suite retries; default 0). */
+  retries?: number;
   signal?: AbortSignal;
   permissionPolicy?: PermissionPolicy;
   permissionRuntime?: PermissionRuntime;
@@ -61,6 +63,8 @@ export interface EvalSuiteOptions {
   concurrency?: number;
   signal?: AbortSignal;
   stopOnFirstFailure?: boolean;
+  /** Default number of retries per failed case (non-negative integer, default 0). */
+  retries?: number;
   /** Default live/custom provider used for suite cases without an explicit per-case `provider`. */
   defaultProvider?: Provider;
   /** Per-case provider factory (preferred over `defaultProvider` for concurrent live suites). */
@@ -85,6 +89,8 @@ export interface EvalCaseResult {
   durationMs?: number;
   /** Total recorded USD cost across `usage:record` events (if any). */
   costUsd?: number;
+  /** Total attempts executed for this case (1 = no retry, >1 = retried). */
+  attempts?: number;
 }
 
 export interface EvalSuiteResult {
@@ -96,6 +102,14 @@ export interface EvalSuiteResult {
   passedAssertions: number;
   failedAssertions: number;
   summary: string;
+  /** Sum of per-case durations in milliseconds. */
+  totalDurationMs?: number;
+  /** Median (p50) per-case duration in milliseconds. */
+  p50DurationMs?: number;
+  /** 95th-percentile per-case duration in milliseconds. */
+  p95DurationMs?: number;
+  /** Sum of per-case USD costs (present when at least one case recorded costUsd). */
+  totalCostUsd?: number;
 }
 
 // ── Provider wrapper ──────────────────────────────────────────────────────
@@ -822,10 +836,28 @@ function extractCaseMetrics(
   };
 }
 
+function resolveRetries(caseRetries?: number, suiteRetries?: number): number {
+  const raw = caseRetries !== undefined ? caseRetries : suiteRetries;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
+    return 0;
+  }
+  return Math.floor(raw);
+}
+
+function nearestRankPercentile(sorted: number[], p: number): number {
+  if (sorted.length === 0) return 0;
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(p * sorted.length) - 1));
+  return sorted[idx]!;
+}
+
+function roundUsd(value: number): number {
+  return Math.round(value * 1_000_000_000_000) / 1_000_000_000_000;
+}
+
 export class EvalRunner {
   private runSeq = 0;
 
-  async runCase(
+  private async runCaseOnce(
     evalCase: EvalCase,
     suiteSignal?: AbortSignal,
     suiteProvider?: Provider,
@@ -918,6 +950,7 @@ export class EvalRunner {
         turns: metrics.turns,
         durationMs: metrics.durationMs,
         ...(metrics.costUsd !== undefined ? { costUsd: metrics.costUsd } : {}),
+        attempts: 1,
       };
     } finally {
       try {
@@ -926,6 +959,66 @@ export class EvalRunner {
         // Best-effort cleanup
       }
     }
+  }
+
+  async runCase(
+    evalCase: EvalCase,
+    suiteSignal?: AbortSignal,
+    suiteProvider?: Provider,
+  ): Promise<EvalCaseResult> {
+    const maxRetries = resolveRetries(evalCase.retries, 0);
+    if (maxRetries === 0) {
+      return this.runCaseOnce(evalCase, suiteSignal, suiteProvider);
+    }
+
+    const combinedSignal = combineSignals(suiteSignal, evalCase.signal);
+    let attempts = 0;
+    let totalDurationMs = 0;
+    let totalCostUsd = 0;
+    let sawCost = false;
+    let lastResult!: EvalCaseResult;
+
+    while (attempts <= maxRetries) {
+      if (attempts > 0 && combinedSignal?.aborted) break;
+      attempts += 1;
+      const attemptStart = Date.now();
+      try {
+        lastResult = await this.runCaseOnce(evalCase, suiteSignal, suiteProvider);
+      } catch (err) {
+        if (attempts > maxRetries || combinedSignal?.aborted) {
+          throw err;
+        }
+        const message = err instanceof Error ? err.message : String(err);
+        lastResult = {
+          caseName: evalCase.name,
+          pass: false,
+          turns: 0,
+          durationMs: Math.max(0, Date.now() - attemptStart),
+          results: [
+            {
+              assertion: { type: "no:error" },
+              pass: false,
+              actual: message,
+              expected: "case runs without throwing",
+              message: `case setup/execution failed: ${message}`,
+            },
+          ],
+        };
+      }
+      totalDurationMs += lastResult.durationMs ?? 0;
+      if (lastResult.costUsd !== undefined && Number.isFinite(lastResult.costUsd)) {
+        totalCostUsd += lastResult.costUsd;
+        sawCost = true;
+      }
+      if (lastResult.pass || combinedSignal?.aborted) break;
+    }
+
+    return {
+      ...lastResult,
+      attempts,
+      durationMs: totalDurationMs,
+      ...(sawCost ? { costUsd: roundUsd(totalCostUsd) } : {}),
+    };
   }
 
   async runSuite(
@@ -942,6 +1035,9 @@ export class EvalRunner {
         passedAssertions: 0,
         failedAssertions: 0,
         summary: "Cases: 0/0 passed\nAssertions: 0/0 passed",
+        totalDurationMs: 0,
+        p50DurationMs: 0,
+        p95DurationMs: 0,
       };
     }
 
@@ -956,34 +1052,58 @@ export class EvalRunner {
         const idx = nextIndex++;
         if (idx >= cases.length) return;
         const evalCase = cases[idx]!;
-        const caseStart = Date.now();
-        let result: EvalCaseResult;
-        try {
-          const suiteProvider = evalCase.provider
-            ? undefined
-            : options.providerFactory
-              ? options.providerFactory(evalCase)
-              : options.defaultProvider;
-          result = await this.runCase(evalCase, options.signal, suiteProvider);
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          result = {
-            caseName: evalCase.name,
-            pass: false,
-            turns: 0,
-            durationMs: Math.max(0, Date.now() - caseStart),
-            results: [
-              {
-                assertion: { type: "no:error" },
-                pass: false,
-                actual: message,
-                expected: "case runs without throwing",
-                message: `case setup/execution failed: ${message}`,
-              },
-            ],
-          };
+        const maxRetries = resolveRetries(evalCase.retries, options.retries);
+        const combinedSignal = combineSignals(options.signal, evalCase.signal);
+
+        let attempts = 0;
+        let totalCaseDurationMs = 0;
+        let totalCaseCostUsd = 0;
+        let sawCaseCost = false;
+        let result!: EvalCaseResult;
+
+        while (attempts <= maxRetries) {
+          if (attempts > 0 && (stopped || combinedSignal?.aborted)) break;
+          attempts += 1;
+          const attemptStart = Date.now();
+          try {
+            const suiteProvider = evalCase.provider
+              ? undefined
+              : options.providerFactory
+                ? options.providerFactory(evalCase)
+                : options.defaultProvider;
+            result = await this.runCaseOnce(evalCase, options.signal, suiteProvider);
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            result = {
+              caseName: evalCase.name,
+              pass: false,
+              turns: 0,
+              durationMs: Math.max(0, Date.now() - attemptStart),
+              results: [
+                {
+                  assertion: { type: "no:error" },
+                  pass: false,
+                  actual: message,
+                  expected: "case runs without throwing",
+                  message: `case setup/execution failed: ${message}`,
+                },
+              ],
+            };
+          }
+          totalCaseDurationMs += result.durationMs ?? 0;
+          if (result.costUsd !== undefined && Number.isFinite(result.costUsd)) {
+            totalCaseCostUsd += result.costUsd;
+            sawCaseCost = true;
+          }
+          if (result.pass || combinedSignal?.aborted) break;
         }
-        caseResults[idx] = result;
+
+        caseResults[idx] = {
+          ...result,
+          attempts,
+          durationMs: totalCaseDurationMs,
+          ...(sawCaseCost ? { costUsd: roundUsd(totalCaseCostUsd) } : {}),
+        };
         if (!result.pass && options.stopOnFirstFailure) {
           stopped = true;
         }
@@ -1008,11 +1128,26 @@ export class EvalRunner {
     );
     const failedAssertions = totalAssertions - passedAssertions;
 
+    const durations = completedCases
+      .map((c) => c.durationMs)
+      .filter((d): d is number => d !== undefined && Number.isFinite(d));
+    const sortedDurations = [...durations].sort((a, b) => a - b);
+    const totalDurationMs = durations.reduce((a, b) => a + b, 0);
+    const p50DurationMs = nearestRankPercentile(sortedDurations, 0.5);
+    const p95DurationMs = nearestRankPercentile(sortedDurations, 0.95);
+
+    const costs = completedCases
+      .map((c) => c.costUsd)
+      .filter((c): c is number => c !== undefined && Number.isFinite(c));
+    const totalCostUsd =
+      costs.length > 0 ? roundUsd(costs.reduce((a, b) => a + b, 0)) : undefined;
+
     const lines: string[] = [];
     lines.push(`Cases: ${passedCases}/${completedCases.length} passed`);
     for (const cr of completedCases) {
       const status = cr.pass ? "PASS" : "FAIL";
-      lines.push(`  ${status}  ${cr.caseName}`);
+      const attemptsSuffix = cr.attempts && cr.attempts > 1 ? ` (${cr.attempts} attempts)` : "";
+      lines.push(`  ${status}  ${cr.caseName}${attemptsSuffix}`);
       for (const r of cr.results) {
         if (!r.pass) {
           lines.push(`    X ${r.message ?? "assertion failed"}`);
@@ -1030,6 +1165,10 @@ export class EvalRunner {
       passedAssertions,
       failedAssertions,
       summary: lines.join("\n"),
+      totalDurationMs,
+      p50DurationMs,
+      p95DurationMs,
+      ...(totalCostUsd !== undefined ? { totalCostUsd } : {}),
     };
   }
 }
@@ -1053,7 +1192,8 @@ function formatEvalCost(costUsd: number | undefined): string {
 
 /**
  * Format an EvalSuiteResult as a clean Markdown pass/fail table showing
- * per-case assertions, turns, duration, and cost (plus failed assertion details).
+ * per-case assertions, turns, duration (plus p50/p95 in summary), attempts when
+ * retried, cost, and failed assertion details.
  */
 export function formatEvalMarkdown(result: EvalSuiteResult): string {
   const overall = result.failedCases === 0 ? "PASS" : "FAIL";
@@ -1063,20 +1203,57 @@ export function formatEvalMarkdown(result: EvalSuiteResult): string {
     `**Assertions:** ${result.passedAssertions}/${result.totalAssertions} passed`,
   ];
 
-  const durations = result.cases
+  const caseDurations = result.cases
     .map((c) => c.durationMs)
     .filter((d): d is number => d !== undefined && Number.isFinite(d));
-  if (durations.length > 0) {
-    const totalDuration = durations.reduce((a, b) => a + b, 0);
-    summaryParts.push(`**Duration:** ${formatEvalDuration(totalDuration)}`);
+  const sortedCaseDurations = [...caseDurations].sort((a, b) => a - b);
+  const totalDuration =
+    result.totalDurationMs !== undefined && Number.isFinite(result.totalDurationMs)
+      ? result.totalDurationMs
+      : caseDurations.length > 0
+        ? caseDurations.reduce((a, b) => a + b, 0)
+        : undefined;
+  const p50Duration =
+    result.p50DurationMs !== undefined && Number.isFinite(result.p50DurationMs)
+      ? result.p50DurationMs
+      : sortedCaseDurations.length > 0
+        ? nearestRankPercentile(sortedCaseDurations, 0.5)
+        : undefined;
+  const p95Duration =
+    result.p95DurationMs !== undefined && Number.isFinite(result.p95DurationMs)
+      ? result.p95DurationMs
+      : sortedCaseDurations.length > 0
+        ? nearestRankPercentile(sortedCaseDurations, 0.95)
+        : undefined;
+
+  if (totalDuration !== undefined) {
+    const pctDetail =
+      p50Duration !== undefined && p95Duration !== undefined
+        ? ` (p50 ${formatEvalDuration(p50Duration)}, p95 ${formatEvalDuration(p95Duration)})`
+        : "";
+    summaryParts.push(`**Duration:** ${formatEvalDuration(totalDuration)}${pctDetail}`);
   }
 
-  const costs = result.cases
+  const caseCosts = result.cases
     .map((c) => c.costUsd)
     .filter((c): c is number => c !== undefined && Number.isFinite(c));
-  if (costs.length > 0) {
-    const totalCost = costs.reduce((a, b) => a + b, 0);
+  const totalCost =
+    result.totalCostUsd !== undefined && Number.isFinite(result.totalCostUsd)
+      ? result.totalCostUsd
+      : caseCosts.length > 0
+        ? caseCosts.reduce((a, b) => a + b, 0)
+        : undefined;
+  if (totalCost !== undefined) {
     summaryParts.push(`**Cost:** ${formatEvalCost(totalCost)}`);
+  }
+
+  const hasRetries = result.cases.some((c) => (c.attempts ?? 1) > 1);
+  if (hasRetries) {
+    const totalRetries = result.cases.reduce(
+      (sum, c) => sum + Math.max(0, (c.attempts ?? 1) - 1),
+      0,
+    );
+    summaryParts.push(`**Retries:** ${totalRetries}`);
   }
 
   const lines: string[] = [
@@ -1091,8 +1268,13 @@ export function formatEvalMarkdown(result: EvalSuiteResult): string {
     return lines.join("\n");
   }
 
-  lines.push("| Case | Status | Assertions | Turns | Duration | Cost |");
-  lines.push("| --- | :---: | :---: | ---: | ---: | ---: |");
+  if (hasRetries) {
+    lines.push("| Case | Status | Assertions | Attempts | Turns | Duration | Cost |");
+    lines.push("| --- | :---: | :---: | ---: | ---: | ---: | ---: |");
+  } else {
+    lines.push("| Case | Status | Assertions | Turns | Duration | Cost |");
+    lines.push("| --- | :---: | :---: | ---: | ---: | ---: |");
+  }
 
   for (const cr of result.cases) {
     const passed = cr.results.filter((r) => r.pass).length;
@@ -1100,9 +1282,17 @@ export function formatEvalMarkdown(result: EvalSuiteResult): string {
     const status = cr.pass ? "PASS" : "FAIL";
     const turnsCell =
       cr.turns !== undefined && Number.isFinite(cr.turns) ? String(cr.turns) : "-";
-    lines.push(
-      `| ${escapeMarkdownCell(cr.caseName)} | ${status} | ${passed}/${total} | ${turnsCell} | ${formatEvalDuration(cr.durationMs)} | ${formatEvalCost(cr.costUsd)} |`,
-    );
+    if (hasRetries) {
+      const attemptsCell =
+        cr.attempts !== undefined && Number.isFinite(cr.attempts) ? String(cr.attempts) : "1";
+      lines.push(
+        `| ${escapeMarkdownCell(cr.caseName)} | ${status} | ${passed}/${total} | ${attemptsCell} | ${turnsCell} | ${formatEvalDuration(cr.durationMs)} | ${formatEvalCost(cr.costUsd)} |`,
+      );
+    } else {
+      lines.push(
+        `| ${escapeMarkdownCell(cr.caseName)} | ${status} | ${passed}/${total} | ${turnsCell} | ${formatEvalDuration(cr.durationMs)} | ${formatEvalCost(cr.costUsd)} |`,
+      );
+    }
   }
 
   const failures: Array<{ caseName: string; type: string; message: string }> = [];

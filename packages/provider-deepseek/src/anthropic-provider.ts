@@ -1,5 +1,5 @@
 import type { Message, ToolCall, TokenUsageSummary, StreamingBus } from "@helm/core";
-import { HelmError, providerError } from "@helm/core";
+import { HelmError, isContextLengthError, providerError } from "@helm/core";
 import { normalizeModelId } from "./openai-compatible-provider.js";
 import type { ResponseFormatOption } from "./json-schema.js";
 import type { ConfigurableProvider } from "./presets.js";
@@ -602,6 +602,9 @@ function classifyHttpStatusError(status: number, message: string): HelmError {
   if (status === 429) {
     return providerError("rate_limit", `Rate limited (429): ${message}`, 429);
   }
+  if ((status === 400 || status === 413 || status === 422) && isContextLengthError(message)) {
+    return providerError("context_overflow", `Context overflow (${status}): ${message}`, status);
+  }
   if (status >= 500) {
     return providerError("server_error", `Server error (${status}): ${message}`, status);
   }
@@ -640,10 +643,16 @@ function classifySseErrorEvent(payload: Record<string, unknown>, rawData: string
     case "timeout_error":
       return providerError("timeout", `Request timeout (408): ${errMsg}`, 408);
     case "invalid_request_error":
+      if (isContextLengthError(errMsg)) {
+        return providerError("context_overflow", `Context overflow (400): ${errMsg}`, 400);
+      }
       return providerError("unknown", `Invalid request (400): ${errMsg}`, 400);
     case "not_found_error":
       return providerError("unknown", `Not found (404): ${errMsg}`, 404);
     default:
+      if (isContextLengthError(errMsg)) {
+        return providerError("context_overflow", `Context overflow (${errType}): ${errMsg}`);
+      }
       return providerError("unknown", `Anthropic stream error (${errType}): ${errMsg}`);
   }
 }

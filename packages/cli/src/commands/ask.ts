@@ -129,6 +129,18 @@ export async function runAskMode(rawArgs: string[], base: HelmSettings): Promise
   let retries = base.retries ?? 2;
   let subagent = base.subagent ?? false;
   let subagentMaxDepth = base.subagentMaxDepth ?? 3;
+  let subagentTimeoutMs: number | undefined =
+    typeof base.subagentTimeoutMs === "number" &&
+    Number.isInteger(base.subagentTimeoutMs) &&
+    base.subagentTimeoutMs > 0
+      ? base.subagentTimeoutMs
+      : undefined;
+  let subagentMaxCostUsd: number | undefined =
+    typeof base.subagentMaxCostUsd === "number" &&
+    Number.isFinite(base.subagentMaxCostUsd) &&
+    base.subagentMaxCostUsd > 0
+      ? base.subagentMaxCostUsd
+      : undefined;
   let outputFormat: "text" | "json" | "stream-json" = "text";
   const promptParts: string[] = [];
 
@@ -288,6 +300,16 @@ export async function runAskMode(rawArgs: string[], base: HelmSettings): Promise
       subagentMaxDepth = parsePositiveIntFlag(
         "--subagent-max-depth",
         arg.slice("--subagent-max-depth=".length),
+      );
+    } else if (arg.startsWith("--subagent-timeout=")) {
+      subagentTimeoutMs = parsePositiveIntFlag(
+        "--subagent-timeout",
+        arg.slice("--subagent-timeout=".length),
+      );
+    } else if (arg.startsWith("--subagent-max-cost=")) {
+      subagentMaxCostUsd = parsePositiveNumberFlag(
+        "--subagent-max-cost",
+        arg.slice("--subagent-max-cost=".length),
       );
     } else if (arg.startsWith("-")) {
       console.error(`Unknown flag for ask: ${arg}. Run "helm --help" for usage.`);
@@ -463,6 +485,42 @@ export async function runAskMode(rawArgs: string[], base: HelmSettings): Promise
   };
   process.on("SIGINT", onSigint);
 
+  const toolCalls: string[] = [];
+  let runTurns = 0;
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  let totalCachedTokens = 0;
+  let totalCacheCreationTokens = 0;
+  let totalReasoningTokens = 0;
+  let lastErrorMessage: string | null = null;
+  const usageTracker = new UsageTracker(providerKind, built.model, { enabled: true });
+
+  const resolveUsageMeta = (usage: {
+    inputTokens: number;
+    outputTokens: number;
+    cachedTokens?: number;
+    cacheCreationTokens?: number;
+    reasoningTokens?: number;
+  }) => {
+    totalInputTokens += usage.inputTokens;
+    totalOutputTokens += usage.outputTokens;
+    totalCachedTokens += usage.cachedTokens ?? 0;
+    totalCacheCreationTokens += usage.cacheCreationTokens ?? 0;
+    totalReasoningTokens += usage.reasoningTokens ?? 0;
+    const deltaCost = usageTracker.recordTokens({
+      input_tokens: usage.inputTokens,
+      cached_tokens: usage.cachedTokens ?? 0,
+      cache_creation_tokens: usage.cacheCreationTokens ?? 0,
+      output_tokens: usage.outputTokens,
+      reasoning_tokens: usage.reasoningTokens ?? 0,
+    });
+    return {
+      provider: providerKind,
+      model: built.model,
+      costUsd: deltaCost.total_cost,
+    };
+  };
+
   if (subagent) {
     const subagentRuntime = new SubagentRuntime({
       provider: built.provider,
@@ -472,6 +530,9 @@ export async function runAskMode(rawArgs: string[], base: HelmSettings): Promise
       permissionPolicy,
       maxDepth: subagentMaxDepth,
       signal: sigintController.signal,
+      ...(subagentTimeoutMs !== undefined ? { timeoutMs: subagentTimeoutMs } : {}),
+      ...(subagentMaxCostUsd !== undefined ? { maxCostUsd: subagentMaxCostUsd } : {}),
+      agentLoopOptions: { resolveUsageMeta },
     });
     toolRuntime.register(createSubagentTool(subagentRuntime, runId, 0));
   }
@@ -537,16 +598,6 @@ export async function runAskMode(rawArgs: string[], base: HelmSettings): Promise
     console.error(`[warn] ${w}`);
   }
 
-  const toolCalls: string[] = [];
-  let runTurns = 0;
-  let totalInputTokens = 0;
-  let totalOutputTokens = 0;
-  let totalCachedTokens = 0;
-  let totalCacheCreationTokens = 0;
-  let totalReasoningTokens = 0;
-  let lastErrorMessage: string | null = null;
-  const usageTracker = new UsageTracker(providerKind, built.model, { enabled: true });
-
   const originalAppend = journal.append.bind(journal) as (event: Record<string, unknown>) => Promise<void>;
   journal.append = async (event) => {
     if (event.type === "turn:start") {
@@ -594,25 +645,7 @@ export async function runAskMode(rawArgs: string[], base: HelmSettings): Promise
       streamingBus,
       parallelReadOnlyTools: !noParallelTools,
       ...(retryPolicy ? { retryPolicy } : {}),
-      resolveUsageMeta: (usage) => {
-        totalInputTokens += usage.inputTokens;
-        totalOutputTokens += usage.outputTokens;
-        totalCachedTokens += usage.cachedTokens ?? 0;
-        totalCacheCreationTokens += usage.cacheCreationTokens ?? 0;
-        totalReasoningTokens += usage.reasoningTokens ?? 0;
-        const deltaCost = usageTracker.recordTokens({
-          input_tokens: usage.inputTokens,
-          cached_tokens: usage.cachedTokens ?? 0,
-          cache_creation_tokens: usage.cacheCreationTokens ?? 0,
-          output_tokens: usage.outputTokens,
-          reasoning_tokens: usage.reasoningTokens ?? 0,
-        });
-        return {
-          provider: providerKind,
-          model: built.model,
-          costUsd: deltaCost.total_cost,
-        };
-      },
+      resolveUsageMeta,
     });
     result = await loop.run(runId, mentionRes.expandedPrompt, history);
     response = extractLastAssistant(result.messages, history.length);

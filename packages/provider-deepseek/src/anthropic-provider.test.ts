@@ -1003,4 +1003,61 @@ describe("AnthropicProvider", () => {
       expect("system" in (bodies[2] ?? {})).toBe(false);
     });
   });
+
+  describe("context_overflow error classification", () => {
+    it("classifies HTTP 400/413/422 and SSE invalid_request_error context overflow as context_overflow", async () => {
+      for (const [status, msg] of [
+        [400, "prompt is too long: 210000 tokens > 200000 maximum"],
+        [413, "request too large"],
+        [422, "input is too long for context window"],
+      ] as const) {
+        const fetchFn = makeMockFetch(
+          () =>
+            new Response(JSON.stringify({ error: { type: "invalid_request_error", message: msg } }), {
+              status,
+            }),
+        );
+        const provider = makeProvider(fetchFn);
+        try {
+          await provider.send([{ role: "user", content: "Hi" }]);
+          expect.fail(`Expected HelmError for status ${status}`);
+        } catch (err) {
+          expect(err).toBeInstanceOf(HelmError);
+          const he = err as HelmError;
+          expect(he.agentError.type).toBe("provider");
+          if (he.agentError.type === "provider") {
+            expect(he.agentError.category).toBe("context_overflow");
+            expect(he.agentError.retryable).toBe(false);
+            expect(he.agentError.statusCode).toBe(status);
+          }
+        }
+      }
+
+      // SSE error event with invalid_request_error + prompt is too long
+      const sseFetch = makeMockFetch(() =>
+        makeSseResponse([
+          sseFrame("error", {
+            type: "error",
+            error: {
+              type: "invalid_request_error",
+              message: "prompt is too long: 205000 tokens > 200000 maximum",
+            },
+          }),
+        ]),
+      );
+      const sseProvider = makeProvider(sseFetch);
+      try {
+        await sseProvider.send([{ role: "user", content: "Hi" }]);
+        expect.fail("Expected SSE context_overflow HelmError");
+      } catch (err) {
+        expect(err).toBeInstanceOf(HelmError);
+        const he = err as HelmError;
+        if (he.agentError.type === "provider") {
+          expect(he.agentError.category).toBe("context_overflow");
+          expect(he.agentError.retryable).toBe(false);
+          expect(he.agentError.statusCode).toBe(400);
+        }
+      }
+    });
+  });
 });

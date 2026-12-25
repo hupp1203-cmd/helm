@@ -13,6 +13,34 @@ export interface ReadResult {
   warnings: ReadWarning[];
 }
 
+export interface SubagentRunStats {
+  runId: string;
+  parentRunId: string | null;
+  task?: string;
+  exitCode: number | null;
+  turns: number;
+  durationMs: number | null;
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number;
+  timedOut: boolean;
+  budgetExceeded: boolean;
+}
+
+export interface SubagentSummaryStats {
+  count: number;
+  completedCount: number;
+  failedCount: number;
+  timedOutCount: number;
+  budgetExceededCount: number;
+  totalTurns: number;
+  totalDurationMs: number;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalCostUsd: number;
+  runs: SubagentRunStats[];
+}
+
 export interface RunSummary {
   eventCounts: Record<string, number>;
   turnCount: number;
@@ -26,12 +54,16 @@ export interface RunSummary {
   cancelledReason: "external" | "timeout" | null;
   exitCode: number | null;
   subagentCount?: number;
+  subagentStats?: SubagentSummaryStats;
   totalInputTokens?: number;
   totalOutputTokens?: number;
   totalCachedTokens?: number;
   totalReasoningTokens?: number;
   totalCostUsd?: number;
 }
+
+/** Alias for `RunSummary`. */
+export type ReplayStats = RunSummary;
 
 export interface ToolLatencyStats {
   count: number;
@@ -430,6 +462,182 @@ export function replayEvents(
 
 // ── Stats ─────────────────────────────────────────────────────────────────
 
+function computeSubagentStats(
+  events: RunEvent[],
+  usage: UsageAnalysis,
+): SubagentSummaryStats | undefined {
+  interface SubAcc {
+    runId: string;
+    parentRunId: string | null;
+    task?: string;
+    spawnTs: number | null;
+    startTs: number | null;
+    endTs: number | null;
+    completeTs: number | null;
+    runEndExitCode: number | null;
+    turnsFromEvents: number;
+    completeEvent?: Extract<RunEvent, { type: "subagent:complete" }>;
+  }
+
+  const accById = new Map<string, SubAcc>();
+  const ensureAcc = (runId: string): SubAcc => {
+    let acc = accById.get(runId);
+    if (!acc) {
+      acc = {
+        runId,
+        parentRunId: null,
+        spawnTs: null,
+        startTs: null,
+        endTs: null,
+        completeTs: null,
+        runEndExitCode: null,
+        turnsFromEvents: 0,
+      };
+      accById.set(runId, acc);
+    }
+    return acc;
+  };
+
+  // Pass 1: discover all subagent runIds and spawn/complete metadata
+  for (const ev of events) {
+    if (ev.type === "subagent:spawn") {
+      const acc = ensureAcc(ev.childRunId);
+      if (acc.parentRunId === null) acc.parentRunId = ev.runId;
+      if (acc.task === undefined && ev.task) acc.task = ev.task;
+      if (acc.spawnTs === null) acc.spawnTs = ev.timestamp;
+    } else if (ev.type === "run:start" && ev.parentRunId) {
+      const acc = ensureAcc(ev.runId);
+      if (acc.parentRunId === null) acc.parentRunId = ev.parentRunId;
+      if (acc.startTs === null) acc.startTs = ev.timestamp;
+    } else if (ev.type === "subagent:complete") {
+      const acc = ensureAcc(ev.runId);
+      if (acc.parentRunId === null && ev.parentRunId) acc.parentRunId = ev.parentRunId;
+      acc.completeEvent = ev;
+      acc.completeTs = ev.timestamp;
+    }
+  }
+
+  if (accById.size === 0) return undefined;
+
+  // Pass 2: collect direct turns and run:end timestamps for discovered subagents
+  for (const ev of events) {
+    if (ev.type === "turn:start" && accById.has(ev.runId)) {
+      accById.get(ev.runId)!.turnsFromEvents += 1;
+    } else if (ev.type === "run:end" && accById.has(ev.runId)) {
+      const acc = accById.get(ev.runId)!;
+      acc.endTs = ev.timestamp;
+      acc.runEndExitCode = ev.exitCode;
+    }
+  }
+
+  // Pass 3: collect canonical (deduped) per-subagent usage from usage:record events
+  const usageBySub = new Map<
+    string,
+    { inputTokens: number; outputTokens: number; costUsd: number }
+  >();
+  for (const rec of usage.canonicalByIndex.values()) {
+    if (!accById.has(rec.runId)) continue;
+    let u = usageBySub.get(rec.runId);
+    if (!u) {
+      u = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
+      usageBySub.set(rec.runId, u);
+    }
+    u.inputTokens += rec.inputTokens;
+    u.outputTokens += rec.outputTokens;
+    if (rec.displayCostUsd !== undefined && Number.isFinite(rec.displayCostUsd)) {
+      u.costUsd += rec.displayCostUsd;
+    }
+  }
+
+  const runs: SubagentRunStats[] = [];
+  let completedCount = 0;
+  let failedCount = 0;
+  let timedOutCount = 0;
+  let budgetExceededCount = 0;
+  let totalTurns = 0;
+  let totalDurationMs = 0;
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  let totalCostUsd = 0;
+
+  for (const acc of accById.values()) {
+    const ce = acc.completeEvent;
+    const childUsage = usageBySub.get(acc.runId);
+
+    const exitCode = ce ? ce.exitCode : acc.runEndExitCode;
+    const turns =
+      ce?.turns !== undefined && Number.isFinite(ce.turns)
+        ? ce.turns
+        : acc.turnsFromEvents;
+
+    let durationMs: number | null = null;
+    if (ce?.durationMs !== undefined && Number.isFinite(ce.durationMs) && ce.durationMs >= 0) {
+      durationMs = ce.durationMs;
+    } else {
+      const t0 = acc.startTs ?? acc.spawnTs;
+      const t1 = acc.endTs ?? acc.completeTs;
+      if (t0 !== null && t1 !== null && t1 >= t0) {
+        durationMs = t1 - t0;
+      }
+    }
+
+    const inputTokens =
+      ce?.inputTokens !== undefined && Number.isFinite(ce.inputTokens)
+        ? ce.inputTokens
+        : childUsage?.inputTokens ?? 0;
+    const outputTokens =
+      ce?.outputTokens !== undefined && Number.isFinite(ce.outputTokens)
+        ? ce.outputTokens
+        : childUsage?.outputTokens ?? 0;
+    const costUsd = roundTotalCost(
+      ce?.costUsd !== undefined && Number.isFinite(ce.costUsd)
+        ? ce.costUsd
+        : childUsage?.costUsd ?? 0,
+    );
+    const timedOut = Boolean(ce?.timedOut);
+    const budgetExceeded = Boolean(ce?.budgetExceeded);
+
+    if (ce || exitCode !== null) completedCount += 1;
+    if (exitCode !== null && exitCode !== 0) failedCount += 1;
+    if (timedOut) timedOutCount += 1;
+    if (budgetExceeded) budgetExceededCount += 1;
+
+    totalTurns += turns;
+    if (durationMs !== null) totalDurationMs += durationMs;
+    totalInputTokens += inputTokens;
+    totalOutputTokens += outputTokens;
+    totalCostUsd += costUsd;
+
+    runs.push({
+      runId: acc.runId,
+      parentRunId: acc.parentRunId,
+      ...(acc.task !== undefined ? { task: acc.task } : {}),
+      exitCode,
+      turns,
+      durationMs,
+      inputTokens,
+      outputTokens,
+      costUsd,
+      timedOut,
+      budgetExceeded,
+    });
+  }
+
+  return {
+    count: runs.length,
+    completedCount,
+    failedCount,
+    timedOutCount,
+    budgetExceededCount,
+    totalTurns,
+    totalDurationMs,
+    totalInputTokens,
+    totalOutputTokens,
+    totalCostUsd: roundTotalCost(totalCostUsd),
+    runs,
+  };
+}
+
 export function computeStats(events: RunEvent[]): RunSummary {
   const eventCounts: Record<string, number> = {};
   const toolCallCounts: Record<string, number> = {};
@@ -452,6 +660,10 @@ export function computeStats(events: RunEvent[]): RunSummary {
     switch (event.type) {
       case "subagent:spawn":
         subagentRunIds.add(event.childRunId);
+        break;
+
+      case "subagent:complete":
+        subagentRunIds.add(event.runId);
         break;
 
       case "run:start":
@@ -512,6 +724,7 @@ export function computeStats(events: RunEvent[]): RunSummary {
   }
 
   const usage = analyzeUsageEvents(events);
+  const subagentStats = computeSubagentStats(events, usage);
 
   const durationMs =
     startTimestamp !== null && endTimestamp !== null && endTimestamp >= startTimestamp
@@ -531,6 +744,7 @@ export function computeStats(events: RunEvent[]): RunSummary {
     cancelledReason,
     exitCode,
     ...(subagentRunIds.size > 0 ? { subagentCount: subagentRunIds.size } : {}),
+    ...(subagentStats ? { subagentStats } : {}),
     ...(usage.hasUsage
       ? {
           totalInputTokens: usage.totalInputTokens,
@@ -857,14 +1071,28 @@ function buildTimelineEntries(events: RunEvent[]): TimelineEntry[] {
           text: `  🤖 spawn subagent ${ev.childRunId}`,
         });
         break;
-      case "subagent:complete":
+      case "subagent:complete": {
+        const details: string[] = [];
+        if (ev.turns !== undefined && Number.isFinite(ev.turns)) {
+          details.push(`${ev.turns} ${ev.turns === 1 ? "turn" : "turns"}`);
+        }
+        if (ev.durationMs !== undefined && Number.isFinite(ev.durationMs)) {
+          details.push(formatMs(ev.durationMs));
+        }
+        if (ev.costUsd !== undefined && Number.isFinite(ev.costUsd)) {
+          details.push(`$${ev.costUsd.toFixed(6)}`);
+        }
+        if (ev.timedOut) details.push("timed out");
+        if (ev.budgetExceeded) details.push("budget exceeded");
+        const suffix = details.length > 0 ? ` (${details.join(" · ")})` : "";
         entries.push({
           rel,
           indent,
           kind: "subagent",
-          text: `  🏁 subagent ${ev.runId} done exit=${ev.exitCode}`,
+          text: `  🏁 subagent ${ev.runId} done exit=${ev.exitCode}${suffix}`,
         });
         break;
+      }
       case "permission:denied":
         entries.push({
           rel,
@@ -1062,6 +1290,26 @@ export function formatMarkdownReport(events: RunEvent[]): string {
     }
   }
 
+  if (stats.subagentStats && stats.subagentStats.runs.length > 0) {
+    lines.push("", "## Subagents", "");
+    lines.push("| Subagent | Parent | Exit | Turns | Duration | Tokens (in/out) | Cost | Flags |");
+    lines.push("| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |");
+    for (const r of stats.subagentStats.runs) {
+      const flags: string[] = [];
+      if (r.timedOut) flags.push("timed_out");
+      if (r.budgetExceeded) flags.push("budget_exceeded");
+      const flagLabel = flags.length > 0 ? flags.join(", ") : "-";
+      const parentCell = r.parentRunId ? `\`${escapeMarkdownCell(r.parentRunId)}\`` : "-";
+      const exitCell = r.exitCode !== null ? String(r.exitCode) : "N/A";
+      const durCell = r.durationMs !== null ? formatMs(r.durationMs) : "N/A";
+      const tokCell = `${formatInt(r.inputTokens)} / ${formatInt(r.outputTokens)}`;
+      const costCell = `$${r.costUsd.toFixed(6)}`;
+      lines.push(
+        `| \`${escapeMarkdownCell(r.runId)}\` | ${parentCell} | ${exitCell} | ${formatInt(r.turns)} | ${durCell} | ${tokCell} | ${costCell} | ${flagLabel} |`,
+      );
+    }
+  }
+
   lines.push("", "## Execution Timeline", "");
   const fence = makeCodeFence(timeline);
   lines.push(`${fence}text`, timeline, fence);
@@ -1179,6 +1427,56 @@ export function formatHtmlReport(events: RunEvent[]): string {
               .join("\n")}
           </tbody>
         </table></div>`;
+
+  const subagentsSectionHtml =
+    stats.subagentStats && stats.subagentStats.runs.length > 0
+      ? `<section>
+    <h2>Subagents</h2>
+    <div class="table-wrap"><table class="data-table">
+      <thead>
+        <tr>
+          <th>Subagent</th>
+          <th>Parent</th>
+          <th class="num">Exit</th>
+          <th class="num">Turns</th>
+          <th class="num">Duration</th>
+          <th class="num">Tokens (in/out)</th>
+          <th class="num">Cost</th>
+          <th>Flags</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${stats.subagentStats.runs
+          .map((r) => {
+            const flags: string[] = [];
+            if (r.timedOut) flags.push("timed_out");
+            if (r.budgetExceeded) flags.push("budget_exceeded");
+            const exitCell =
+              r.exitCode === 0
+                ? `<span class="badge badge-ok">0</span>`
+                : r.exitCode !== null
+                  ? `<span class="badge badge-err">${escapeHtml(String(r.exitCode))}</span>`
+                  : `<span class="muted">N/A</span>`;
+            const flagsCell =
+              flags.length > 0
+                ? `<span class="badge badge-warn">${escapeHtml(flags.join(", "))}</span>`
+                : `<span class="muted">-</span>`;
+            return `<tr>
+          <td><code>${escapeHtml(r.runId)}</code></td>
+          <td>${r.parentRunId ? `<code>${escapeHtml(r.parentRunId)}</code>` : `<span class="muted">-</span>`}</td>
+          <td class="num">${exitCell}</td>
+          <td class="num">${escapeHtml(formatInt(r.turns))}</td>
+          <td class="num">${escapeHtml(r.durationMs !== null ? formatMs(r.durationMs) : "N/A")}</td>
+          <td class="num">${escapeHtml(`${formatInt(r.inputTokens)} / ${formatInt(r.outputTokens)}`)}</td>
+          <td class="num">${escapeHtml(`$${r.costUsd.toFixed(6)}`)}</td>
+          <td>${flagsCell}</td>
+        </tr>`;
+          })
+          .join("\n")}
+      </tbody>
+    </table></div>
+  </section>`
+      : "";
 
   const timelineHtml =
     timelineEntries.length === 0
@@ -1412,6 +1710,8 @@ export function formatHtmlReport(events: RunEvent[]): string {
     ${toolSectionHtml}
   </section>
 
+  ${subagentsSectionHtml}
+
   <section>
     <h2>Execution Timeline</h2>
     ${timelineHtml}
@@ -1461,6 +1761,7 @@ export interface RunComparison {
     turns: MetricDelta;
     durationMs: MetricDelta;
     exitCode: { baseline: number | null; candidate: number | null; changed: boolean };
+    subagents: MetricDelta;
     errorCount: MetricDelta;
     retryAttemptCount: MetricDelta;
     totalInputTokens: MetricDelta;
@@ -1577,6 +1878,11 @@ export function compareRuns(
         candidate: candSummary.exitCode,
         changed: baseSummary.exitCode !== candSummary.exitCode,
       },
+      subagents: computeMetricDelta(
+        baseSummary.subagentCount ?? 0,
+        candSummary.subagentCount ?? 0,
+        0,
+      ),
       errorCount: computeMetricDelta(baseSummary.errorCount, candSummary.errorCount, 0),
       retryAttemptCount: computeMetricDelta(
         baseSummary.retryAttemptCount,
@@ -1663,6 +1969,8 @@ export function formatComparisonMarkdown(
     labels?.candidate ?? comparison.candidate.runId ?? "Candidate",
   );
   const d = comparison.deltas;
+  const hasSubagents =
+    (d.subagents.baseline ?? 0) > 0 || (d.subagents.candidate ?? 0) > 0;
 
   const lines: string[] = [
     "# Helm Run Comparison",
@@ -1676,6 +1984,11 @@ export function formatComparisonMarkdown(
     `| Turns | ${formatInt(d.turns.baseline ?? 0)} | ${formatInt(d.turns.candidate ?? 0)} | ${formatSignedInt(d.turns.delta)} | ${formatSignedPct(d.turns.pctChange)} |`,
     `| Duration | ${d.durationMs.baseline !== null ? formatMs(d.durationMs.baseline) : "N/A"} | ${d.durationMs.candidate !== null ? formatMs(d.durationMs.candidate) : "N/A"} | ${formatSignedMs(d.durationMs.delta)} | ${formatSignedPct(d.durationMs.pctChange)} |`,
     `| Exit Code | ${d.exitCode.baseline !== null ? String(d.exitCode.baseline) : "N/A"} | ${d.exitCode.candidate !== null ? String(d.exitCode.candidate) : "N/A"} | ${d.exitCode.changed ? "changed" : "unchanged"} | - |`,
+    ...(hasSubagents
+      ? [
+          `| Subagents | ${formatInt(d.subagents.baseline ?? 0)} | ${formatInt(d.subagents.candidate ?? 0)} | ${formatSignedInt(d.subagents.delta)} | ${formatSignedPct(d.subagents.pctChange)} |`,
+        ]
+      : []),
     `| Errors | ${formatInt(d.errorCount.baseline ?? 0)} | ${formatInt(d.errorCount.candidate ?? 0)} | ${formatSignedInt(d.errorCount.delta)} | ${formatSignedPct(d.errorCount.pctChange)} |`,
     `| Retries | ${formatInt(d.retryAttemptCount.baseline ?? 0)} | ${formatInt(d.retryAttemptCount.candidate ?? 0)} | ${formatSignedInt(d.retryAttemptCount.delta)} | ${formatSignedPct(d.retryAttemptCount.pctChange)} |`,
     `| Input Tokens | ${formatInt(d.totalInputTokens.baseline ?? 0)} | ${formatInt(d.totalInputTokens.candidate ?? 0)} | ${formatSignedInt(d.totalInputTokens.delta)} | ${formatSignedPct(d.totalInputTokens.pctChange)} |`,

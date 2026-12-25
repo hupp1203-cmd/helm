@@ -106,12 +106,39 @@ export async function startRepl(config: ReplConfig): Promise<void> {
 
   try {
     const sm = new TurnStateMachine();
+    telemetry.startSession(runId, modelName, providerKind);
+    const usageTracker = new UsageTracker(providerKind, modelName, {
+      enabled: true,
+      budgetConfig: {
+        session_limit: config.budgetSession,
+        daily_limit: config.budgetDaily,
+        monthly_limit: config.budgetMonthly,
+        warning_threshold: config.budgetWarning ?? 0.8,
+      },
+    });
+    let streamJournalRef: ReturnType<typeof createStreamAndJournalController> | null = null;
 
     const bootstrapped = bootstrapPermissionsAndTools({
       config,
       runId,
       journalPath,
       workspaceRoot,
+      onSubagentEvent: (ev) => { streamJournalRef?.handleSubagentEvent(ev); },
+      resolveSubagentUsageMeta: (usage) => {
+        const deltaCost = usageTracker.recordTokens({
+          input_tokens: usage.inputTokens,
+          cached_tokens: usage.cachedTokens ?? 0,
+          cache_creation_tokens: usage.cacheCreationTokens ?? 0,
+          output_tokens: usage.outputTokens,
+          reasoning_tokens: usage.reasoningTokens ?? 0,
+        });
+        status.state.cost = usageTracker.getSessionCost().total_cost;
+        return {
+          provider: providerKind,
+          model: modelName,
+          costUsd: deltaCost.total_cost,
+        };
+      },
     });
     const { permissionRuntime, toolRuntime, workspaceGuard, taskStore, shellEscapeTool } =
       bootstrapped;
@@ -162,18 +189,7 @@ export async function startRepl(config: ReplConfig): Promise<void> {
     };
     syncApprovalMode();
 
-    // ── Telemetry, usage, context, prompt & skills ────────────────────────
-    telemetry.startSession(runId, modelName, providerKind);
-    const usageTracker = new UsageTracker(providerKind, modelName, {
-      enabled: true,
-      budgetConfig: {
-        session_limit: config.budgetSession,
-        daily_limit: config.budgetDaily,
-        monthly_limit: config.budgetMonthly,
-        warning_threshold: config.budgetWarning ?? 0.8,
-      },
-    });
-
+    // ── Context, prompt & skills ──────────────────────────────────────────
     const tokenCounter = await createTokenCounter(providerKind);
     const contextBuilder = new ContextBuilder(tokenCounter);
     let tokenBudget = new TokenBudget(config.tokenBudgetMax ?? 128_000);
@@ -275,9 +291,11 @@ export async function startRepl(config: ReplConfig): Promise<void> {
       getShowThinking: () => showThinking,
       isTurnAborted: () => Boolean(activeTurnController?.signal.aborted),
       isJournalClosed: () => journalClosed,
+      rootRunId: runId,
       isTTY,
       enableToolStream: !config.noToolStream,
     });
+    streamJournalRef = streamJournal;
 
     const hookRuntime = new HookRuntime({
       projectRoot: workspaceRoot,

@@ -19,6 +19,7 @@ export interface ProviderError {
     | "rate_limit"
     | "server_error"
     | "auth_failure"
+    | "context_overflow"
     | "network"
     | "timeout"
     | "unknown";
@@ -54,8 +55,14 @@ const PROVIDER_RETRYABLE: Record<ProviderError["category"], boolean> = {
   network: true,
   timeout: true,
   auth_failure: false,
+  context_overflow: false,
   unknown: false,
 };
+
+const CONTEXT_LENGTH_ERROR_RE =
+  /context_length_exceeded|maximum context length|prompt is too long|input is too long|request too large|exceeds the maximum number of tokens|too many tokens|context window.*(?:exceed|limit|overflow|full)|token limit.*exceed|maximum prompt length|reduce the length of the messages/i;
+
+const NON_OVERFLOW_STATUSES = new Set([401, 403, 429]);
 
 /** Error subclass that carries a structured AgentError payload. */
 export class HelmError extends Error {
@@ -103,6 +110,36 @@ export function classifyAgentError(err: unknown): AgentError {
     message,
     retryable: false,
   };
+}
+
+/**
+ * Return true if an error (or raw provider error message) indicates a provider
+ * context-window / prompt-length overflow. Excludes auth (401/403) and rate-limit (429) errors.
+ */
+export function isContextLengthError(err: unknown): boolean {
+  const classified = classifyAgentError(err);
+  if (classified.type !== "provider") {
+    return false;
+  }
+  if (classified.category === "context_overflow") {
+    return true;
+  }
+  if (
+    classified.category === "auth_failure" ||
+    classified.category === "rate_limit" ||
+    (classified.statusCode !== undefined && NON_OVERFLOW_STATUSES.has(classified.statusCode))
+  ) {
+    return false;
+  }
+  if (err !== null && typeof err === "object") {
+    const rawStatus =
+      (err as { status?: unknown; statusCode?: unknown }).status ??
+      (err as { statusCode?: unknown }).statusCode;
+    if (typeof rawStatus === "number" && NON_OVERFLOW_STATUSES.has(rawStatus)) {
+      return false;
+    }
+  }
+  return CONTEXT_LENGTH_ERROR_RE.test(classified.message);
 }
 
 /** Create a HelmError for a provider-level failure. */

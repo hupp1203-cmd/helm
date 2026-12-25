@@ -95,6 +95,10 @@ export interface ReplConfig {
   subagent?: boolean;
   /** Max nesting depth for subagents (--subagent-max-depth). */
   subagentMaxDepth?: number;
+  /** Wall-clock timeout cap in ms for spawned subagents (--subagent-timeout). */
+  subagentTimeoutMs?: number;
+  /** Max USD cost budget cap per spawned subagent (--subagent-max-cost). */
+  subagentMaxCostUsd?: number;
   /** Disable built-in bash tool (--no-bash). */
   noBash?: boolean;
   /** Disable built-in git tools (--no-git). */

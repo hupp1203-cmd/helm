@@ -1106,3 +1106,141 @@ describe("EvalSuiteOptions defaultProvider & providerFactory", () => {
     expect(res.cases[2]!.results[0]!.message).toContain("factory boom");
   });
 });
+
+// ── Retries, aggregate suite metrics & Markdown percentiles/attempts ──────
+
+describe("EvalRunner retries, aggregate duration/cost stats, and Markdown output", () => {
+  const runner = new EvalRunner();
+
+  it("retries flaky cases up to configured retries (case overrides suite) and records attempts", async () => {
+    const callsByCase = new Map<string, number>();
+
+    const cases: EvalCase[] = [
+      {
+        name: "flaky-passes-on-2nd",
+        // Inherits suite retries: 2
+        assertions: [{ type: "final:answer", contains: "SUCCESS" }],
+        resolveUsageMeta: () => ({ costUsd: 0.001 }),
+      },
+      {
+        name: "case-override-no-retry",
+        retries: 0, // Overrides suite retries: 2 -> fails on attempt 1 without retry
+        assertions: [{ type: "final:answer", contains: "SUCCESS" }],
+      },
+      {
+        name: "case-override-extra-retry",
+        retries: 3, // Needs 3 attempts (2 retries) to succeed
+        assertions: [{ type: "final:answer", contains: "SUCCESS" }],
+        resolveUsageMeta: () => ({ costUsd: 0.002 }),
+      },
+    ];
+
+    const res = await runner.runSuite(cases, {
+      retries: 2,
+      providerFactory: (evalCase) => {
+        const attempt = (callsByCase.get(evalCase.name) ?? 0) + 1;
+        callsByCase.set(evalCase.name, attempt);
+        return {
+          async send() {
+            if (evalCase.name === "flaky-passes-on-2nd") {
+              return {
+                role: "assistant",
+                content: attempt >= 2 ? "SUCCESS" : "transient failure",
+                usage: { inputTokens: 10, outputTokens: 5 },
+              };
+            }
+            if (evalCase.name === "case-override-no-retry") {
+              return { role: "assistant", content: "fail" };
+            }
+            return {
+              role: "assistant",
+              content: attempt >= 3 ? "SUCCESS" : "not yet",
+              usage: { inputTokens: 10, outputTokens: 5 },
+            };
+          },
+        };
+      },
+    });
+
+    expect(res.passedCases).toBe(2);
+    expect(res.failedCases).toBe(1);
+    expect(res.cases[0]!.pass).toBe(true);
+    expect(res.cases[0]!.attempts).toBe(2);
+    expect(res.cases[0]!.costUsd).toBeCloseTo(0.002, 6); // 2 attempts * 0.001
+
+    expect(res.cases[1]!.pass).toBe(false);
+    expect(res.cases[1]!.attempts).toBe(1);
+
+    expect(res.cases[2]!.pass).toBe(true);
+    expect(res.cases[2]!.attempts).toBe(3);
+    expect(res.cases[2]!.costUsd).toBeCloseTo(0.006, 6); // 3 attempts * 0.002
+
+    expect(res.totalDurationMs).toBeGreaterThanOrEqual(0);
+    expect(res.p50DurationMs).toBeGreaterThanOrEqual(0);
+    expect(res.p95DurationMs).toBeGreaterThanOrEqual(res.p50DurationMs!);
+    expect(res.totalCostUsd).toBeCloseTo(0.008, 6);
+
+    // Markdown shows p50/p95 in header AND Attempts column + Retries summary when retried
+    const md = formatEvalMarkdown(res);
+    expect(md).toContain("p50 ");
+    expect(md).toContain("p95 ");
+    expect(md).toContain("**Retries:** 3");
+    expect(md).toContain("| Case | Status | Assertions | Attempts | Turns | Duration | Cost |");
+    expect(md).toContain("| flaky-passes-on-2nd | PASS | 1/1 | 2 |");
+    expect(md).toContain("| case-override-no-retry | FAIL | 0/1 | 1 |");
+    expect(md).toContain("| case-override-extra-retry | PASS | 1/1 | 3 |");
+  });
+
+  it("respects AbortSignal and stops retrying immediately when aborted", async () => {
+    const ac = new AbortController();
+    let calls = 0;
+
+    const evalCase: EvalCase = {
+      name: "abort-mid-retry",
+      retries: 5,
+      provider: {
+        async send() {
+          calls += 1;
+          // Abort during the first attempt so retries must not run
+          ac.abort(new Error("user cancelled"));
+          return { role: "assistant", content: "wrong" };
+        },
+      },
+      assertions: [{ type: "final:answer", contains: "right" }],
+    };
+
+    const suiteRes = await runner.runSuite([evalCase], { signal: ac.signal });
+    expect(calls).toBe(1);
+    expect(suiteRes.cases[0]!.attempts).toBe(1);
+    expect(suiteRes.cases[0]!.pass).toBe(false);
+  });
+
+  it("computes exact p50 and p95 durations in EvalSuiteResult and formatEvalMarkdown", () => {
+    const synthetic: EvalSuiteResult = {
+      cases: [
+        { caseName: "c1", pass: true, results: [{ assertion: { type: "no:error" }, pass: true, actual: [], expected: "no errors" }], turns: 1, durationMs: 100, costUsd: 0.001, attempts: 1 },
+        { caseName: "c2", pass: true, results: [{ assertion: { type: "no:error" }, pass: true, actual: [], expected: "no errors" }], turns: 1, durationMs: 200, costUsd: 0.002, attempts: 1 },
+        { caseName: "c3", pass: true, results: [{ assertion: { type: "no:error" }, pass: true, actual: [], expected: "no errors" }], turns: 1, durationMs: 300, costUsd: 0.003, attempts: 1 },
+        { caseName: "c4", pass: true, results: [{ assertion: { type: "no:error" }, pass: true, actual: [], expected: "no errors" }], turns: 1, durationMs: 1200, costUsd: 0.004, attempts: 1 },
+      ],
+      totalCases: 4,
+      passedCases: 4,
+      failedCases: 0,
+      totalAssertions: 4,
+      passedAssertions: 4,
+      failedAssertions: 0,
+      summary: "Cases: 4/4 passed",
+      totalDurationMs: 1800,
+      p50DurationMs: 200,
+      p95DurationMs: 1200,
+      totalCostUsd: 0.01,
+    };
+
+    const md = formatEvalMarkdown(synthetic);
+    expect(md).toContain("**Duration:** 1.80s (p50 200ms, p95 1.20s)");
+    expect(md).toContain("**Cost:** $0.010000");
+    // No retries -> standard 6-column table
+    expect(md).toContain("| Case | Status | Assertions | Turns | Duration | Cost |");
+    expect(md).not.toContain("**Retries:**");
+  });
+});

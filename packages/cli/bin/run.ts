@@ -137,6 +137,8 @@ async function main(): Promise<void> {
       maxTurns: parsed.maxTurns,
       subagent: parsed.subagent,
       subagentMaxDepth: parsed.subagentMaxDepth,
+      subagentTimeoutMs: parsed.subagentTimeoutMs,
+      subagentMaxCostUsd: parsed.subagentMaxCostUsd,
       noBash: parsed.noBash,
       noGit: parsed.noGit,
       noWebFetch: parsed.noWebFetch,

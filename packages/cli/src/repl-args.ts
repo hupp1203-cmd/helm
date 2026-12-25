@@ -58,6 +58,8 @@ export interface ParsedReplArgs {
   maxTurns: number;
   subagent: boolean;
   subagentMaxDepth: number;
+  subagentTimeoutMs?: number;
+  subagentMaxCostUsd?: number;
   noBash: boolean;
   noGit: boolean;
   noWebFetch: boolean;
@@ -140,6 +142,18 @@ export function parseReplArgs(
   let maxTurns = base.maxTurns ?? 20;
   let subagent = base.subagent ?? false;
   let subagentMaxDepth = base.subagentMaxDepth ?? 3;
+  let subagentTimeoutMs: number | undefined =
+    typeof base.subagentTimeoutMs === "number" &&
+    Number.isInteger(base.subagentTimeoutMs) &&
+    base.subagentTimeoutMs > 0
+      ? base.subagentTimeoutMs
+      : undefined;
+  let subagentMaxCostUsd: number | undefined =
+    typeof base.subagentMaxCostUsd === "number" &&
+    Number.isFinite(base.subagentMaxCostUsd) &&
+    base.subagentMaxCostUsd > 0
+      ? base.subagentMaxCostUsd
+      : undefined;
   let noBash = base.noBash ?? false;
   let noGit = base.noGit ?? false;
   let noWebFetch = base.noWebFetch ?? false;
@@ -308,6 +322,16 @@ export function parseReplArgs(
         "--subagent-max-depth",
         arg.slice("--subagent-max-depth=".length),
       );
+    } else if (arg.startsWith("--subagent-timeout=")) {
+      subagentTimeoutMs = parsePositiveIntFlag(
+        "--subagent-timeout",
+        arg.slice("--subagent-timeout=".length),
+      );
+    } else if (arg.startsWith("--subagent-max-cost=")) {
+      subagentMaxCostUsd = parsePositiveNumberFlag(
+        "--subagent-max-cost",
+        arg.slice("--subagent-max-cost=".length),
+      );
     } else if (arg === "--no-bash") {
       noBash = true;
     } else if (arg === "--no-git") {
@@ -437,6 +461,8 @@ export function parseReplArgs(
     maxTurns,
     subagent,
     subagentMaxDepth,
+    subagentTimeoutMs,
+    subagentMaxCostUsd,
     noBash,
     noGit,
     noWebFetch,

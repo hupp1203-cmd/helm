@@ -365,4 +365,245 @@ describe("createSubagentTool", () => {
 
     await rm(dir, { recursive: true, force: true });
   });
+
+  it("invokes onEvent with error isolation and populates direct-child metrics on subagent:complete and SubagentResult", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "helm-sub-metrics-"));
+    const journalPath = join(dir, "journal.jsonl");
+    const toolRuntime = makeToolRuntime();
+
+    const observedTypes: string[] = [];
+    const provider = new ScriptedProvider([
+      {
+        role: "assistant",
+        content: "Calling echo",
+        toolCalls: [{ id: "tc-1", name: "echo", args: { text: "hi" } }],
+        usage: { inputTokens: 120, outputTokens: 30 },
+      },
+      {
+        role: "assistant",
+        content: "All done",
+        usage: { inputTokens: 180, outputTokens: 45 },
+      },
+    ]);
+
+    let callNum = 0;
+    const sr = new SubagentRuntime({
+      provider,
+      journalPath,
+      toolRuntime,
+      agentLoopOptions: {
+        resolveUsageMeta: (u) => ({
+          provider: "test",
+          model: "m1",
+          costUsd: (u.inputTokens + u.outputTokens) * 0.0001,
+        }),
+      },
+      onEvent(ev) {
+        observedTypes.push(ev.type);
+        callNum++;
+        if (callNum === 2) {
+          throw new Error("observer failure must not crash subagent");
+        }
+      },
+    });
+
+    try {
+      const res = await sr.spawn("Compute metrics", "root-1", 0);
+      expect(res.exitCode).toBe(0);
+      expect(res.childRunId).toBe("root-1-s1");
+      expect(res.turns).toBe(2);
+      expect(res.durationMs).toBeGreaterThanOrEqual(0);
+      expect(res.inputTokens).toBe(300);
+      expect(res.outputTokens).toBe(75);
+      expect(res.costUsd).toBeCloseTo(0.0375, 6);
+      expect(res.timedOut).toBeUndefined();
+      expect(res.budgetExceeded).toBeUndefined();
+
+      expect(observedTypes).toContain("subagent:spawn");
+      expect(observedTypes).toContain("turn:start");
+      expect(observedTypes).toContain("usage:record");
+      expect(observedTypes).toContain("subagent:complete");
+
+      const completeEv = res.events.find((e) => e.type === "subagent:complete");
+      expect(completeEv).toMatchObject({
+        runId: "root-1-s1",
+        parentRunId: "root-1",
+        exitCode: 0,
+        turns: 2,
+        inputTokens: 300,
+        outputTokens: 75,
+      });
+      expect(Number(completeEv?.costUsd)).toBeCloseTo(0.0375, 6);
+      expect(typeof completeEv?.durationMs).toBe("number");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces timeoutMs cap, marks timedOut=true, and clamps per-call timeoutMs to runtime cap", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "helm-sub-timeout-"));
+    const journalPath = join(dir, "journal.jsonl");
+    const toolRuntime = makeToolRuntime();
+
+    const slowProvider = {
+      async send(_msgs: unknown[], signal?: AbortSignal) {
+        return await new Promise<{ role: "assistant"; content: string }>((_resolve, reject) => {
+          signal?.addEventListener(
+            "abort",
+            () => {
+              const err = new Error("aborted");
+              err.name = "AbortError";
+              reject(err);
+            },
+            { once: true },
+          );
+        });
+      },
+    };
+
+    const sr = new SubagentRuntime({
+      provider: slowProvider,
+      journalPath,
+      toolRuntime,
+      timeoutMs: 60,
+    });
+
+    try {
+      // Requesting a much larger timeoutMs (10000ms) is clamped to runtime cap (60ms)
+      const tool = createSubagentTool(sr, "root-to", 0);
+      const t0 = Date.now();
+      const raw = await tool.execute({ task: "slow work", timeoutMs: 10_000 });
+      expect(Date.now() - t0).toBeLessThan(1500);
+
+      const parsed = JSON.parse(raw);
+      expect(parsed.exitCode).toBe(130);
+      expect(parsed.timedOut).toBe(true);
+      expect(parsed.summary).toContain("timed out");
+
+      const completeEv = (parsed.events as Array<Record<string, unknown>>).find(
+        (e) => e.type === "subagent:complete",
+      );
+      expect(completeEv?.timedOut).toBe(true);
+
+      // Invalid timeoutMs/maxCostUsd args rejected cleanly
+      expect(await tool.execute({ task: "x", timeoutMs: 0 })).toContain("timeoutMs must be a positive number");
+      expect(await tool.execute({ task: "x", maxCostUsd: -1 })).toContain("maxCostUsd must be a positive number");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces maxCostUsd cap, marks budgetExceeded=true, and clamps per-call maxCostUsd to runtime cap", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "helm-sub-budget-"));
+    const journalPath = join(dir, "journal.jsonl");
+    const toolRuntime = makeToolRuntime();
+
+    let turnsCalled = 0;
+    const expensiveProvider = {
+      async send() {
+        turnsCalled++;
+        return {
+          role: "assistant" as const,
+          content: `Turn ${turnsCalled}`,
+          toolCalls: [{ id: `tc-${turnsCalled}`, name: "echo", args: { text: "go" } }],
+          usage: { inputTokens: 1000, outputTokens: 500 },
+        };
+      },
+    };
+
+    const sr = new SubagentRuntime({
+      provider: expensiveProvider,
+      journalPath,
+      toolRuntime,
+      maxCostUsd: 0.01,
+      agentLoopOptions: {
+        maxTurns: 10,
+        resolveUsageMeta: () => ({ provider: "test", model: "m1", costUsd: 0.01 }),
+      },
+    });
+
+    try {
+      // Requesting maxCostUsd: 5.0 is clamped to runtime cap 0.01 -> stops after turn 1!
+      const tool = createSubagentTool(sr, "root-budget", 0);
+      const parsed = JSON.parse(
+        await tool.execute({ task: "expensive loop", maxCostUsd: 5.0 }),
+      );
+      expect(turnsCalled).toBe(1);
+      expect(parsed.exitCode).toBe(130);
+      expect(parsed.budgetExceeded).toBe(true);
+      expect(parsed.costUsd).toBeCloseTo(0.01, 6);
+      expect(parsed.summary).toContain("budget exceeded");
+
+      const completeEv = (parsed.events as Array<Record<string, unknown>>).find(
+        (e) => e.type === "subagent:complete",
+      );
+      expect(completeEv?.budgetExceeded).toBe(true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not double-count nested subagent turns or usage in outer subagent metrics", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "helm-sub-nested-metrics-"));
+    const journalPath = join(dir, "journal.jsonl");
+    const toolRuntime = makeToolRuntime();
+
+    let step = 0;
+    const provider = {
+      async send() {
+        step++;
+        if (step === 1) {
+          // Outer subagent turn 1 spawns nested subagent
+          return {
+            role: "assistant" as const,
+            content: "Delegating",
+            toolCalls: [{ id: "tc-nest", name: "spawn_subagent", args: { task: "inner task" } }],
+            usage: { inputTokens: 100, outputTokens: 20 },
+          };
+        }
+        if (step === 2) {
+          // Inner subagent turn 1 finishes
+          return {
+            role: "assistant" as const,
+            content: "Inner finished",
+            usage: { inputTokens: 500, outputTokens: 80 },
+          };
+        }
+        // Outer subagent turn 2 finishes
+        return {
+          role: "assistant" as const,
+          content: "Outer finished",
+          usage: { inputTokens: 150, outputTokens: 30 },
+        };
+      },
+    };
+
+    const sr = new SubagentRuntime({
+      provider,
+      journalPath,
+      toolRuntime,
+      maxDepth: 3,
+      agentLoopOptions: {
+        resolveUsageMeta: (u) => ({
+          provider: "test",
+          model: "m1",
+          costUsd: u.inputTokens * 0.0001,
+        }),
+      },
+    });
+    toolRuntime.register(createSubagentTool(sr, "root-nest", 0));
+
+    try {
+      const outer = await sr.spawn("outer task", "root-nest", 0);
+      expect(outer.exitCode).toBe(0);
+      expect(outer.childRunId).toBe("root-nest-s1");
+      // Outer only counts its own 2 turns (100+150=250 in, 20+30=50 out, $0.025), NOT inner's (500 in, 80 out, $0.05)
+      expect(outer.turns).toBe(2);
+      expect(outer.inputTokens).toBe(250);
+      expect(outer.outputTokens).toBe(50);
+      expect(outer.costUsd).toBeCloseTo(0.025, 6);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

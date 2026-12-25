@@ -425,4 +425,71 @@ describe("MemoryStore", () => {
     expect(store.search("A+B*(C[0])?$FOO")).toHaveLength(1);
     expect(store.search("{ts,tsx}")).toHaveLength(1);
   });
+
+  it("guards load() gracefully against oversized (>1MB), binary (NUL-byte), and symlink-escaping files", async () => {
+    const { symlinkSync } = await import("node:fs");
+    const outsideFile = join(tmpDir, "outside-secret.md");
+    writeFileSync(outsideFile, "## Secret\n\nDo not read me.\n", "utf-8");
+
+    // 1. Oversized (>1MB) user.md
+    writeFileSync(join(userDir, "user.md"), "a".repeat(1024 * 1024 + 64), "utf-8");
+    // 2. Binary (NUL-byte) project.md
+    writeFileSync(join(projectDir, "project.md"), Buffer.from("## Bin\n\nhello\0world\n"));
+    // 3. Symlink-escaping auto.md pointing outside projectDir
+    symlinkSync(outsideFile, join(projectDir, "auto.md"));
+
+    // 4. Rules dir with valid rule + escaping symlink rule + binary rule + oversized rule
+    const rulesDir = join(projectDir, "rules");
+    mkdirSync(rulesDir, { recursive: true });
+    writeFileSync(
+      join(rulesDir, "good.md"),
+      "---\ndescription: Good Rule\nglobs: **/*.ts\n---\nAlways test.\n",
+      "utf-8",
+    );
+    symlinkSync(outsideFile, join(rulesDir, "escape.md"));
+    writeFileSync(join(rulesDir, "binary.md"), Buffer.from("---\ndescription: Bin\n---\n\0bad"));
+    writeFileSync(join(rulesDir, "huge.md"), "z".repeat(1024 * 1024 + 16), "utf-8");
+
+    // 5. Symlink-escaping user rules directory itself
+    const outsideRulesDir = join(tmpDir, "outside-rules");
+    mkdirSync(outsideRulesDir, { recursive: true });
+    writeFileSync(join(outsideRulesDir, "leak.md"), "---\ndescription: Leak\n---\nNo\n");
+    symlinkSync(outsideRulesDir, join(userDir, "rules"));
+
+    const store = new MemoryStore({ userDir, projectDir });
+    const loaded = store.load();
+
+    // All bad files rejected cleanly without throwing; valid rule still loads
+    expect(loaded.instructions).toHaveLength(0);
+    expect(loaded.auto).toHaveLength(0);
+    expect(loaded.rules).toHaveLength(1);
+    expect(loaded.rules[0]!.description).toBe("Good Rule");
+
+    const errorMsgs = loaded.errors.map((e) => e.error);
+    expect(errorMsgs.some((m) => /exceeds maximum size/i.test(m))).toBe(true);
+    expect(errorMsgs.some((m) => /binary/i.test(m))).toBe(true);
+    expect(errorMsgs.some((m) => /symlink escapes/i.test(m))).toBe(true);
+    expect(loaded.errors.length).toBeGreaterThanOrEqual(6);
+  });
+
+  it("writes atomically via tmp + rename leaving zero stray temp files and handles dangling symlinks cleanly", async () => {
+    const { readdirSync, symlinkSync } = await import("node:fs");
+    const store = new MemoryStore({ userDir, projectDir });
+
+    store.writeProjectInstruction("Use strict TS", "Rules");
+    store.writeAutoMemory({ trigger: "discovery", content: "Atomic write test" });
+    store.writeProjectInstruction("Use Vitest", "Testing");
+
+    const files = readdirSync(projectDir);
+    expect(files.some((f) => f.includes(".tmp."))).toBe(false);
+    expect(readFileSync(join(projectDir, "project.md"), "utf-8")).toContain("Use strict TS");
+    expect(readFileSync(join(projectDir, "project.md"), "utf-8")).toContain("Use Vitest");
+
+    // Dangling symlink in userDir reports error cleanly instead of crashing
+    symlinkSync(join(tmpDir, "does-not-exist.md"), join(userDir, "user.md"));
+    store.invalidate();
+    const loaded = store.load();
+    expect(loaded.errors.some((e) => /cannot be resolved/i.test(e.error))).toBe(true);
+    expect(loaded.instructions.length).toBeGreaterThanOrEqual(2);
+  });
 });

@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   HelmError,
   classifyAgentError,
+  isContextLengthError,
   providerError,
   toolError,
   harnessError,
@@ -159,5 +160,84 @@ describe("providerError helper", () => {
     expect(result.type).toBe("provider");
     expect(result.category).toBe("unknown");
     expect(result.message).toBe("fake");
+  });
+
+  it("sets retryable=false for context_overflow", () => {
+    const err = providerError("context_overflow", "prompt too long", 400);
+    expect(err.agentError.type).toBe("provider");
+    expect(err.agentError.category).toBe("context_overflow");
+    expect(err.agentError.retryable).toBe(false);
+    if (err.agentError.type === "provider") {
+      expect(err.agentError.statusCode).toBe(400);
+    }
+  });
+});
+
+describe("isContextLengthError", () => {
+  it("returns true for structured provider/context_overflow errors", () => {
+    expect(isContextLengthError(providerError("context_overflow", "overflow", 400))).toBe(true);
+    expect(
+      isContextLengthError(
+        new HelmError({
+          type: "provider",
+          category: "context_overflow",
+          message: "custom message",
+          retryable: false,
+        }),
+      ),
+    ).toBe(true);
+  });
+
+  it("matches canonical context-overflow message patterns on Error, string, and HTTP 400/413/422 HelmError", () => {
+    const samples = [
+      "Error code: context_length_exceeded",
+      "This model's maximum context length is 128000 tokens.",
+      "prompt is too long: 210000 tokens > 200000 maximum",
+      "Input is too long for requested model",
+      "Request too large for model",
+      "The request exceeds the maximum number of tokens allowed",
+      "Too many tokens in request",
+      "The context window has been exceeded",
+      "Context window limit reached",
+      "Context window overflow occurred",
+      "Context window is full",
+      "Token limit exceeded for this model",
+      "Maximum prompt length reached",
+      "Please reduce the length of the messages.",
+    ];
+    for (const msg of samples) {
+      expect(isContextLengthError(msg), `string: ${msg}`).toBe(true);
+      expect(isContextLengthError(new Error(msg)), `Error: ${msg}`).toBe(true);
+      expect(isContextLengthError(providerError("unknown", msg, 400)), `400: ${msg}`).toBe(true);
+      expect(isContextLengthError(providerError("unknown", msg, 413)), `413: ${msg}`).toBe(true);
+    }
+  });
+
+  it("excludes auth_failure, rate_limit, 401/403/429 status errors, non-provider errors, and unrelated messages", () => {
+    // Structured categories / status codes must NOT match even if message mentions tokens
+    expect(isContextLengthError(providerError("auth_failure", "prompt is too long", 401))).toBe(false);
+    expect(isContextLengthError(providerError("rate_limit", "too many tokens per minute", 429))).toBe(false);
+    expect(isContextLengthError(providerError("unknown", "prompt is too long", 401))).toBe(false);
+    expect(isContextLengthError(providerError("unknown", "prompt is too long", 403))).toBe(false);
+    expect(isContextLengthError(providerError("unknown", "too many tokens", 429))).toBe(false);
+
+    // Raw SDK-style error objects carrying status 401/403/429
+    const raw401 = Object.assign(new Error("prompt is too long"), { status: 401 });
+    const raw403 = Object.assign(new Error("request too large"), { status: 403 });
+    const raw429 = Object.assign(new Error("too many tokens"), { statusCode: 429 });
+    expect(isContextLengthError(raw401)).toBe(false);
+    expect(isContextLengthError(raw403)).toBe(false);
+    expect(isContextLengthError(raw429)).toBe(false);
+
+    // Non-provider errors
+    const abortErr = new Error("prompt is too long");
+    abortErr.name = "AbortError";
+    expect(isContextLengthError(abortErr)).toBe(false);
+    expect(isContextLengthError(toolError("tool_error", "prompt is too long", "read"))).toBe(false);
+    expect(isContextLengthError(harnessError("budget_exhausted", "too many tokens"))).toBe(false);
+
+    // Unrelated provider errors
+    expect(isContextLengthError(new Error("connection reset by peer"))).toBe(false);
+    expect(isContextLengthError(providerError("server_error", "internal server error", 500))).toBe(false);
   });
 });

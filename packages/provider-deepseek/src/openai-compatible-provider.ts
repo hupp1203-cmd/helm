@@ -1,5 +1,5 @@
 import type { Message, ToolCall, TokenUsageSummary } from "@helm/core";
-import { HelmError, providerError, type StreamingBus } from "@helm/core";
+import { HelmError, isContextLengthError, providerError, type StreamingBus } from "@helm/core";
 import OpenAI from "openai";
 import type { ChatCompletionMessageParam } from "openai/resources/chat/completions";
 import type { ResponseFormatOption } from "./json-schema.js";
@@ -296,6 +296,24 @@ function classifyOpenAIError(err: unknown): HelmError {
         429,
         err,
       );
+    }
+    if (status === 400 || status === 413 || status === 422) {
+      const topMsg = getErrorMessage(err);
+      const nestedErr =
+        typeof apiErr.error === "object" && apiErr.error !== null
+          ? (apiErr.error as Record<string, unknown>)
+          : undefined;
+      const nestedCode = typeof nestedErr?.code === "string" ? nestedErr.code : "";
+      const nestedMsg = typeof nestedErr?.message === "string" ? nestedErr.message : "";
+      const combined = [topMsg, nestedCode, nestedMsg].filter(Boolean).join(" ");
+      if (isContextLengthError(combined)) {
+        return providerError(
+          "context_overflow",
+          `Context overflow (${status}): ${topMsg}`,
+          status,
+          err,
+        );
+      }
     }
     if (status !== undefined && status >= 500) {
       return providerError(

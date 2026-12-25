@@ -4,6 +4,7 @@ import {
   RiskLevel,
   type JsonlJournal,
   type PermissionPolicy,
+  type RunEvent,
   type Tool,
 } from "@helm/core";
 import {
@@ -22,6 +23,7 @@ import {
   registerGitTools,
   registerTaskTools,
   registerWebFetchTool,
+  type AgentLoopOptions,
   type MessageRecord,
 } from "@helm/runtime";
 import type { McpRegistry, AnyMcpServerConfig } from "@helm/mcp";
@@ -88,8 +90,17 @@ export function bootstrapPermissionsAndTools(opts: {
   runId: string;
   journalPath: string;
   workspaceRoot: string;
+  onSubagentEvent?: (event: RunEvent) => void;
+  resolveSubagentUsageMeta?: AgentLoopOptions["resolveUsageMeta"];
 }): BootstrappedTools {
-  const { config, runId, journalPath, workspaceRoot } = opts;
+  const {
+    config,
+    runId,
+    journalPath,
+    workspaceRoot,
+    onSubagentEvent,
+    resolveSubagentUsageMeta,
+  } = opts;
 
   const permissionRuntime = new PermissionRuntime();
   let permissionPolicy: PermissionPolicy | undefined;
@@ -187,6 +198,12 @@ export function bootstrapPermissionsAndTools(opts: {
       permissionRuntime,
       permissionPolicy,
       maxDepth: config.subagentMaxDepth ?? 3,
+      ...(config.subagentTimeoutMs !== undefined ? { timeoutMs: config.subagentTimeoutMs } : {}),
+      ...(config.subagentMaxCostUsd !== undefined ? { maxCostUsd: config.subagentMaxCostUsd } : {}),
+      ...(onSubagentEvent ? { onEvent: onSubagentEvent } : {}),
+      ...(resolveSubagentUsageMeta
+        ? { agentLoopOptions: { resolveUsageMeta: resolveSubagentUsageMeta } }
+        : {}),
     });
     toolRuntime.register(createSubagentTool(subagentRuntime, runId, 0));
   }

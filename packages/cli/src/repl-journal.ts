@@ -1,4 +1,4 @@
-import type { JsonlJournal, StreamingBus } from "@helm/core";
+import type { JsonlJournal, RunEvent, StreamingBus } from "@helm/core";
 import { theme } from "./theme.js";
 import { sanitize, isBinary, collapseOutput } from "./sanitize.js";
 import {
@@ -9,12 +9,71 @@ import {
 } from "./transcript.js";
 import { SPIN_VERBS, type StatusController } from "./repl-ui.js";
 
+function truncateInline(text: string, maxLen: number): string {
+  const single = sanitize(text).replace(/\r?\n/g, " ").replace(/\s+/g, " ").trim();
+  if (single.length <= maxLen) return single;
+  return single.slice(0, Math.max(1, maxLen - 1)) + "…";
+}
+
+function formatSubagentDuration(ms: number): string {
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${Math.max(0, Math.round(ms))}ms`;
+}
+
+/**
+ * Format a subagent lifecycle or child tool event into an indented REPL display line.
+ * Returns `null` for events that should not be printed (e.g. non-child events or noise).
+ */
+export function formatSubagentEvent(event: RunEvent, rootRunId: string): string | null {
+  const e = event as Record<string, unknown>;
+  switch (e.type) {
+    case "subagent:spawn": {
+      const childId = String(e.childRunId ?? "");
+      const task = truncateInline(String(e.task ?? ""), 80);
+      return theme.dim(`  🤖 subagent ${theme.bold(childId)} spawned: ${task}`);
+    }
+    case "tool:result": {
+      const evRunId = typeof e.runId === "string" ? e.runId : "";
+      if (!evRunId || evRunId === rootRunId) return null;
+      const toolName = String(e.toolName ?? "");
+      const raw = String(e.output ?? "");
+      const cleaned = isBinary(Buffer.from(raw)) ? "[Binary output]" : sanitize(raw);
+      const summary = formatToolSummary(toolName, cleaned);
+      const detail = summary ? ` ${summary}` : "";
+      return theme.dim(`  ↳ [${evRunId}] ${toolName}${detail}`);
+    }
+    case "subagent:complete": {
+      const childId = String(e.runId ?? "");
+      const exitCode = typeof e.exitCode === "number" ? e.exitCode : 0;
+      const ok = exitCode === 0 && e.timedOut !== true && e.budgetExceeded !== true;
+      const icon = ok ? theme.success("✓") : theme.error("✗");
+      const parts: string[] = [];
+      if (typeof e.turns === "number") {
+        parts.push(`${e.turns} ${e.turns === 1 ? "turn" : "turns"}`);
+      }
+      if (typeof e.durationMs === "number") {
+        parts.push(formatSubagentDuration(e.durationMs));
+      }
+      if (typeof e.costUsd === "number") {
+        parts.push(`$${e.costUsd.toFixed(6)}`);
+      }
+      if (e.timedOut === true) parts.push("timed out");
+      if (e.budgetExceeded === true) parts.push("budget exceeded");
+      const meta = parts.length > 0 ? ` (${parts.join(" · ")})` : "";
+      return theme.dim(`  🤖 `) + icon + theme.dim(` subagent ${theme.bold(childId)} done${meta}`);
+    }
+    default:
+      return null;
+  }
+}
+
 export interface StreamAndJournalController {
   resetForNewTurn(): void;
   flushLineBreak(): void;
   getStreamedTextThisTurn(): boolean;
   clearPendingNonStreamedText(): void;
   clearPendingCalls(): void;
+  handleSubagentEvent(event: RunEvent): void;
   dispose(): void;
 }
 
@@ -26,6 +85,7 @@ export function createStreamAndJournalController(opts: {
   getShowThinking: () => boolean;
   isTurnAborted: () => boolean;
   isJournalClosed: () => boolean;
+  rootRunId?: string;
   isTTY?: boolean;
   enableToolStream?: boolean;
 }): StreamAndJournalController {
@@ -37,6 +97,7 @@ export function createStreamAndJournalController(opts: {
     getShowThinking,
     isTurnAborted,
     isJournalClosed,
+    rootRunId = "",
     isTTY = false,
     enableToolStream = true,
   } = opts;
@@ -333,6 +394,12 @@ export function createStreamAndJournalController(opts: {
     clearPendingCalls: () => {
       pendingCalls.clear();
       toolLineBuffers.clear();
+    },
+    handleSubagentEvent: (event: RunEvent) => {
+      const line = formatSubagentEvent(event, rootRunId);
+      if (line) {
+        status.emit(line);
+      }
     },
     dispose: () => {
       unsubscribeStreaming?.();

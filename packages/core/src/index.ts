@@ -29,6 +29,7 @@ export {
   type HarnessError,
   HelmError,
   classifyAgentError,
+  isContextLengthError,
   providerError,
   toolError,
   harnessError,

@@ -2524,4 +2524,289 @@ describe("AgentLoop", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  // ── Context-overflow auto-recovery ────────────────────────────────────
+
+  it("auto-recovers from context_overflow via compaction even when maxAttempts=1 (no retryPolicy)", async () => {
+    const { providerError } = await import("@helm/core");
+    const dir = await mkdtemp(join(tmpdir(), "helm-overflow-compact-"));
+    const journalPath = join(dir, "run.jsonl");
+    const journal = new JsonlJournal(journalPath);
+    await journal.open();
+
+    const toolRuntime = new ToolRuntime();
+    toolRuntime.register({
+      name: "echo",
+      description: "echoes text",
+      riskLevel: RiskLevel.LOW,
+      parameters: {},
+      async execute(args) {
+        return `echo: ${String(args.text ?? "")}`;
+      },
+    });
+
+    const seenLengths: number[] = [];
+    let callIdx = 0;
+    const provider = {
+      async send(msgs: unknown[]) {
+        seenLengths.push(msgs.length);
+        callIdx++;
+        if (callIdx <= 3) {
+          return {
+            role: "assistant" as const,
+            content: `Step ${callIdx} `.repeat(40),
+            toolCalls: [{ id: `tc-${callIdx}`, name: "echo", args: { text: `payload-${callIdx}` } }],
+          };
+        }
+        if (callIdx === 4) {
+          throw providerError("context_overflow", "prompt is too long: 210000 > 200000", 400);
+        }
+        return { role: "assistant" as const, content: "Recovered after compaction!" };
+      },
+    };
+
+    const compaction = new Compaction({
+      strategy: "truncate",
+      tokenCounter: new CharTokenCounter(),
+      keepRecentTurns: 1,
+    });
+
+    try {
+      const loop = new AgentLoop(provider, toolRuntime, journal, {
+        maxTurns: 6,
+        compaction,
+      });
+      const result = await loop.run("overflow-1", "Run multi-step task");
+      await journal.close();
+
+      expect(result.exitCode).toBe(0);
+      expect(callIdx).toBe(5);
+      // 5th call (retry after compaction) had strictly fewer messages than 4th call (overflow)
+      expect(seenLengths[4]!).toBeLessThan(seenLengths[3]!);
+
+      const events = (await readFile(journalPath, "utf-8"))
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      const compEvents = events.filter((e) => e.type === "compaction");
+      expect(compEvents).toHaveLength(1);
+      expect(compEvents[0]?.reason).toBe("context_overflow");
+      const retryEvents = events.filter((e) => e.type === "retry");
+      expect(retryEvents).toHaveLength(1);
+      expect(retryEvents[0]?.phase).toBe("attempt");
+    } finally {
+      await journal.close().catch(() => {});
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to pruneToolOutputs on context_overflow when compaction.compact returns didCompact=false", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "helm-overflow-prune-"));
+    const journalPath = join(dir, "run.jsonl");
+    const journal = new JsonlJournal(journalPath);
+    await journal.open();
+
+    const toolRuntime = new ToolRuntime();
+    toolRuntime.register({
+      name: "dump",
+      description: "returns large text",
+      riskLevel: RiskLevel.LOW,
+      parameters: {},
+      async execute() {
+        return "START_" + "X".repeat(3000) + "_END";
+      },
+    });
+
+    let callIdx = 0;
+    const seenToolLens: number[] = [];
+    const provider = {
+      async send(msgs: Array<{ role: string; content: string }>) {
+        const firstTool = msgs.find((m) => m.role === "tool");
+        if (firstTool) seenToolLens.push(firstTool.content.length);
+        callIdx++;
+        if (callIdx === 1) {
+          return {
+            role: "assistant" as const,
+            content: "dumping",
+            toolCalls: [{ id: "tc-1", name: "dump", args: {} }],
+          };
+        }
+        if (callIdx === 2) {
+          return {
+            role: "assistant" as const,
+            content: "dumping again",
+            toolCalls: [{ id: "tc-2", name: "dump", args: {} }],
+          };
+        }
+        if (callIdx === 3) {
+          // Raw message overflow (not yet classified as context_overflow) -> matched by isContextLengthError
+          throw new Error("This model's maximum context length is 128000 tokens.");
+        }
+        return { role: "assistant" as const, content: "Recovered via tool pruning!" };
+      },
+    };
+
+    // keepRecentTurns=2 with only 2 assistant+tool turns -> compact() returns didCompact=false,
+    // triggering fallback pruneToolOutputs({ keepRecentTurns: 1, maxToolOutputChars: 500 })!
+    const compaction = new Compaction({
+      strategy: "truncate",
+      tokenCounter: new CharTokenCounter(),
+      keepRecentTurns: 2,
+    });
+
+    try {
+      const loop = new AgentLoop(provider, toolRuntime, journal, {
+        maxTurns: 5,
+        compaction,
+      });
+      const result = await loop.run("overflow-prune", "Dump and analyze");
+      await journal.close();
+
+      expect(result.exitCode).toBe(0);
+      expect(callIdx).toBe(4);
+      // Tool output from turn 0 was pruned from 3010 chars to concise preview before retry
+      expect(seenToolLens[seenToolLens.length - 1]!).toBeLessThan(500);
+
+      const events = (await readFile(journalPath, "utf-8"))
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      const compEv = events.find((e) => e.type === "compaction");
+      expect(compEv?.reason).toBe("context_overflow");
+    } finally {
+      await journal.close().catch(() => {});
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves network retry slots after overflow recovery and prevents infinite loops on unshrinkable/repeated overflows", async () => {
+    const { providerError } = await import("@helm/core");
+    const dir = await mkdtemp(join(tmpdir(), "helm-overflow-caps-"));
+    const journalPath = join(dir, "run.jsonl");
+    const journal = new JsonlJournal(journalPath);
+    await journal.open();
+
+    const toolRuntime = new ToolRuntime();
+    toolRuntime.register({
+      name: "echo",
+      description: "echoes text",
+      riskLevel: RiskLevel.LOW,
+      parameters: {},
+      async execute(args) {
+        return `echo: ${String(args.text ?? "")}`;
+      },
+    });
+
+    const compaction = new Compaction({
+      strategy: "truncate",
+      tokenCounter: new CharTokenCounter(),
+      keepRecentTurns: 1,
+    });
+
+    try {
+      // Case 1: Overflow recovery does NOT burn network retry slots (maxAttempts=2 survives overflow + 500!)
+      let c1 = 0;
+      const p1 = {
+        async send() {
+          c1++;
+          if (c1 <= 3) {
+            return {
+              role: "assistant" as const,
+              content: "step ".repeat(30),
+              toolCalls: [{ id: `t${c1}`, name: "echo", args: { text: "x" } }],
+            };
+          }
+          if (c1 === 4) {
+            throw providerError("context_overflow", "context_length_exceeded", 400);
+          }
+          if (c1 === 5) {
+            throw providerError("server_error", "temporary 503", 503);
+          }
+          return { role: "assistant" as const, content: "Succeeded after overflow + 503!" };
+        },
+      };
+      const loop1 = new AgentLoop(p1, toolRuntime, journal, {
+        maxTurns: 6,
+        compaction,
+        retryPolicy: {
+          maxAttempts: 2,
+          baseDelayMs: 1,
+          maxDelayMs: 5,
+          backoffMultiplier: 1,
+          jitter: false,
+          shouldRetry: (e) => e.retryable,
+        },
+      });
+      const r1 = await loop1.run("overflow-retry-slot", "Go");
+      expect(r1.exitCode).toBe(0);
+      expect(c1).toBe(6);
+
+      // Case 2: Unshrinkable single user prompt fails cleanly without looping
+      let c2 = 0;
+      const p2 = {
+        async send() {
+          c2++;
+          throw providerError("context_overflow", "prompt is too long", 400);
+        },
+      };
+      const loop2 = new AgentLoop(p2, toolRuntime, journal, {
+        maxTurns: 3,
+        compaction,
+      });
+      const r2 = await loop2.run("overflow-unshrinkable", "short");
+      expect(r2.exitCode).toBe(1);
+      expect(c2).toBe(1);
+
+      // Case 3: Repeated overflow on same turn after recovery stops after 1 retry (no infinite loop)
+      let c3 = 0;
+      const p3 = {
+        async send() {
+          c3++;
+          if (c3 <= 3) {
+            return {
+              role: "assistant" as const,
+              content: "step ".repeat(30),
+              toolCalls: [{ id: `u${c3}`, name: "echo", args: { text: "y" } }],
+            };
+          }
+          throw providerError("context_overflow", "prompt is too long", 400);
+        },
+      };
+      const loop3 = new AgentLoop(p3, toolRuntime, journal, {
+        maxTurns: 6,
+        compaction,
+        maxOverflowRecoveries: 2,
+      });
+      const r3 = await loop3.run("overflow-repeat-same-turn", "Go");
+      expect(r3.exitCode).toBe(1);
+      expect(c3).toBe(5); // 3 tool turns + 1 overflow + 1 post-compaction overflow -> stop
+
+      // Case 4: maxOverflowRecoveries=0 disables overflow recovery
+      let c4 = 0;
+      const p4 = {
+        async send() {
+          c4++;
+          if (c4 <= 3) {
+            return {
+              role: "assistant" as const,
+              content: "step ".repeat(30),
+              toolCalls: [{ id: `v${c4}`, name: "echo", args: { text: "z" } }],
+            };
+          }
+          throw providerError("context_overflow", "prompt is too long", 400);
+        },
+      };
+      const loop4 = new AgentLoop(p4, toolRuntime, journal, {
+        maxTurns: 6,
+        compaction,
+        maxOverflowRecoveries: 0,
+      });
+      const r4 = await loop4.run("overflow-disabled", "Go");
+      expect(r4.exitCode).toBe(1);
+      expect(c4).toBe(4);
+    } finally {
+      await journal.close().catch(() => {});
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

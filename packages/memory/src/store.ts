@@ -9,6 +9,8 @@ import {
   readdirSync,
   unlinkSync,
   statSync,
+  lstatSync,
+  realpathSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve, basename, dirname, sep } from "node:path";
@@ -25,6 +27,7 @@ import type {
 
 const DEFAULT_MAX_CHARS = 25 * 1024; // 25KB
 const DEFAULT_MAX_LINES = 200;
+const MAX_MEMORY_FILE_BYTES = 1024 * 1024; // 1MB hard cap per memory file
 
 function userMemoryDir(): string {
   return resolve(homedir(), ".helm", "memory");
@@ -36,7 +39,8 @@ function projectMemoryDir(): string {
 
 function atomicWriteFile(filePath: string, content: string): void {
   ensureDir(dirname(filePath));
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}`;
+  const tmpName = `.${basename(filePath)}.tmp.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}`;
+  const tmpPath = join(dirname(filePath), tmpName);
   try {
     writeFileSync(tmpPath, content, "utf-8");
     renameSync(tmpPath, filePath);
@@ -48,6 +52,104 @@ function atomicWriteFile(filePath: string, content: string): void {
     }
     throw err;
   }
+}
+
+function isPathInsideRoot(rootReal: string, targetReal: string): boolean {
+  const prefix = rootReal.endsWith(sep) ? rootReal : rootReal + sep;
+  return targetReal === rootReal || targetReal.startsWith(prefix);
+}
+
+type SafeReadResult =
+  | { status: "missing" }
+  | { status: "ok"; content: string; mtimeMs: number }
+  | { status: "error"; error: string };
+
+/**
+ * Safely read a memory file inside `rootDir`, guarding against:
+ * - symlink escapes outside `rootDir` (and dangling/cyclic symlinks)
+ * - non-regular files (directories, FIFOs, etc.)
+ * - oversized files (> 1MB) before reading into memory
+ * - binary files containing NUL bytes
+ */
+function readSafeMemoryFile(rootDir: string, filePath: string): SafeReadResult {
+  try {
+    lstatSync(filePath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return { status: "missing" };
+    }
+    return { status: "error", error: err instanceof Error ? err.message : String(err) };
+  }
+
+  let rootReal: string;
+  try {
+    rootReal = realpathSync(rootDir);
+  } catch (err) {
+    return { status: "error", error: err instanceof Error ? err.message : String(err) };
+  }
+
+  let fileReal: string;
+  try {
+    fileReal = realpathSync(filePath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ELOOP") {
+      return {
+        status: "error",
+        error: `Symlink target cannot be resolved (${code}): ${filePath}`,
+      };
+    }
+    return { status: "error", error: err instanceof Error ? err.message : String(err) };
+  }
+
+  if (!isPathInsideRoot(rootReal, fileReal)) {
+    return {
+      status: "error",
+      error: `Symlink escapes memory directory: ${filePath}`,
+    };
+  }
+
+  let st: ReturnType<typeof statSync>;
+  try {
+    st = statSync(fileReal);
+  } catch (err) {
+    return { status: "error", error: err instanceof Error ? err.message : String(err) };
+  }
+
+  if (!st.isFile()) {
+    return { status: "error", error: `Not a regular file: ${filePath}` };
+  }
+
+  if (st.size > MAX_MEMORY_FILE_BYTES) {
+    return {
+      status: "error",
+      error: `Memory file exceeds maximum size (${st.size} > ${MAX_MEMORY_FILE_BYTES} bytes)`,
+    };
+  }
+
+  let buf: Buffer;
+  try {
+    buf = readFileSync(fileReal);
+  } catch (err) {
+    return { status: "error", error: err instanceof Error ? err.message : String(err) };
+  }
+
+  if (buf.byteLength > MAX_MEMORY_FILE_BYTES) {
+    return {
+      status: "error",
+      error: `Memory file exceeds maximum size (${buf.byteLength} > ${MAX_MEMORY_FILE_BYTES} bytes)`,
+    };
+  }
+
+  if (buf.includes(0)) {
+    return {
+      status: "error",
+      error: `Binary file skipped (contains NUL byte): ${filePath}`,
+    };
+  }
+
+  return { status: "ok", content: buf.toString("utf-8"), mtimeMs: st.mtimeMs };
 }
 
 function sanitizeRuleFilename(rawName: unknown): string {
@@ -101,8 +203,8 @@ export class MemoryStore {
     // Load auto memories
     this.loadFile(this.projectDir, "auto.md", "project", "auto", result);
     // Load rules from both user and project directories
-    this.loadRulesFromDir(join(this.userDir, "rules"), result);
-    this.loadRulesFromDir(join(this.projectDir, "rules"), result);
+    this.loadRulesFromDir(this.userDir, join(this.userDir, "rules"), result);
+    this.loadRulesFromDir(this.projectDir, join(this.projectDir, "rules"), result);
 
     // Check size limits
     const totalChars = [...result.instructions, ...result.auto]
@@ -430,17 +532,17 @@ export class MemoryStore {
     result: MemoryLoadResult,
   ): void {
     const filePath = join(dir, filename);
-    if (!existsSync(filePath)) return;
+    const safe = readSafeMemoryFile(dir, filePath);
+    if (safe.status === "missing") return;
+    if (safe.status === "error") {
+      result.errors.push({ file: filePath, error: safe.error });
+      return;
+    }
 
     try {
-      const raw = readFileSync(filePath, "utf-8");
+      const raw = safe.content;
       if (!raw.trim()) return;
-      let mtimeMs = Date.now();
-      try {
-        mtimeMs = statSync(filePath).mtimeMs;
-      } catch {
-        // fallback to now
-      }
+      const mtimeMs = safe.mtimeMs;
       const lines = raw.replace(/\r\n/g, "\n").split("\n");
       result.totalLines += lines.length;
 
@@ -485,19 +587,51 @@ export class MemoryStore {
     }
   }
 
-  private loadRulesFromDir(rulesDir: string, result: MemoryLoadResult): void {
-    if (!existsSync(rulesDir)) return;
+  private loadRulesFromDir(
+    parentDir: string,
+    rulesDir: string,
+    result: MemoryLoadResult,
+  ): void {
+    try {
+      lstatSync(rulesDir);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") return;
+      result.errors.push({
+        file: rulesDir,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
 
     try {
+      const parentReal = realpathSync(parentDir);
+      const rulesReal = realpathSync(rulesDir);
+      if (!isPathInsideRoot(parentReal, rulesReal)) {
+        result.errors.push({
+          file: rulesDir,
+          error: `Symlink escapes memory directory: ${rulesDir}`,
+        });
+        return;
+      }
+
       const entries = readdirSync(rulesDir, { withFileTypes: true }).sort((a, b) =>
         a.name.localeCompare(b.name),
       );
       for (const entry of entries) {
-        if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
+        if ((!entry.isFile() && !entry.isSymbolicLink()) || !entry.name.endsWith(".md")) {
+          continue;
+        }
         const filePath = join(rulesDir, entry.name);
+        const safe = readSafeMemoryFile(rulesReal, filePath);
+        if (safe.status === "missing") continue;
+        if (safe.status === "error") {
+          result.errors.push({ file: filePath, error: safe.error });
+          continue;
+        }
 
         try {
-          const raw = readFileSync(filePath, "utf-8");
+          const raw = safe.content;
           const lines = raw.replace(/\r\n/g, "\n").split("\n");
           result.totalLines += lines.length;
 

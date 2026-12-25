@@ -26,6 +26,11 @@ export {
 } from "./json-schema.js";
 export { OpenAITokenCounter } from "./token-counter.js";
 export {
+  probeProvider,
+  type ProbeProviderOptions,
+  type ProbeProviderResult,
+} from "./probe.js";
+export {
   PROVIDER_PRESETS,
   VALID_PROVIDER_PRESETS,
   isProviderPresetName,

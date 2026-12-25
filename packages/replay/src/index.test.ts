@@ -1319,7 +1319,152 @@ describe("compareRuns & formatComparisonMarkdown", () => {
     expect(md).toContain("| Metric | Baseline | Candidate | Delta | % Change |");
     expect(md).toContain("| Duration | N/A | N/A | N/A | N/A |");
     expect(md).toContain("_No tool calls recorded in either run._");
+    expect(md).not.toContain("| Subagents |");
     expect(md).not.toContain("NaN");
     expect(md).not.toContain("Infinity");
+  });
+});
+
+// ── Subagent observability & breakdown tests ──────────────────────────────
+
+describe("SubagentStats, timeline metrics, report tables, and comparison row", () => {
+  it("builds subagentStats without double-counting top-level totals and renders timeline/MD/HTML/comparison cleanly", async () => {
+    const { formatTimeline } = await import("./index.js");
+    const events: RunEvent[] = [
+      { type: "run:start", runId: "root", timestamp: 1000 },
+      { type: "turn:start", runId: "root", turnIndex: 0, timestamp: 1010 },
+      {
+        type: "usage:record",
+        runId: "root",
+        turnIndex: 0,
+        inputTokens: 1000,
+        outputTokens: 200,
+        costUsd: 0.001,
+        timestamp: 1050,
+      },
+      // Subagent 1: has BOTH child usage:record AND inline subagent:complete metrics
+      { type: "subagent:spawn", runId: "root", childRunId: "sub-1", task: "inspect code", timestamp: 1100 },
+      { type: "run:start", runId: "sub-1", parentRunId: "root", timestamp: 1105 },
+      { type: "turn:start", runId: "sub-1", turnIndex: 0, timestamp: 1110 },
+      { type: "turn:start", runId: "sub-1", turnIndex: 1, timestamp: 1500 },
+      {
+        type: "usage:record",
+        runId: "sub-1",
+        turnIndex: 0,
+        inputTokens: 2000,
+        outputTokens: 500,
+        costUsd: 0.002,
+        timestamp: 1800,
+      },
+      { type: "run:end", runId: "sub-1", exitCode: 0, timestamp: 2350 },
+      {
+        type: "subagent:complete",
+        runId: "sub-1",
+        parentRunId: "root",
+        exitCode: 0,
+        summary: "done",
+        turns: 2,
+        durationMs: 1250,
+        inputTokens: 2000,
+        outputTokens: 500,
+        costUsd: 0.002,
+        timestamp: 2355,
+      },
+      // Subagent 2: timedOut + budgetExceeded + XSS payload in runId
+      { type: "subagent:spawn", runId: "root", childRunId: "sub-<img src=x>", task: "deep search", timestamp: 2400 },
+      { type: "run:start", runId: "sub-<img src=x>", parentRunId: "root", timestamp: 2405 },
+      { type: "turn:start", runId: "sub-<img src=x>", turnIndex: 0, timestamp: 2410 },
+      {
+        type: "usage:record",
+        runId: "sub-<img src=x>",
+        turnIndex: 0,
+        inputTokens: 500,
+        outputTokens: 100,
+        costUsd: 0.0005,
+        timestamp: 2600,
+      },
+      { type: "run:end", runId: "sub-<img src=x>", exitCode: 1, timestamp: 2900 },
+      {
+        type: "subagent:complete",
+        runId: "sub-<img src=x>",
+        parentRunId: "root",
+        exitCode: 1,
+        summary: "stopped",
+        turns: 1,
+        durationMs: 500,
+        inputTokens: 500,
+        outputTokens: 100,
+        costUsd: 0.0005,
+        timedOut: true,
+        budgetExceeded: true,
+        timestamp: 2905,
+      },
+      { type: "run:end", runId: "root", exitCode: 0, timestamp: 3500 },
+    ];
+
+    const stats = computeStats(events);
+    // ZERO double-counting: top-level totals = root (1000/200/$0.001) + sub-1 (2000/500/$0.002) + sub-2 (500/100/$0.0005)
+    expect(stats.totalInputTokens).toBe(3500);
+    expect(stats.totalOutputTokens).toBe(800);
+    expect(stats.totalCostUsd).toBe(0.0035);
+
+    expect(stats.subagentCount).toBe(2);
+    expect(stats.subagentStats).toBeDefined();
+    expect(stats.subagentStats).toMatchObject({
+      count: 2,
+      completedCount: 2,
+      failedCount: 1,
+      timedOutCount: 1,
+      budgetExceededCount: 1,
+      totalTurns: 3,
+      totalDurationMs: 1750,
+      totalInputTokens: 2500,
+      totalOutputTokens: 600,
+      totalCostUsd: 0.0025,
+    });
+    expect(stats.subagentStats!.runs).toHaveLength(2);
+    expect(stats.subagentStats!.runs[0]).toMatchObject({
+      runId: "sub-1",
+      parentRunId: "root",
+      task: "inspect code",
+      exitCode: 0,
+      turns: 2,
+      durationMs: 1250,
+      inputTokens: 2000,
+      outputTokens: 500,
+      costUsd: 0.002,
+      timedOut: false,
+      budgetExceeded: false,
+    });
+
+    // Timeline shows (N turns · X.Xs · $Y) + flags
+    const timeline = formatTimeline(events);
+    expect(timeline).toContain("🏁 subagent sub-1 done exit=0 (2 turns · 1.25s · $0.002000)");
+    expect(timeline).toContain("1 turn · 500ms · $0.000500 · timed out · budget exceeded");
+
+    // Markdown report renders ## Subagents breakdown table
+    const md = formatMarkdownReport(events);
+    expect(md).toContain("## Subagents");
+    expect(md).toContain("| Subagent | Parent | Exit | Turns | Duration | Tokens (in/out) | Cost | Flags |");
+    expect(md).toContain("| `sub-1` | `root` | 0 | 2 | 1.25s | 2,000 / 500 | $0.002000 | - |");
+    expect(md).toContain("timed_out, budget_exceeded");
+
+    // HTML report renders <h2>Subagents</h2> and strictly escapes XSS in runId
+    const html = formatHtmlReport(events);
+    expect(html).toContain("<h2>Subagents</h2>");
+    expect(html).toContain("<code>sub-1</code>");
+    expect(html).not.toContain("<img src=x>");
+    expect(html).toContain("sub-&lt;img src=x&gt;");
+    expect(html).toContain("timed_out, budget_exceeded");
+
+    // Comparison includes Subagents row when either run has subagents
+    const baseNoSub: RunEvent[] = [
+      { type: "run:start", runId: "base", timestamp: 1000 },
+      { type: "run:end", runId: "base", exitCode: 0, timestamp: 2000 },
+    ];
+    const cmp = compareRuns(baseNoSub, events);
+    expect(cmp.deltas.subagents).toEqual({ baseline: 0, candidate: 2, delta: 2, pctChange: null });
+    const cmpMd = formatComparisonMarkdown(cmp);
+    expect(cmpMd).toContain("| Subagents | 0 | 2 | +2 | N/A |");
   });
 });

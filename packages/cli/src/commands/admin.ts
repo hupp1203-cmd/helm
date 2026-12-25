@@ -3,15 +3,20 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { MemoryStore } from "@helm/memory";
+import type { ProbeProviderResult } from "@helm/provider-deepseek";
 import {
+  VALID_PRESET_KINDS,
   getHelmVersion,
   isPlainObject,
+  isPresetKind,
   loadSettings,
   parseNonNegativeIntFlag,
+  parsePositiveIntFlag,
   parsePositiveNumberFlag,
 } from "../cli-config.js";
 import { SessionStore } from "../session-store.js";
 import { scaffoldWorkspace } from "../init.js";
+import type { PresetProviderKind } from "../repl-types.js";
 
 export function runSessionsCommand(args: string[]): void {
   let subcmd: string | undefined;
@@ -183,13 +188,46 @@ export async function runDoctorCommand(args: string[]): Promise<void> {
   let asJson = false;
   let workspaceRoot = process.cwd();
   let sessionsDir: string | undefined;
+  let doProbe = false;
+  let probeProviderFlag: PresetProviderKind | undefined;
+  let probeModel: string | undefined;
+  let probeBaseUrl: string | undefined;
+  let probeApiKey: string | undefined;
+  let probeTimeoutMs: number | undefined;
+
+  const usage =
+    "Usage: helm doctor [--json] [--workspace=<dir>] [--sessions-dir=<dir>] [--probe] [--provider=<kind>] [--model=<id>] [--base-url=<url>] [--api-key=<key>] [--timeout=<ms>]";
 
   for (const arg of args) {
     if (arg === "--help" || arg === "-h") {
-      console.log("Usage: helm doctor [--json] [--workspace=<dir>] [--sessions-dir=<dir>]");
+      console.log(usage);
       return;
     } else if (arg === "--json") {
       asJson = true;
+    } else if (arg === "--probe") {
+      doProbe = true;
+    } else if (arg.startsWith("--provider=")) {
+      const p = arg.slice("--provider=".length).trim();
+      if (!isPresetKind(p)) {
+        console.error(
+          `Invalid --provider: ${p}. Must be one of: ${VALID_PRESET_KINDS.join(", ")}.`,
+        );
+        process.exit(1);
+      }
+      probeProviderFlag = p;
+    } else if (arg.startsWith("--model=")) {
+      probeModel = arg.slice("--model=".length);
+    } else if (arg.startsWith("--base-url=")) {
+      const val = arg.slice("--base-url=".length).trim();
+      if (!val) {
+        console.error("Invalid --base-url: value cannot be empty.");
+        process.exit(1);
+      }
+      probeBaseUrl = val;
+    } else if (arg.startsWith("--api-key=")) {
+      probeApiKey = arg.slice("--api-key=".length);
+    } else if (arg.startsWith("--timeout=")) {
+      probeTimeoutMs = parsePositiveIntFlag("--timeout", arg.slice("--timeout=".length));
     } else if (arg.startsWith("--workspace=")) {
       workspaceRoot = resolve(arg.slice("--workspace=".length));
     } else if (arg.startsWith("--sessions-dir=")) {
@@ -213,7 +251,7 @@ export async function runDoctorCommand(args: string[]): Promise<void> {
     gitAvailable = false;
   }
 
-  const { path: settingsPath } = loadSettings(resolvedWs);
+  const { settings, path: settingsPath } = loadSettings(resolvedWs);
 
   const cloudbaseHasKey = Boolean(process.env.CLOUDBASE_API_KEY);
   const cloudbaseHasBaseUrl = Boolean(process.env.CLOUDBASE_BASE_URL || process.env.CLOUDBASE_ENV_ID);
@@ -300,6 +338,26 @@ export async function runDoctorCommand(args: string[]): Promise<void> {
         ? "tty"
         : "none";
 
+  let probeResult: ProbeProviderResult | undefined;
+  if (doProbe) {
+    const inferredPreset: PresetProviderKind =
+      probeProviderFlag ??
+      (settings.provider && isPresetKind(settings.provider)
+        ? settings.provider
+        : (["anthropic", "cloudbase-anthropic", "cloudbase", "deepseek", "openai", "openrouter", "groq", "custom"] as const).find(
+            (k) => providers[k].configured,
+          ) ?? "ollama");
+
+    const { probeProvider } = await import("@helm/provider-deepseek");
+    probeResult = await probeProvider({
+      provider: inferredPreset,
+      model: probeModel ?? settings.model,
+      baseURL: probeBaseUrl ?? settings.baseUrl,
+      apiKey: probeApiKey ?? settings.apiKey,
+      timeoutMs: probeTimeoutMs,
+    });
+  }
+
   const report = {
     version: getHelmVersion(),
     node: { version: nodeVersion, ok: nodeMajor >= 20 },
@@ -307,6 +365,7 @@ export async function runDoctorCommand(args: string[]): Promise<void> {
     workspace: { path: resolvedWs, exists: existsSync(resolvedWs) },
     settings: { path: settingsPath ?? null },
     providers,
+    ...(probeResult ? { probe: probeResult } : {}),
     hooks: { path: hooksPath, rules: hooksCount },
     memory: memorySummary,
     plugins: { count: pluginsCount },
@@ -322,6 +381,9 @@ export async function runDoctorCommand(args: string[]): Promise<void> {
 
   if (asJson) {
     console.log(JSON.stringify(report, null, 2));
+    if (probeResult && !probeResult.ok) {
+      process.exit(1);
+    }
     return;
   }
 
@@ -346,6 +408,24 @@ export async function runDoctorCommand(args: string[]): Promise<void> {
     `    ${providers.custom.configured ? "✓" : "○"} custom              (HELM_BASE_URL: ${providers.custom.hasBaseUrl ? "set" : "unset"}, HELM_API_KEY: ${providers.custom.hasApiKey ? "set" : "unset"})`,
   );
   console.log(`    ○ ollama              (${providers.ollama.note})`);
+  if (probeResult) {
+    const modelDisp =
+      probeResult.requestedModel && probeResult.requestedModel !== probeResult.model
+        ? `${probeResult.model} (requested: ${probeResult.requestedModel})`
+        : probeResult.model;
+    const statusPart =
+      probeResult.statusCode !== undefined ? `HTTP ${probeResult.statusCode}` : probeResult.errorCategory ?? "error";
+    console.log(
+      `  ${probeResult.ok ? "✓" : "✗"} Probe:       ${probeResult.provider} [${probeResult.protocol}] model=${modelDisp} ${statusPart} (${probeResult.latencyMs}ms)`,
+    );
+    if (probeResult.baseUrl) {
+      console.log(`                 baseUrl=${probeResult.baseUrl}`);
+    }
+    if (!probeResult.ok) {
+      if (probeResult.error) console.log(`                 error=${probeResult.error}`);
+      if (probeResult.hint) console.log(`                 hint=${probeResult.hint}`);
+    }
+  }
   console.log(`  ${report.hooks.path ? "✓" : "○"} Hooks:       ${report.hooks.path ? `${report.hooks.rules} rule(s) (${report.hooks.path})` : "(none)"}`);
   const memTotal = memorySummary.instructions + memorySummary.auto + memorySummary.rules;
   console.log(`  ${memTotal > 0 ? "✓" : "○"} Memory:      ${memTotal} entry/ies`);
@@ -353,6 +433,10 @@ export async function runDoctorCommand(args: string[]): Promise<void> {
   console.log(`  ○ Sessions:    ${sessionsCount} saved (${sessionStore.dir})`);
   console.log(`  ○ Checkpoints: ${checkpointCount} entry/ies (${checkpointDir})`);
   console.log(`  ○ Terminal:    TTY=${report.terminal.isTTY} color=${colorLevel}`);
+
+  if (probeResult && !probeResult.ok) {
+    process.exit(1);
+  }
 }
 
 export function runInitCommand(args: string[]): void {

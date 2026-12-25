@@ -353,6 +353,8 @@ export interface HelmSettings {
   retries?: number;
   subagent?: boolean;
   subagentMaxDepth?: number;
+  subagentTimeoutMs?: number;
+  subagentMaxCostUsd?: number;
 }
 
 /** Pre-scan CLI args for `--workspace=<dir>` so settings.json loads from the target workspace. */
@@ -456,13 +458,13 @@ Usage:
   helm ask "<prompt>" [flags]                           Headless one-shot prompt execution
   helm -p|--print "<prompt>" [flags]                    Alias for helm ask (also reads piped stdin)
   helm sessions [list|show|delete|export|search|prune] [flags]
-  helm doctor [--json] [--workspace=<dir>]              Check environment, keys, and config health
+  helm doctor [--json] [--probe] [--provider=<kind>] [--model=<id>] [--base-url=<url>] [--timeout=<ms>]
   helm init [--force] [--workspace=<dir>]               Scaffold .helm/settings.json and memory template
   helm run <tools.json> <script.jsonl> <perms.json> [runId] [flags]
   helm plugin <add <pkg> | list | remove <name>>        Manage installed plugins
   helm replay <journal.jsonl> [--stats] [--timeline] [--json] [--export=md|html] [--output=<path>] [--filter=<type>] [--run-id=<id>]
   helm replay compare <baseline.jsonl> <candidate.jsonl> [--json] [--output=<path>]
-  helm eval <suite.json> [--json] [--markdown] [--output=<path>] [--concurrency=<n>] [--provider=...]
+  helm eval <suite.json> [--json] [--markdown] [--output=<path>] [--concurrency=<n>] [--retries=<n>] [--provider=...]
 
 Global flags:
   -h, --help                                            Show this help message
@@ -500,6 +502,8 @@ Session & tool flags (REPL & ask):
   --tool-timeout=<ms>                                   Default per-tool execution timeout
   --subagent                                            Enable spawn_subagent tool
   --subagent-max-depth=<n>                              Max subagent nesting depth
+  --subagent-timeout=<ms>                               Wall-clock timeout cap per spawned subagent
+  --subagent-max-cost=<usd>                             Max USD cost cap per spawned subagent
   --no-bash                                             Disable built-in bash tool
   --no-git                                              Disable built-in git tools
   --no-web-fetch                                        Disable built-in web_fetch tool

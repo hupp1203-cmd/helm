@@ -84,6 +84,8 @@ export type RunEvent =
       turnIndex: number;
       /** The strategy used to compact. */
       strategy: "summarize" | "truncate";
+      /** Why compaction was triggered (optional for backward compatibility). */
+      reason?: "budget_warning" | "context_overflow" | "manual";
       /** Number of messages before compaction. */
       messageCountBefore: number;
       /** Number of messages after compaction. */
@@ -115,6 +117,20 @@ export type RunEvent =
       exitCode: number;
       /** Summary of what the subagent did (tool calls, results, final answer). */
       summary: string;
+      /** Number of turns executed by this subagent (direct child runId only). */
+      turns?: number;
+      /** Wall-clock duration of the subagent run in ms. */
+      durationMs?: number;
+      /** Input tokens consumed by this subagent (direct child runId only). */
+      inputTokens?: number;
+      /** Output tokens consumed by this subagent (direct child runId only). */
+      outputTokens?: number;
+      /** Total cost in USD consumed by this subagent (direct child runId only). */
+      costUsd?: number;
+      /** True if the subagent was terminated due to its timeoutMs cap. */
+      timedOut?: boolean;
+      /** True if the subagent was terminated due to its maxCostUsd budget cap. */
+      budgetExceeded?: boolean;
       timestamp: number;
     }
   | {

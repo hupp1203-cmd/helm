@@ -100,4 +100,9 @@ export type {
   PruneToolOutputsResult,
 } from "./compaction.js";
 export { SubagentRuntime, createSubagentTool } from "./subagent-runtime.js";
-export type { SubagentRuntimeOptions, SubagentSpawnArgs, SubagentResult } from "./subagent-runtime.js";
+export type {
+  SubagentRuntimeOptions,
+  SubagentSpawnArgs,
+  SubagentSpawnLimits,
+  SubagentResult,
+} from "./subagent-runtime.js";

@@ -23,7 +23,7 @@ import {
   visLen,
 } from "./repl-ui.js";
 import { extractApplyPatchPaths } from "./repl-turn.js";
-import { createStreamAndJournalController } from "./repl-journal.js";
+import { createStreamAndJournalController, formatSubagentEvent } from "./repl-journal.js";
 import { buildPreApprovalDiff, createApprovalHandler } from "./repl-approval.js";
 import {
   MultilineContinuationBuffer,
@@ -624,6 +624,157 @@ describe("CLI modular unit tests", () => {
       expect(p2.kept).toBe(1);
       expect(store.list().map((e) => e.id)).toEqual(["s-new"]);
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("parseReplArgs parses --subagent-timeout and --subagent-max-cost flags and settings", () => {
+    const cli = parseReplArgs([
+      "--subagent",
+      "--subagent-max-depth=2",
+      "--subagent-timeout=15000",
+      "--subagent-max-cost=0.25",
+    ]);
+    expect(cli.subagent).toBe(true);
+    expect(cli.subagentMaxDepth).toBe(2);
+    expect(cli.subagentTimeoutMs).toBe(15000);
+    expect(cli.subagentMaxCostUsd).toBe(0.25);
+
+    const fromBase = parseReplArgs([], {
+      subagent: true,
+      subagentTimeoutMs: 30000,
+      subagentMaxCostUsd: 0.5,
+    });
+    expect(fromBase.subagentTimeoutMs).toBe(30000);
+    expect(fromBase.subagentMaxCostUsd).toBe(0.5);
+  });
+
+  it("formatSubagentEvent and handleSubagentEvent format lifecycle events cleanly without disturbing parent state", async () => {
+    const rootId = "repl-root";
+
+    // Spawn
+    const spawnLine = formatSubagentEvent(
+      {
+        type: "subagent:spawn",
+        runId: rootId,
+        childRunId: "repl-root-s1",
+        task: "Inspect auth module and report findings",
+        timestamp: Date.now(),
+      },
+      rootId,
+    );
+    expect(spawnLine).toContain("🤖");
+    expect(spawnLine).toContain("repl-root-s1");
+    expect(spawnLine).toContain("Inspect auth module");
+
+    // Child tool:result prints; root tool:result returns null
+    const childToolLine = formatSubagentEvent(
+      {
+        type: "tool:result",
+        runId: "repl-root-s1",
+        turnIndex: 0,
+        toolName: "read",
+        output: JSON.stringify({ path: "src/auth.ts", content: "ok", totalLines: 10 }),
+        timestamp: Date.now(),
+      },
+      rootId,
+    );
+    expect(childToolLine).toContain("↳ [repl-root-s1] read");
+
+    expect(
+      formatSubagentEvent(
+        {
+          type: "tool:result",
+          runId: rootId,
+          turnIndex: 0,
+          toolName: "read",
+          output: "ok",
+          timestamp: Date.now(),
+        },
+        rootId,
+      ),
+    ).toBeNull();
+
+    // Complete with turns, duration, cost, and timeout/budget annotations
+    const okComplete = formatSubagentEvent(
+      {
+        type: "subagent:complete",
+        runId: "repl-root-s1",
+        parentRunId: rootId,
+        exitCode: 0,
+        summary: "done",
+        turns: 2,
+        durationMs: 1450,
+        costUsd: 0.001234,
+        timestamp: Date.now(),
+      },
+      rootId,
+    );
+    expect(okComplete).toContain("✓");
+    expect(okComplete).toContain("2 turns");
+    expect(okComplete).toContain("1.4s");
+    expect(okComplete).toContain("$0.001234");
+
+    const cappedComplete = formatSubagentEvent(
+      {
+        type: "subagent:complete",
+        runId: "repl-root-s2",
+        parentRunId: rootId,
+        exitCode: 1,
+        summary: "stopped",
+        turns: 1,
+        durationMs: 500,
+        costUsd: 0.05,
+        timedOut: true,
+        budgetExceeded: true,
+        timestamp: Date.now(),
+      },
+      rootId,
+    );
+    expect(cappedComplete).toContain("✗");
+    expect(cappedComplete).toContain("timed out");
+    expect(cappedComplete).toContain("budget exceeded");
+
+    // Verify controller isolation: handleSubagentEvent does not alter streamedTextThisTurn or currentTool
+    const dir = mkdtempSync(join(tmpdir(), "helm-sub-iso-"));
+    const journal = new JsonlJournal(join(dir, "j.jsonl"));
+    await journal.open();
+    try {
+      const emitted: string[] = [];
+      const status = createStatusController();
+      status.state.currentTool = "spawn_subagent";
+      vi.spyOn(status, "emit").mockImplementation((line) => emitted.push(line));
+      const ctrl = createStreamAndJournalController({
+        journal,
+        status,
+        rootRunId: rootId,
+        getTurnCount: () => 1,
+        getShowThinking: () => false,
+        isTurnAborted: () => false,
+        isJournalClosed: () => false,
+      });
+
+      ctrl.handleSubagentEvent({
+        type: "subagent:spawn",
+        runId: rootId,
+        childRunId: "repl-root-s1",
+        task: "Quick check",
+        timestamp: Date.now(),
+      });
+      ctrl.handleSubagentEvent({
+        type: "tool:result",
+        runId: "repl-root-s1",
+        turnIndex: 0,
+        toolName: "ls",
+        output: JSON.stringify({ entries: [{ name: "a.ts", type: "file" }] }),
+        timestamp: Date.now(),
+      });
+      expect(emitted).toHaveLength(2);
+      expect(status.state.currentTool).toBe("spawn_subagent");
+      expect(ctrl.getStreamedTextThisTurn()).toBe(false);
+      ctrl.dispose();
+    } finally {
+      await journal.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });
