@@ -8,7 +8,7 @@ Core types, error taxonomy, journal, token budget, and streaming bus.
 
 ### `RunEvent`
 
-Discriminated union of 32 event types covering run/turn lifecycle (`turn:end` includes optional `finishReason?: string` & `truncated?: boolean`; `run:end` includes optional `truncated?: boolean`), tools, errors, retries, permissions, compaction, subagents, MCP, plugins, skills, hooks, memory, checkpoints, and usage (`usage:record`).
+Discriminated union of 32 event types covering run/turn lifecycle (`turn:end` includes optional `finishReason?: string` & `truncated?: boolean`; `run:end` includes optional `truncated?: boolean`), tools, errors, retries, permissions, compaction (`reason?: "budget_warning" | "context_overflow" | "manual"`), subagents (`subagent:complete` includes optional `turns`, `durationMs`, `inputTokens`, `outputTokens`, `costUsd`, `timedOut`, `budgetExceeded`), MCP, plugins, skills, hooks, memory, checkpoints, and usage (`usage:record`).
 
 ### `JsonlJournal`
 
@@ -109,7 +109,7 @@ class StreamingBus {
 
 ### Errors
 
-- `HelmError`, `classifyAgentError(err)`, `providerError(...)`, `toolError(...)`, `harnessError(...)`
+- `HelmError`, `classifyAgentError(err)`, `isContextLengthError(err: unknown): boolean`, `providerError(...)` (categories include `"context_overflow"` with `retryable: false`), `toolError(...)`, `harnessError(...)`
 
 ---
 
@@ -133,7 +133,7 @@ class AgentLoop {
 }
 ```
 
-`AgentLoopOptions` supports `maxTurns`, `signal`, `maxDurationMs`, `retryPolicy` (`DEFAULT_RETRY_POLICY`), `tokenBudget`, `budgetMode?: "cumulative" | "context-window"` (default `"cumulative"`), `contextBuilder`, `compaction`, `maxCompactionsPerRun` (default `1`), `parentRunId`, `hookRuntime`, `streamingBus` (also forwards live `tool_output_delta` chunks via `onOutput` in sequential and parallel tool calls), `parallelReadOnlyTools`, `maxToolOutputChars` (default `64_000`), `planMode?: boolean` (blocks tools with `riskLevel !== RiskLevel.LOW` and journals `permission:denied` with `reason: "plan mode"`), `resolveUsageMeta` (emits one authoritative per-turn `usage:record`), `onProviderResponse`, `onToolStart`, and `onToolComplete`. `AgentLoopResult` includes `truncated?: boolean`; `MessageRecord` includes `thinkingSignature?: string` and `finishReason?: string`.
+`AgentLoopOptions` supports `maxTurns`, `signal`, `maxDurationMs`, `retryPolicy` (`DEFAULT_RETRY_POLICY`), `tokenBudget`, `budgetMode?: "cumulative" | "context-window"` (default `"cumulative"`), `contextBuilder`, `compaction`, `maxCompactionsPerRun` (default `1`), `maxOverflowRecoveries?: number` (default `2`; auto-compacts + fallback prunes on `isContextLengthError(err)` and retries once without consuming a network retry slot), `parentRunId`, `hookRuntime`, `streamingBus` (also forwards live `tool_output_delta` chunks via `onOutput` in sequential and parallel tool calls), `parallelReadOnlyTools`, `maxToolOutputChars` (default `64_000`), `planMode?: boolean` (blocks tools with `riskLevel !== RiskLevel.LOW` and journals `permission:denied` with `reason: "plan mode"`), `resolveUsageMeta` (emits one authoritative per-turn `usage:record`), `onProviderResponse`, `onToolStart`, and `onToolComplete`. `AgentLoopResult` includes `truncated?: boolean`; `MessageRecord` includes `thinkingSignature?: string` and `finishReason?: string`.
 
 ### `ToolRuntime`
 
@@ -201,20 +201,22 @@ class PermissionRuntime {
 ### `FallbackProvider` & `SubagentRuntime`
 
 - `new FallbackProvider(providers, { onFallback? })` sequentially fails over on non-abort errors (rethrows `AbortError` immediately) and forwards `setTools()`, `getModel()`/`setModel()`, and `getMaxTokens()`/`setMaxTokens()`.
-- `new SubagentRuntime(opts)` + `createSubagentTool(runtime, parentRunId, depth)` spawns nested agent loops sharing the journal with `parentRunId` and signal propagation.
+- `new SubagentRuntime(opts: SubagentRuntimeOptions)` + `createSubagentTool(runtime, parentRunId, depth)` spawns nested agent loops sharing the journal with `parentRunId` and signal propagation; supports `onEvent?: (event: RunEvent) => void | Promise<void>` (error-isolated), `timeoutMs?: number`, `maxCostUsd?: number`, and per-call `SubagentSpawnLimits` (`timeoutMs`, `maxCostUsd`, clamped to runtime caps), populating direct-child metrics (`childRunId`, `turns`, `durationMs`, `inputTokens`, `outputTokens`, `costUsd`, `timedOut`, `budgetExceeded`) on both `SubagentResult` and `"subagent:complete"`.
 
 ---
 
 ## `@helm/provider-deepseek`
 
 - `ConfigurableProvider extends Provider`: common provider interface (`getModel`, `setModel`, `getRawModel`, `getContextWindowHint`, `getMaxTokens`, `setMaxTokens`, `setStreamingBus`, plus optional `getResponseFormat?`, `setResponseFormat?`, `getPromptCaching?`, `setPromptCaching?`).
+- Live connectivity probing (`src/probe.ts`):
+  - `probeProvider(options: ProbeProviderOptions): Promise<ProbeProviderResult>` — sends a minimal non-streaming `max_tokens: 1` request across all 9 presets (handling `[1m]`/`[200k]` normalization, OpenAI `/chat/completions`, and Anthropic `/v1/messages` with `x-api-key` or CloudBase `Bearer` auth), bounded by `timeoutMs` (default `10_000`), with injectable `fetchFn` and secret redaction (`[REDACTED]`).
 - Structured output & zero-dep JSON Schema validation (`src/json-schema.ts`):
   - `ResponseFormatOption = { type: "json_object" } | { type: "json_schema"; name: string; schema: Record<string, unknown>; strict?: boolean }`.
   - `validateJsonSchema(data, schema, path?): JsonSchemaValidationResult` (`{ valid: boolean; errors: string[] }`).
   - `extractJsonFromText(text): ExtractJsonResult` (`{ ok: true; value: unknown; raw: string } | { ok: false; error: string }`).
-- `AnthropicProvider implements ConfigurableProvider` (`AnthropicProviderOptions`: `apiKey`, `model?` default `"claude-sonnet-4"`, `baseURL?` default `"https://api.anthropic.com"`, `maxTokens?` default `16384`, `temperature?`, `timeout?`, `defaultHeaders?`, `anthropicVersion?`, `authStyle?: "x-api-key" | "bearer" | "auto"`, `promptCaching?` + `getPromptCaching()`/`setPromptCaching()`, `responseFormat?` + `getResponseFormat()`/`setResponseFormat()`, `thinkingBudgetTokens?`, `onText?`, `streamingBus?`, `fetchFn?`) — zero-dependency native Anthropic Messages API provider.
+- `AnthropicProvider implements ConfigurableProvider` (`AnthropicProviderOptions`: `apiKey`, `model?` default `"claude-sonnet-4"`, `baseURL?` default `"https://api.anthropic.com"`, `maxTokens?` default `16384`, `temperature?`, `timeout?`, `defaultHeaders?`, `anthropicVersion?`, `authStyle?: "x-api-key" | "bearer" | "auto"`, `promptCaching?` + `getPromptCaching()`/`setPromptCaching()`, `responseFormat?` + `getResponseFormat()`/`setResponseFormat()`, `thinkingBudgetTokens?`, `onText?`, `streamingBus?`, `fetchFn?`; classifies HTTP `400`/`413`/`422` & SSE context-length errors as `"context_overflow"`) — zero-dependency native Anthropic Messages API provider.
 - Helpers: `helmToAnthropicMessages(messages, options?)`, `normalizeAnthropicURL(baseURL)`.
-- `OpenAICompatibleProvider implements ConfigurableProvider` (`apiKey`, `model?`, `baseURL?`, `defaultHeaders?`, `maxTokens?` default `16384`, `temperature?`, `maxRetries?`, `timeout?`, `includeUsage?` with HTTP 400 `stream_options` fallback, `stream?` default `true`, `reasoningEffort?: "low" | "medium" | "high"`, `responseFormat?: ResponseFormatOption` with HTTP 400 `json_schema` → `json_object` fallback + `getResponseFormat()`/`setResponseFormat()`, `onText?`, `streamingBus?`).
+- `OpenAICompatibleProvider implements ConfigurableProvider` (`apiKey`, `model?`, `baseURL?`, `defaultHeaders?`, `maxTokens?` default `16384`, `temperature?`, `maxRetries?`, `timeout?`, `includeUsage?` with HTTP 400 `stream_options` fallback, `stream?` default `true`, `reasoningEffort?: "low" | "medium" | "high"`, `responseFormat?: ResponseFormatOption` with HTTP 400 `json_schema` → `json_object` fallback + `getResponseFormat()`/`setResponseFormat()`, classifies HTTP `400`/`413`/`422` context-length errors as `"context_overflow"`, `onText?`, `streamingBus?`).
 - `normalizeModelId(model: string): NormalizedModelId` strips trailing `[1m]`/`[200k]`/`[128k]`/`[512k]`/`[2m]` suffixes for API calls and parses `contextWindowHint`.
 - Multi-provider presets (9 total): `PROVIDER_PRESETS`, `VALID_PROVIDER_PRESETS`, `isProviderPresetName`, `resolvePresetConfig`, `createProviderFromPreset(...) -> ConfigurableProvider` (`deepseek`, `openai`, `openrouter`, `ollama`, `groq`, `cloudbase`, `anthropic`, `cloudbase-anthropic`, `custom`; forwards `promptCaching` and `responseFormat`).
 - `OpenAITokenCounter` (zero-arg constructor implementing `TokenCounter`).
@@ -285,7 +287,7 @@ class PermissionRuntime {
 ## `@helm/memory`
 
 - `MemoryStore(opts?: { userDir?: string; projectDir?: string; maxChars?: number; maxLines?: number })`:
-  - `load()`, `getInstructionText()`, `getAutoText()`, `getRulesForFile(filePath)`, `writeAutoMemory(write)` (deduplicates entries), `writeProjectInstruction(content, heading?)`, `search(keyword)`, `clear(scope)` (`"session" | "project" | "user" | "all"`), `exportAll()`, `importAll(content)`.
+  - `load()` (guards against >1MB oversized files, NUL-byte binary files, symlink escapes outside memory dirs, and dangling/cyclic symlinks — recording clean errors without crashing), `getInstructionText()`, `getAutoText()`, `getRulesForFile(filePath)`, `writeAutoMemory(write)` (atomic temp+rename write, deduplicates entries), `writeProjectInstruction(content, heading?)` (atomic temp+rename write), `search(keyword)`, `clear(scope)` (`"session" | "project" | "user" | "all"`), `exportAll()`, `importAll(content)` (atomic temp+rename writes).
 - Helpers: `detectAutoMemoryTriggers(userMsg, assistantMsg)`, `createAutoMemoryWrite(...)`, `normalizeAutoMemoryContent`, `isDuplicateAutoMemory`, `matchGlob` (ReDoS-proof DP matcher), `matchesGlobs`, `filterRulesForFile`.
 
 ---
@@ -302,10 +304,11 @@ class PermissionRuntime {
 
 ## `@helm/eval`
 
-- `EvalRunner`: `runCase(evalCase: EvalCase, suiteSignal?, suiteProvider?)`, `runSuite(cases: EvalCase[], opts?: EvalSuiteOptions)` (`concurrency`, `signal`, `stopOnFirstFailure`, `defaultProvider?: Provider`, `providerFactory?: (evalCase: EvalCase) => Provider`; preserves input order without sparse holes).
-- `EvalCase` accepts either an optional custom/live `provider?: Provider` or `script?: ScriptedResponse[]` (precedence: `evalCase.provider` > `providerFactory` > `defaultProvider` > `ScriptedProvider(script)`), plus `maxTurns`, `maxDurationMs`, `signal`, `permissionPolicy`, `permissionRuntime`, and `resolveUsageMeta`.
-- `EvalCaseResult` populates optional `turns`, `durationMs`, and `costUsd`.
-- `formatEvalMarkdown(result: EvalSuiteResult): string` renders a Markdown pass/fail table with per-case assertions, turns, duration, cost, and failed assertion details.
+- `EvalRunner`: `runCase(evalCase: EvalCase, suiteSignal?, suiteProvider?)`, `runSuite(cases: EvalCase[], opts?: EvalSuiteOptions)` (`concurrency`, `signal`, `stopOnFirstFailure`, `retries?: number` default `0`, `defaultProvider?: Provider`, `providerFactory?: (evalCase: EvalCase) => Provider`; preserves input order without sparse holes).
+- `EvalCase` accepts either an optional custom/live `provider?: Provider` or `script?: ScriptedResponse[]` (precedence: `evalCase.provider` > `providerFactory` > `defaultProvider` > `ScriptedProvider(script)`), plus `retries?: number` (overrides suite `retries`), `maxTurns`, `maxDurationMs`, `signal`, `permissionPolicy`, `permissionRuntime`, and `resolveUsageMeta`.
+- `EvalCaseResult` populates optional `turns`, `durationMs`, `costUsd`, and `attempts?: number`.
+- `EvalSuiteResult` populates optional aggregate `totalDurationMs`, `p50DurationMs`, `p95DurationMs`, and `totalCostUsd`.
+- `formatEvalMarkdown(result: EvalSuiteResult): string` renders a Markdown pass/fail table with `p50`/`p95` duration in the summary header, conditional `Retries` summary + `Attempts` column when any case retried, per-case assertions, turns, duration, cost, and failed assertion details.
 - `evaluateAssertion(assertion, events, capturedMessages)`.
 - Assertion types: `event:exists`, `event:order`, `tool:called`, `tool:count`, `tool:sequence`, `tool:denied`, `turns:max`, `tokens:max`, `cost:max`, `no:truncation`, `final:answer` (`contains`, `matches`, `regex`, journal fallback), `json:valid` (bare + fenced JSON), `json:has-keys` (`expected`/`keys: string[]`), `error:category`, `no:error`.
 
@@ -316,19 +319,19 @@ class PermissionRuntime {
 - `readJournal(filePath): ReadResult` (returns `{ events, warnings }`, validates against all 32 `RunEvent` types).
 - `replayEvents(events, observer?)`.
 - `filterEvents(events, { types?, runId?, since?, until? })`.
-- `computeStats(events): RunSummary` (includes `subagentCount`, `totalInputTokens`, `totalOutputTokens`, `totalCachedTokens`, `totalReasoningTokens`, `totalCostUsd`, with legacy duplicate `usage:record` deduplication & cumulative cost normalization).
+- `computeStats(events): RunSummary` (`ReplayStats` alias): includes `subagentCount`, optional `subagentStats?: SubagentSummaryStats` (`{ count, completedCount, failedCount, timedOutCount, budgetExceededCount, totalTurns, totalDurationMs, totalInputTokens, totalOutputTokens, totalCostUsd, runs: SubagentRunStats[] }` built without double-counting top-level totals), `totalInputTokens`, `totalOutputTokens`, `totalCachedTokens`, `totalReasoningTokens`, `totalCostUsd`, with legacy duplicate `usage:record` deduplication & cumulative cost normalization.
 - `computeToolMetrics(events): Record<string, ToolLatencyStats>` (`{ count, errorCount, avgMs, p50Ms, p95Ms, maxMs }`, pairing `tool:call` → `tool:result` via `${runId}:${toolCallId ?? toolName}`).
-- `compareRuns(baselineEvents, candidateEvents): RunComparison` & `formatComparisonMarkdown(comparison, labels?)` — A/B comparison across turns, duration, exit code, errors, retries, tokens, cache hit rate, cost, and per-tool counts/errors/avg latencies (safe zero-baseline `pctChange: null`).
-- `formatTimeline(events)` (subagent-indented chronological tree with paired tool durations, deduplicated usage lines showing cached/reasoning tokens, `(truncated)` markers, and summary footer).
-- `formatMarkdownReport(events): string` (Run Summary table, per-tool latency & error table, dynamically fenced execution timeline).
-- `formatHtmlReport(events): string` (self-contained zero-external-dependency HTML5 report with embedded CSS, KPI cards, token/cache/cost breakdown, per-tool latency table, color-coded timeline, strictly HTML-escaped against XSS).
+- `compareRuns(baselineEvents, candidateEvents): RunComparison` & `formatComparisonMarkdown(comparison, labels?)` — A/B comparison across turns, duration, exit code, subagents (shown in Markdown when either run has subagents), errors, retries, tokens, cache hit rate, cost, and per-tool counts/errors/avg latencies (safe zero-baseline `pctChange: null`).
+- `formatTimeline(events)` (subagent-indented chronological tree with paired tool durations, optional `(N turns · X.Xs · $Y)` & flags on `subagent:complete`, deduplicated usage lines showing cached/reasoning tokens, `(truncated)` markers, and summary footer).
+- `formatMarkdownReport(events): string` (Run Summary table, per-tool latency & error table, optional `## Subagents` breakdown table, dynamically fenced execution timeline).
+- `formatHtmlReport(events): string` (self-contained zero-external-dependency HTML5 report with embedded CSS, KPI cards, token/cache/cost breakdown, per-tool latency table, optional `Subagents` table, color-coded timeline, strictly HTML-escaped against XSS).
 - `ReadError`.
 
 ---
 
 ## `@helm/cli`
 
-- Executable binary (`dist/bin/run.js`, thin dispatcher in `bin/run.ts`): `helm [repl]`, `helm ask` / `-p` / `--print` (`--response-format=json`, `--schema=<path>`, `--prompt-cache`), `helm sessions [list|show|search <q>|prune [--keep] [--older-than]|delete|export]`, `helm doctor`, `helm init`, `helm run`, `helm plugin add|list|remove`, `helm replay [--stats] [--timeline] [--export=md|html] [--output] [--filter] [--run-id]` & `helm replay compare <base> <cand> [--json] [--output]`, `helm eval [--provider=...] [--prompt-cache] [--json] [--markdown] [--output] [--concurrency]`, `--help`, `--version`.
-- Modular CLI architecture: `src/cli-config.ts`, `src/provider-factory.ts`, `src/repl-args.ts`, `src/commands/{ask,batch,inspect,admin}.ts`, `src/repl.ts` + `src/repl-{types,ui,menu,journal,commands,turn,approval,input,setup}.ts`.
+- Executable binary (`dist/bin/run.js`, thin dispatcher in `bin/run.ts`): `helm [repl]` (`--subagent-timeout`, `--subagent-max-cost`), `helm ask` / `-p` / `--print` (`--response-format=json`, `--schema=<path>`, `--prompt-cache`, `--subagent`, `--subagent-timeout`, `--subagent-max-cost`), `helm sessions [list|show|search <q>|prune [--keep] [--older-than]|delete|export]`, `helm doctor [--probe --provider=... --model=... --base-url=... --api-key=... --timeout=...]`, `helm init`, `helm run`, `helm plugin add|list|remove`, `helm replay [--stats] [--timeline] [--export=md|html] [--output] [--filter] [--run-id]` & `helm replay compare <base> <cand> [--json] [--output]`, `helm eval [--provider=...] [--prompt-cache] [--retries=<n>] [--json] [--markdown] [--output] [--concurrency]`, `--help`, `--version`.
+- Modular CLI architecture: `src/cli-config.ts`, `src/provider-factory.ts`, `src/repl-args.ts`, `src/commands/{ask,batch,inspect,admin}.ts`, `src/repl.ts` + `src/repl-{types,ui,menu,journal,commands,turn,approval,input,setup}.ts` (with `formatSubagentEvent` / `handleSubagentEvent` live subagent cards and parent cost rollup).
 - Helpers: `SessionStore` w/ `search()` & `prune()` (`src/session-store.ts`), `computeUnifiedDiff` / `renderUnifiedDiff` (`src/diff.ts`), `expandFileMentions` (`src/mentions.ts`), `scaffoldWorkspace` (`src/init.ts`), `InputFrame` / `displayWidth` / `stripAnsi` / `measureInputLayout` (`src/input-frame.ts`), `formatToolSummary` / `argsPreview` (`src/transcript.ts`), `modelAbbr` (`src/status-bar.ts`).
 - Exports `startRepl(config: ReplConfig)`, `ReplConfig`, `ReplProviderKind`, `McpServerFlag` from `src/repl.ts`.

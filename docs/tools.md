@@ -82,6 +82,13 @@ When a `BackgroundTaskManager` is supplied and `registerBackgroundTools(toolRunt
 
 `registerWebFetchTool(toolRuntime, opts?)` registers `web_fetch` (`MEDIUM`, disable with `--no-web-fetch`) with SSRF host/IP blocking (`isBlockedUrl`, incl. trailing DNS root dots such as `localhost.` and multicast/reserved IPs), manual redirect checks (up to 5 hops), streaming 200KB response capping, and HTML-to-text conversion (`htmlToText`).
 
+## Subagent Tool (`spawn_subagent`)
+
+When `--subagent` is enabled (or `createSubagentTool(runtime, parentRunId, depth)` is registered), `SubagentRuntime` supports:
+- **Live event observation**: `SubagentRuntimeOptions.onEvent` receives child `RunEvent`s (isolated in `try/catch`); in the REPL, `handleSubagentEvent` renders indented spawn, child tool result (`↳ [<childRunId>]`), and completion progress lines without colliding with parent tool state.
+- **Per-run & per-call caps**: `timeoutMs` (`--subagent-timeout=<ms>`) and `maxCostUsd` (`--subagent-max-cost=<usd>`) on `SubagentRuntimeOptions` and `spawn_subagent` arguments (call-level limits are clamped to never exceed runtime caps).
+- **Direct-child metrics & cost rollup**: `subagent:complete` and `SubagentResult` report `turns`, `durationMs`, `inputTokens`, `outputTokens`, `costUsd`, `timedOut`, and `budgetExceeded` filtered strictly by `ev.runId === childRunId` (zero nested double-counting), and CLI wires parent `usageTracker` via `resolveUsageMeta` for exact 1:1 `/usage` vs `helm replay --stats` parity.
+
 ## Tool Timeouts & Output Capping
 
 - **Per-tool timeout guard**: `ToolRuntime` accepts `defaultTimeoutMs` via constructor options or `setDefaultTimeout(ms)` (and per-call `execute(..., { timeoutMs, onOutput })`, exposed via CLI `--tool-timeout=<ms>`). Hung tools abort cleanly via a linked `AbortController` and return `Error: tool "<name>" timed out after Nms` without leaking timers or listeners.

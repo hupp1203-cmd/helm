@@ -11,5 +11,7 @@
   "budgetMode": "context-window",
   "showThinking": false,
   "compaction": "truncate",
-  "compactionKeepTurns": 3
+  "compactionKeepTurns": 3,
+  "subagentTimeoutMs": 60000,
+  "subagentMaxCostUsd": 0.5
 }

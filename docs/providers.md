@@ -230,16 +230,37 @@ pnpm repl --provider=ollama --model=qwen2.5-coder
 
 # Custom OpenAI-compatible endpoint
 pnpm repl --provider=custom --model=my-model --base-url=https://example.com/v1
+
+# Live secret-scrubbed provider connectivity probe
+helm doctor --probe --provider=anthropic --model=claude-sonnet-4-5 --json
+helm doctor --probe --provider=cloudbase-anthropic --model=hy4-flash[1m] --json
 ```
 
-## Error Handling
+## Live Connectivity Probing (`probeProvider`)
+
+`probeProvider(options: ProbeProviderOptions): Promise<ProbeProviderResult>` sends a minimal non-streaming `max_tokens: 1` request across all 9 presets (handling `[1m]`/`[200k]` normalization, OpenAI `/chat/completions`, and Anthropic `/v1/messages` with `x-api-key` or CloudBase `Bearer` auth + `anthropic-version: 2023-06-01`), bounded by `timeoutMs` (default `10_000`) and strictly scrubbing API keys/Bearer tokens (`[REDACTED]`) from all outputs and error hints.
+
+```typescript
+import { probeProvider } from '@helm/provider-deepseek';
+
+const res = await probeProvider({
+  provider: 'cloudbase-anthropic',
+  model: 'hy4-flash[1m]',
+  timeoutMs: 10_000,
+});
+// -> { ok, provider, protocol, model, requestedModel?, baseUrl, statusCode?, latencyMs, error?, errorCategory?, hint? }
+```
+
+## Error Handling & Context-Overflow Recovery
 
 Providers should throw `HelmError` via `providerError(...)` from `@helm/core`:
 
 ```typescript
-import { providerError } from '@helm/core';
+import { providerError, isContextLengthError } from '@helm/core';
 
 throw providerError('Rate limit exceeded', 'rate_limit', { retryable: true });
 ```
 
-`AgentLoop` catches, classifies (`classifyAgentError`), and retries based on its configured `retryPolicy`.
+- Both `OpenAICompatibleProvider` and `AnthropicProvider` classify HTTP `400`/`413`/`422` (and Anthropic SSE errors) matching `isContextLengthError(...)` as `providerError("context_overflow", ..., status)` (`retryable: false`; excluding `401`/`403`/`429` auth/rate-limit errors).
+- `AgentLoop` catches `isContextLengthError(err)` and automatically runs compaction (with fallback `pruneToolOutputs`) up to `maxOverflowRecoveries` (default `2`) times without burning a network retry slot, emitting a `"compaction"` event with `reason: "context_overflow"`, and retries once if context shrank.
+- Other retryable errors are classified (`classifyAgentError`) and retried based on `AgentLoop`'s configured `retryPolicy`.
