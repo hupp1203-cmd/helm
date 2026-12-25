@@ -24,6 +24,12 @@ export const DEFAULT_PRICES: PriceTable = {
     "gpt-4o": { input: 2.5, cached: 1.25, output: 10.0 },
     "gpt-4o-mini": { input: 0.15, cached: 0.075, output: 0.6 },
   },
+  groq: {
+    "llama-3.3-70b-versatile": { input: 0.59, cached: 0.59, output: 0.79 },
+  },
+  ollama: {
+    "qwen2.5-coder": { input: 0, cached: 0, output: 0 },
+  },
 };
 
 function isValidPriceNum(v: unknown): v is number {
@@ -75,8 +81,12 @@ export function loadPriceTable(customPath?: string): PriceTable {
 
 /**
  * Look up price for a provider/model.
- * Falls back to a generic default if not found.
+ * Returns zero cost for local/mock providers ("ollama", "scripted") and falls
+ * back to a generic default otherwise.
  */
 export function lookupPrice(table: PriceTable, provider: string, model: string): ModelPrice {
+  if (provider === "ollama" || provider === "scripted") {
+    return { input: 0, cached: 0, output: 0 };
+  }
   return table[provider]?.[model] ?? { input: 0.14, cached: 0.07, output: 0.28 };
 }

@@ -745,9 +745,6 @@ export class AgentLoop {
               runPostHook: boolean,
             ) => {
               let output = rawOutput;
-              if (preSystemMessages.length > 0 && runPostHook) {
-                output += "\n\n" + preSystemMessages.join("\n");
-              }
 
               if (runPostHook) {
                 const postHook = await runLifecycleHook(
@@ -755,11 +752,14 @@ export class AgentLoop {
                   {
                     toolName: tc.name,
                     toolInput: currentArgs,
-                    toolOutput: output,
+                    toolOutput: rawOutput,
                     turnIndex,
                   },
                   turnIndex,
                 );
+                if (preSystemMessages.length > 0) {
+                  output += "\n\n" + preSystemMessages.join("\n");
+                }
                 if (postHook) {
                   await journalHookResults("post:tool", turnIndex, postHook.results, tc.name);
                   if (postHook.systemMessages.length > 0) {

@@ -1596,4 +1596,67 @@ describe("AgentLoop", () => {
 
     await rm(dir, { recursive: true, force: true });
   });
+
+  it("passes rawOutput to post:tool hook without duplicating pre:tool systemMessages", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "helm-post-hook-"));
+    const journalPath = join(dir, "run.jsonl");
+    const journal = new JsonlJournal(journalPath);
+    await journal.open();
+
+    const toolRuntime = new ToolRuntime();
+    toolRuntime.register({
+      name: "echo",
+      description: "echoes",
+      riskLevel: RiskLevel.LOW,
+      parameters: {},
+      async execute() {
+        return "RAW_OUTPUT";
+      },
+    });
+
+    let seenPostToolOutput = "";
+    const hookRuntime = {
+      async execute(event: string, context: { toolOutput?: string }) {
+        if (event === "pre:tool") {
+          return {
+            decision: "allow",
+            systemMessages: ["PRE_NOTE"],
+            results: [{ decision: "allow", durationMs: 1 }],
+          };
+        }
+        if (event === "post:tool") {
+          seenPostToolOutput = context.toolOutput ?? "";
+          return {
+            decision: "allow",
+            systemMessages: ["POST_NOTE"],
+            results: [{ decision: "allow", durationMs: 1 }],
+          };
+        }
+        return null;
+      },
+    };
+
+    const provider = new ScriptedProvider([
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [{ id: "tc1", name: "echo", args: {} }],
+      },
+      { role: "assistant", content: "Done." },
+    ]);
+
+    try {
+      const loop = new AgentLoop(provider, toolRuntime, journal, {
+        maxTurns: 5,
+        hookRuntime,
+      });
+      const result = await loop.run("post-hook-dedup", "go");
+      expect(seenPostToolOutput).toBe("RAW_OUTPUT");
+      const toolMsg = result.messages.find((m) => m.role === "tool");
+      expect(toolMsg?.content).toBe("RAW_OUTPUT\n\nPRE_NOTE\n\nPOST_NOTE");
+    } finally {
+      await journal.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

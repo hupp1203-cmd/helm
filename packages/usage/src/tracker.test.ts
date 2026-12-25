@@ -157,4 +157,27 @@ describe("UsageTracker", () => {
     const dailyStatus = tracker.formatDailyStatus();
     expect(dailyStatus).toContain(`$${dailyAfter.toFixed(4)}`);
   });
+
+  it("preserves prior-turn cost when switching models mid-session via setModel()", () => {
+    const prices: PriceTable = {
+      deepseek: {
+        "cheap-model": { input: 1.0, cached: 0, output: 0 },
+        "expensive-model": { input: 10.0, cached: 0, output: 0 },
+      },
+    };
+    const tracker = new UsageTracker("deepseek", "cheap-model", {
+      priceTable: prices,
+      storageDir: tempDir,
+    });
+    tracker.recordTokens({ input_tokens: 1_000_000, cached_tokens: 0, output_tokens: 0, reasoning_tokens: 0 });
+    expect(tracker.getSessionCost().total_cost).toBeCloseTo(1.0, 6);
+
+    tracker.setModel("expensive-model");
+    expect(tracker.getModel()).toBe("expensive-model");
+    expect(tracker.getProvider()).toBe("deepseek");
+
+    tracker.recordTokens({ input_tokens: 1_000_000, cached_tokens: 0, output_tokens: 0, reasoning_tokens: 0 });
+    // 1M * $1 + 1M * $10 = $11 (NOT 2M * $10 = $20)
+    expect(tracker.getSessionCost().total_cost).toBeCloseTo(11.0, 6);
+  });
 });

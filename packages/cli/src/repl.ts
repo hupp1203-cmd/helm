@@ -1,7 +1,9 @@
 import * as readline from "node:readline";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
+import { promisify } from "node:util";
 import {
   JsonlJournal,
   RiskLevel,
@@ -19,9 +21,17 @@ import {
   CharTokenCounter,
   ContextBuilder,
   SubagentRuntime,
+  WorkspaceGuard,
+  BashSafety,
+  TaskStore,
+  DEFAULT_RETRY_POLICY,
   createSubagentTool,
+  createBashTool,
   registerFileTools,
   registerBashTool,
+  registerGitTools,
+  registerTaskTools,
+  registerWebFetchTool,
   type CompactionStrategy,
   type MessageRecord,
   type TokenCounter,
@@ -57,7 +67,7 @@ import {
 import { InputFrame } from "./input-frame.js";
 import { renderStatusBar } from "./status-bar.js";
 import { sanitize, isBinary, collapseOutput } from "./sanitize.js";
-import { TurnStateMachine, type TurnState } from "./state-machine.js";
+import { TurnStateMachine } from "./state-machine.js";
 import {
   renderAssistantCard,
   renderToolCard,
@@ -67,8 +77,16 @@ import {
 } from "./transcript.js";
 import { loadKeybindings, matchesBinding } from "./keybindings.js";
 import { openExternalEditor } from "./editor.js";
+import { SessionStore, type SavedSession } from "./session-store.js";
+import { computeUnifiedDiff, renderUnifiedDiff } from "./diff.js";
+import { expandFileMentions } from "./mentions.js";
+import { scaffoldWorkspace } from "./init.js";
+
+const execFileAsync = promisify(execFile);
 
 // ── Types ──────────────────────────────────────────────────────────────────
+
+export type ReplProviderKind = "scripted" | "deepseek" | "openai" | "openrouter" | "ollama" | "groq";
 
 export interface McpServerFlag {
   name: string;
@@ -85,10 +103,12 @@ export interface McpServerFlag {
 export interface ReplConfig {
   provider: Provider;
   providerName: string;
-  /** Provider family name ("scripted" | "deepseek") for pricing/tokenization/telemetry. */
-  providerKind?: "scripted" | "deepseek";
+  /** Provider family name for pricing/tokenization/telemetry. */
+  providerKind?: ReplProviderKind;
   /** Explicit model identifier for pricing/telemetry. */
   model?: string;
+  /** Callback to switch model on the underlying primary provider (even when wrapped in FallbackProvider). */
+  onSwitchModel?: (model: string) => void;
   toolsPath?: string;
   permsPath?: string;
   workspaceRoot?: string;
@@ -104,6 +124,20 @@ export interface ReplConfig {
   subagentMaxDepth?: number;
   /** Disable built-in bash tool (--no-bash). */
   noBash?: boolean;
+  /** Disable built-in git tools (--no-git). */
+  noGit?: boolean;
+  /** Disable built-in web_fetch tool (--no-web-fetch). */
+  noWebFetch?: boolean;
+  /** Disable concurrent execution of read-only tools (--no-parallel-tools). */
+  noParallelTools?: boolean;
+  /** Number of provider retries on transient failures (--retries). */
+  retries?: number;
+  /** Resume the most recent session for this workspace (--continue / -c). */
+  continueSession?: boolean;
+  /** Resume a specific session by ID or prefix (--resume). */
+  resumeSessionId?: string;
+  /** Custom sessions directory (--sessions-dir). */
+  sessionsDir?: string;
   /** Theme preset (--theme). */
   themePreset?: ThemePreset;
   systemPrompt?: string | null;
@@ -164,7 +198,17 @@ interface PermRule {
 
 const HELM_HISTORY_FILE = join(homedir(), ".helm_history");
 const VALID_RISK_LEVELS = new Set<string>(["LOW", "MEDIUM", "HIGH", "CRITICAL"]);
-const READ_ONLY_BUILTINS = new Set<string>(["read", "ls", "glob", "grep"]);
+const READ_ONLY_BUILTINS = new Set<string>([
+  "read",
+  "ls",
+  "glob",
+  "grep",
+  "git_status",
+  "git_diff",
+  "git_log",
+  "todo_read",
+  "todo_write",
+]);
 
 const SPIN_FRAMES = ["✶", "✷", "✸", "✹", "✺", "✹", "✸", "✷"];
 const SPIN_VERBS = [
@@ -173,6 +217,14 @@ const SPIN_VERBS = [
 ];
 
 const EXTRA_DIRECT_COMMANDS: Array<{ name: string; description: string }> = [
+  { name: "/model", description: "Show or live-switch the active model (/model [name])" },
+  { name: "/context", description: "Show token budget breakdown and usage bar" },
+  { name: "/diff", description: "Show colorized git diff for workspace or a file (/diff [file])" },
+  { name: "/tasks", description: "Show current session task checklist" },
+  { name: "/sessions", description: "List saved sessions" },
+  { name: "/resume", description: "Resume a saved session by ID or prefix (/resume <id>)" },
+  { name: "/export", description: "Export current conversation (/export [path.{md,json}])" },
+  { name: "/init", description: "Scaffold .helm/settings.json and memory template (/init [--force])" },
   { name: "/mode", description: "Switch permission mode (interactive|auto-approve|auto-deny|risk-threshold)" },
   { name: "/theme", description: "Switch UI theme (dark|light|high-contrast|no-color)" },
   { name: "/compact", description: "Compact conversation history ([truncate|summarize])" },
@@ -261,6 +313,12 @@ function helmVersion(): string {
 function summarizeToolOutput(cleaned: string): string {
   try {
     const parsed = JSON.parse(cleaned) as Record<string, unknown>;
+    if (typeof parsed.editsApplied === "number") {
+      return `${parsed.path ?? ""} (${parsed.editsApplied} edits)`;
+    }
+    if (parsed.deleted === true) {
+      return `deleted ${parsed.path ?? ""}`;
+    }
     if (typeof parsed.replaced === "boolean") {
       return String(parsed.path ?? "");
     }
@@ -460,9 +518,9 @@ function stopStatusTimer(): void {
 // ── Token counter helper ──────────────────────────────────────────────────
 
 async function createTokenCounter(
-  providerKind?: "scripted" | "deepseek",
+  providerKind?: ReplProviderKind,
 ): Promise<TokenCounter> {
-  if (providerKind === "deepseek") {
+  if (providerKind && providerKind !== "scripted" && providerKind !== "ollama") {
     try {
       const mod = await import("@helm/provider-deepseek");
       return new mod.OpenAITokenCounter();
@@ -495,8 +553,12 @@ export async function startRepl(config: ReplConfig): Promise<void> {
   const runId = `repl-${Date.now()}`;
   const journalPath = join(tmpdir(), `helm-${runId}.jsonl`);
   const workspaceRoot = resolve(config.workspaceRoot ?? process.cwd());
-  const providerKind = config.providerKind ?? (config.providerName.includes("deepseek") ? "deepseek" : "scripted");
-  const modelName = config.model ?? config.providerName;
+  const providerKind: ReplProviderKind =
+    config.providerKind ?? (config.providerName.includes("deepseek") ? "deepseek" : "scripted");
+  let modelName = config.model ?? config.providerName;
+  const sessionStore = new SessionStore(config.sessionsDir);
+  let activeSessionId = runId;
+  let activeSessionCreatedAt = new Date().toISOString();
 
   const journal = new JsonlJournal(journalPath);
   await journal.open();
@@ -547,7 +609,10 @@ export async function startRepl(config: ReplConfig): Promise<void> {
 
     // ── Tools ─────────────────────────────────────────────────────────────
     const toolRuntime = new ToolRuntime(permissionRuntime, permissionPolicy);
+    let workspaceGuard: WorkspaceGuard;
+    let taskStore = new TaskStore();
     if (config.toolsPath) {
+      workspaceGuard = new WorkspaceGuard(workspaceRoot);
       interface ToolDef { name: string; description: string; parameters: Record<string, unknown>; riskLevel?: "LOW"|"MEDIUM"|"HIGH"|"CRITICAL"; }
       const toolDefs = loadJson<ToolDef[]>(config.toolsPath);
       for (const td of toolDefs) {
@@ -564,12 +629,19 @@ export async function startRepl(config: ReplConfig): Promise<void> {
         });
       }
     } else {
-      registerFileTools(toolRuntime, workspaceRoot);
+      workspaceGuard = registerFileTools(toolRuntime, workspaceRoot);
       if (!config.noBash) {
         registerBashTool(toolRuntime, workspaceRoot);
       }
+      if (!config.noGit) {
+        registerGitTools(toolRuntime, workspaceRoot, workspaceGuard);
+      }
+      taskStore = registerTaskTools(toolRuntime);
+      if (!config.noWebFetch) {
+        registerWebFetchTool(toolRuntime);
+      }
       // Only auto-allow read-only built-in tools when no explicit --perms file was supplied.
-      // Mutating tools (write, edit, bash) go through policy or interactive approval.
+      // Mutating tools (write, edit, multi_edit, delete_file, bash, web_fetch) go through policy or interactive approval.
       if (!config.permsPath) {
         for (const tool of toolRuntime.list()) {
           if (READ_ONLY_BUILTINS.has(tool.name)) {
@@ -582,6 +654,12 @@ export async function startRepl(config: ReplConfig): Promise<void> {
         }
       }
     }
+
+    const shellEscapeTool = createBashTool({
+      guard: workspaceGuard,
+      safety: new BashSafety(workspaceGuard),
+      workspaceRoot,
+    });
 
     if (config.subagent) {
       const subagentRuntime = new SubagentRuntime({
@@ -762,6 +840,8 @@ export async function startRepl(config: ReplConfig): Promise<void> {
         const count = messageHistory.length;
         messageHistory = SYSTEM_MESSAGE ? [{ ...SYSTEM_MESSAGE }] : [];
         turnCount = 0;
+        activeSessionId = `repl-${Date.now()}`;
+        activeSessionCreatedAt = new Date().toISOString();
         statusState.contextPct = 0;
         return count - (SYSTEM_MESSAGE ? 1 : 0);
       },
@@ -883,6 +963,50 @@ export async function startRepl(config: ReplConfig): Promise<void> {
     }
 
     messageHistory = SYSTEM_MESSAGE ? [{ ...SYSTEM_MESSAGE }] : [];
+
+    const saveCurrentSession = (): void => {
+      if (turnCount <= 0) return;
+      try {
+        const firstUser = messageHistory.find((m) => m.role === "user");
+        const title = firstUser?.content
+          ? firstUser.content.replace(/\s+/g, " ").trim().slice(0, 60)
+          : activeSessionId;
+        sessionStore.save({
+          id: activeSessionId,
+          title,
+          workspaceRoot,
+          provider: providerKind,
+          model: modelName,
+          createdAt: activeSessionCreatedAt,
+          updatedAt: new Date().toISOString(),
+          turnCount,
+          costUsd: usageTracker.getSessionCost().total_cost,
+          messages: messageHistory,
+        });
+      } catch {
+        // Non-fatal
+      }
+    };
+
+    if (config.resumeSessionId || config.continueSession) {
+      const loaded = config.resumeSessionId
+        ? sessionStore.load(config.resumeSessionId)
+        : sessionStore.latest(workspaceRoot);
+      if (loaded) {
+        activeSessionId = loaded.id;
+        activeSessionCreatedAt = loaded.createdAt;
+        turnCount = loaded.turnCount;
+        if (loaded.messages.length > 0) {
+          messageHistory =
+            SYSTEM_MESSAGE && loaded.messages[0]?.role !== "system"
+              ? [{ ...SYSTEM_MESSAGE }, ...loaded.messages]
+              : [...loaded.messages];
+        }
+        emit(renderSystemNotice(`Resumed session ${loaded.id} (${loaded.turnCount} turn(s))`, theme));
+      } else if (config.resumeSessionId) {
+        emit(renderSystemNotice(`Session "${config.resumeSessionId}" not found; starting a new session.`, theme));
+      }
+    }
 
     // ── Streaming integration ─────────────────────────────────────────────
     const streamingBus = config.streamingBus;
@@ -1110,6 +1234,10 @@ export async function startRepl(config: ReplConfig): Promise<void> {
       }).estimatedTokens;
       statusState.contextPct = Math.min(100, Math.round((estimated / tokenBudget.maxTokens) * 100));
     };
+
+    if (messageHistory.length > (SYSTEM_MESSAGE ? 1 : 0)) {
+      updateContextPct();
+    }
 
     // ── Ctrl+X Ctrl+E chord & bracketed paste state ───────────────────────
     let ctrlXPending = false;
@@ -1610,6 +1738,181 @@ export async function startRepl(config: ReplConfig): Promise<void> {
             rl.close();
             return;
 
+          case "/model": {
+            const nextModel = parts.slice(1).join(" ").trim();
+            if (!nextModel) {
+              console.log(theme.dim(`Provider: ${providerKind}, Model: ${modelName}`));
+            } else {
+              if (config.onSwitchModel) {
+                config.onSwitchModel(nextModel);
+              } else {
+                (config.provider as { setModel?: (m: string) => void }).setModel?.(nextModel);
+              }
+              modelName = nextModel;
+              usageTracker.setModel(nextModel);
+              statusState.model = nextModel;
+              paintStatusBar();
+              console.log(theme.dim(`Model switched to: ${nextModel}`));
+            }
+            hr(); reprompt(); return;
+          }
+
+          case "/context": {
+            const toolDefs = toolRuntime.list().map((t) => ({
+              name: t.name,
+              description: t.description,
+              parameters: t.parameters,
+            }));
+            const sysTokens = messageHistory[0]?.role === "system"
+              ? tokenCounter.countText(messageHistory[0].content)
+              : 0;
+            const nonSysMessages = messageHistory.filter((m) => m.role !== "system");
+            const nonSysCount = nonSysMessages.length;
+            const msgTokens = tokenCounter.countMessages(nonSysMessages as unknown as Message[]);
+            const toolTokens = contextBuilder.build({
+              systemPrompt: null,
+              messages: [],
+              toolDefs,
+            }).estimatedTokens;
+            const totalTokens = contextBuilder.build({
+              systemPrompt: null,
+              messages: messageHistory as unknown as Message[],
+              toolDefs,
+            }).estimatedTokens;
+            const maxTokens = tokenBudget.maxTokens;
+            const pct = Math.min(100, Math.round((totalTokens / maxTokens) * 100));
+            const remaining = Math.max(0, maxTokens - totalTokens);
+            const filled = Math.min(24, Math.max(0, Math.round((pct / 100) * 24)));
+            const bar = "█".repeat(filled) + "░".repeat(24 - filled);
+            console.log(theme.bold("Context Budget"));
+            console.log(`  [${bar}] ${pct}% (${totalTokens} / ${maxTokens} tokens, ${remaining} remaining)`);
+            console.log(theme.dim(`  System:   ${sysTokens} tokens`));
+            console.log(theme.dim(`  Messages: ${msgTokens} tokens (${nonSysCount} message(s))`));
+            console.log(theme.dim(`  Tools:    ${toolTokens} tokens (${toolDefs.length} tool(s))`));
+            hr(); reprompt(); return;
+          }
+
+          case "/diff": {
+            const rawArgs = parts.slice(1);
+            const staged = rawArgs.includes("--staged") || rawArgs.includes("--cached");
+            const fileArg = rawArgs.find((a) => !a.startsWith("--"));
+            const gitArgs = ["diff"];
+            if (staged) gitArgs.push("--cached");
+            try {
+              if (fileArg) {
+                const resolved = workspaceGuard.validate(fileArg);
+                const rel = relative(workspaceRoot, resolved) || ".";
+                gitArgs.push("--", rel);
+              }
+              const { stdout } = await execFileAsync("git", gitArgs, {
+                cwd: workspaceRoot,
+                timeout: 15_000,
+                maxBuffer: 2 * 1024 * 1024,
+                encoding: "utf-8",
+              });
+              if (!stdout.trim()) {
+                console.log(theme.dim(staged ? "No staged changes." : "No changes."));
+              } else {
+                console.log(renderUnifiedDiff(stdout, theme, 80));
+              }
+            } catch (err) {
+              emit(renderErrorCard(`Diff failed: ${err instanceof Error ? err.message : String(err)}`, theme));
+            }
+            hr(); reprompt(); return;
+          }
+
+          case "/tasks": {
+            console.log(taskStore.format());
+            hr(); reprompt(); return;
+          }
+
+          case "/sessions": {
+            const entries = sessionStore.list({ limit: 20 });
+            if (entries.length === 0) {
+              console.log(theme.dim("No saved sessions."));
+            } else {
+              console.log(theme.bold(`Saved sessions (${entries.length}):`));
+              for (const e of entries) {
+                const title = e.title.length > 48 ? e.title.slice(0, 47) + "…" : e.title;
+                console.log(
+                  `  ${theme.bold(e.id)}  ${e.turnCount} turn(s)  $${e.costUsd.toFixed(6)}  ${title}  ${theme.dim(e.updatedAt)}`,
+                );
+              }
+            }
+            hr(); reprompt(); return;
+          }
+
+          case "/resume": {
+            const targetId = parts[1];
+            if (!targetId) {
+              console.log("Usage: /resume <session-id>");
+            } else {
+              const loaded = sessionStore.load(targetId);
+              if (!loaded) {
+                console.log(theme.dim(`Session "${targetId}" not found.`));
+              } else {
+                activeSessionId = loaded.id;
+                activeSessionCreatedAt = loaded.createdAt;
+                turnCount = loaded.turnCount;
+                messageHistory = loaded.messages.length > 0
+                  ? (SYSTEM_MESSAGE && loaded.messages[0]?.role !== "system"
+                      ? [{ ...SYSTEM_MESSAGE }, ...loaded.messages]
+                      : [...loaded.messages])
+                  : (SYSTEM_MESSAGE ? [{ ...SYSTEM_MESSAGE }] : []);
+                updateContextPct();
+                console.log(theme.dim(`Resumed session ${loaded.id} (${loaded.turnCount} turn(s)).`));
+              }
+            }
+            hr(); reprompt(); return;
+          }
+
+          case "/export": {
+            const firstUser = messageHistory.find((m) => m.role === "user");
+            const snapshot: SavedSession = {
+              id: activeSessionId,
+              title: firstUser?.content
+                ? firstUser.content.replace(/\s+/g, " ").trim().slice(0, 60)
+                : activeSessionId,
+              workspaceRoot,
+              provider: providerKind,
+              model: modelName,
+              createdAt: activeSessionCreatedAt,
+              updatedAt: new Date().toISOString(),
+              turnCount,
+              costUsd: usageTracker.getSessionCost().total_cost,
+              messages: messageHistory,
+            };
+            const targetPath = parts[1];
+            if (!targetPath) {
+              console.log(sessionStore.formatMarkdown(snapshot));
+            } else {
+              try {
+                const resolved = workspaceGuard.validate(targetPath);
+                mkdirSync(dirname(resolved), { recursive: true });
+                const content = resolved.toLowerCase().endsWith(".json")
+                  ? JSON.stringify(snapshot, null, 2) + "\n"
+                  : sessionStore.formatMarkdown(snapshot);
+                writeFileSync(resolved, content, "utf-8");
+                console.log(theme.dim(`Exported session to ${resolved}`));
+              } catch (err) {
+                emit(renderErrorCard(`Export failed: ${err instanceof Error ? err.message : String(err)}`, theme));
+              }
+            }
+            hr(); reprompt(); return;
+          }
+
+          case "/init": {
+            const force = parts.includes("--force");
+            const res = scaffoldWorkspace(workspaceRoot, force);
+            if (res.created.length > 0) {
+              console.log(theme.dim(`Created:\n${res.created.map((p) => `  + ${p}`).join("\n")}`));
+            }
+            if (res.skipped.length > 0) {
+              console.log(theme.dim(`Skipped (already exists; pass --force to overwrite):\n${res.skipped.map((p) => `  = ${p}`).join("\n")}`));
+            }
+            hr(); reprompt(); return;
+          }
+
           case "/theme": {
             const preset = parts[1];
             if (!preset) {
@@ -1759,6 +2062,46 @@ export async function startRepl(config: ReplConfig): Promise<void> {
         hr(); reprompt(); return;
       }
 
+      // ── Quick shell escape (!command) ────────────────────────────────────
+      if (trimmed.startsWith("!")) {
+        const shellCmd = trimmed.slice(1).trim();
+        if (!shellCmd) {
+          console.log("Usage: !<command>");
+        } else if (config.noBash) {
+          console.log(theme.dim("Shell escape (!) is disabled when --no-bash is active."));
+        } else {
+          try {
+            const rawOut = await shellEscapeTool.execute({ command: shellCmd });
+            if (rawOut.startsWith("Error:")) {
+              emit(renderErrorCard(rawOut, theme));
+            } else {
+              const parsed = JSON.parse(rawOut) as {
+                stdout?: string;
+                stderr?: string;
+                exitCode?: number | null;
+                timedOut?: boolean;
+                warnings?: string[];
+              };
+              if (parsed.warnings && parsed.warnings.length > 0) {
+                for (const w of parsed.warnings) {
+                  emit(renderSystemNotice(w, theme));
+                }
+              }
+              if (parsed.stdout) process.stdout.write(sanitize(parsed.stdout) + (parsed.stdout.endsWith("\n") ? "" : "\n"));
+              if (parsed.stderr) console.log(theme.warning(sanitize(parsed.stderr).trimEnd()));
+              if (parsed.timedOut) {
+                emit(renderSystemNotice("Command timed out.", theme));
+              } else if (typeof parsed.exitCode === "number" && parsed.exitCode !== 0) {
+                console.log(theme.dim(`(exit code ${parsed.exitCode})`));
+              }
+            }
+          } catch (err) {
+            emit(renderErrorCard(`Shell command failed: ${err instanceof Error ? err.message : String(err)}`, theme));
+          }
+        }
+        hr(); reprompt(); return;
+      }
+
       // ── Agent turn ───────────────────────────────────────────────────
       if (sm.state !== "idle") {
         sm.enqueue(trimmed);
@@ -1766,8 +2109,17 @@ export async function startRepl(config: ReplConfig): Promise<void> {
         return;
       }
 
+      // Expand @file / @dir mentions within workspace boundaries
+      const mentionRes = expandFileMentions(trimmed, workspaceGuard);
+      for (const att of mentionRes.attachments) {
+        emit(renderSystemNotice(`Attached ${att.path} (${att.lines} lines)`, theme));
+      }
+      for (const w of mentionRes.warnings) {
+        emit(renderSystemNotice(w, theme));
+      }
+
       // Execute user:prompt hook before starting the turn
-      let promptToSend = trimmed;
+      let promptToSend = mentionRes.expandedPrompt;
       try {
         const promptHook = await hookRuntime.execute("user:prompt", { prompt: trimmed });
         if (promptHook) {
@@ -1808,7 +2160,7 @@ export async function startRepl(config: ReplConfig): Promise<void> {
             hr(); reprompt(); return;
           }
           if (promptHook.systemMessages.length > 0) {
-            promptToSend = `${trimmed}\n\n[Hook context]\n${promptHook.systemMessages.join("\n")}`;
+            promptToSend = `${promptToSend}\n\n[Hook context]\n${promptHook.systemMessages.join("\n")}`;
           }
         }
       } catch {
@@ -1850,6 +2202,11 @@ export async function startRepl(config: ReplConfig): Promise<void> {
       const runTurn = async (): Promise<void> => {
         try {
           sm.send("running");
+          const retryCount = config.retries ?? 2;
+          const retryPolicy =
+            providerKind !== "scripted" && retryCount > 0
+              ? { ...DEFAULT_RETRY_POLICY, maxAttempts: retryCount + 1 }
+              : undefined;
           const loop = new AgentLoop(config.provider, toolRuntime, journal, {
             maxTurns: config.maxTurns ?? 10,
             signal: turnController.signal,
@@ -1858,6 +2215,8 @@ export async function startRepl(config: ReplConfig): Promise<void> {
             compaction,
             hookRuntime,
             streamingBus,
+            parallelReadOnlyTools: !config.noParallelTools,
+            ...(retryPolicy ? { retryPolicy } : {}),
             onProviderResponse: ({ turnIndex, message, durationMs }) => {
               const usage = message.role === "assistant" ? message.usage : undefined;
               telemetry.recordApiRequest(durationMs, usage?.inputTokens, usage?.outputTokens, modelName);
@@ -1906,12 +2265,22 @@ export async function startRepl(config: ReplConfig): Promise<void> {
               activeToolSpans.set(toolCallId, spanId);
 
               const rawFilePath = typeof args.filePath === "string" ? args.filePath : "";
-              if ((toolName === "write" || toolName === "edit") && rawFilePath) {
+              if (
+                (toolName === "write" ||
+                  toolName === "edit" ||
+                  toolName === "multi_edit" ||
+                  toolName === "delete_file") &&
+                rawFilePath
+              ) {
                 const resolvedTarget = resolve(workspaceRoot, rawFilePath);
                 const snap = checkpointMgr.snapshotFile(resolvedTarget);
                 if (snap) preEditSnapshots.set(toolCallId, snap);
               }
-              if (memoryStore && rawFilePath && (toolName === "read" || toolName === "edit" || toolName === "write")) {
+              if (
+                memoryStore &&
+                rawFilePath &&
+                (toolName === "read" || toolName === "edit" || toolName === "multi_edit" || toolName === "write")
+              ) {
                 const matchedRules = memoryStore.getRulesForFile(rawFilePath);
                 for (const rule of matchedRules) {
                   if (!seenRuleSources.has(rule.source)) {
@@ -1935,7 +2304,14 @@ export async function startRepl(config: ReplConfig): Promise<void> {
 
               const snap = preEditSnapshots.get(toolCallId);
               preEditSnapshots.delete(toolCallId);
-              if ((toolName === "write" || toolName === "edit") && !isError && snap) {
+              if (
+                (toolName === "write" ||
+                  toolName === "edit" ||
+                  toolName === "multi_edit" ||
+                  toolName === "delete_file") &&
+                !isError &&
+                snap
+              ) {
                 const desc = typeof args.filePath === "string" ? args.filePath : "file edit";
                 const cp = checkpointMgr.createFromFileEdit([snap.path], messageHistory.length, desc, [snap]);
                 if (cp) {
@@ -1948,6 +2324,24 @@ export async function startRepl(config: ReplConfig): Promise<void> {
                     conversationIndex: messageHistory.length,
                     timestamp: Date.now(),
                   });
+                }
+                if (
+                  (toolName === "edit" || toolName === "multi_edit" || toolName === "write") &&
+                  snap.encoding !== "base64" &&
+                  existsSync(snap.path)
+                ) {
+                  try {
+                    const buf = readFileSync(snap.path);
+                    if (!isBinary(buf)) {
+                      const oldText = snap.existed === false ? "" : snap.content;
+                      const diffText = computeUnifiedDiff(oldText, buf.toString("utf-8"), desc);
+                      if (diffText) {
+                        emit(renderUnifiedDiff(diffText, theme, 25));
+                      }
+                    }
+                  } catch {
+                    // Non-fatal diff preview error
+                  }
                 }
               }
             },
@@ -1995,6 +2389,7 @@ export async function startRepl(config: ReplConfig): Promise<void> {
 
           messageHistory = result.messages;
           updateContextPct();
+          saveCurrentSession();
           statusState.durationMs = Date.now() - statusState.turnStart;
           statusState.currentTool = null;
           statusState.turnStart = 0;
@@ -2106,6 +2501,9 @@ export async function startRepl(config: ReplConfig): Promise<void> {
         } catch { /* non-fatal */ }
         try {
           await hookRuntime.execute("session:end");
+        } catch { /* non-fatal */ }
+        try {
+          saveCurrentSession();
         } catch { /* non-fatal */ }
         try {
           usageTracker.saveSession();

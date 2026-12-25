@@ -83,12 +83,32 @@ export class UsageTracker {
     this.sessionId = `session-${Date.now()}`;
   }
 
+  /** Get active model name. */
+  getModel(): string {
+    return this.model;
+  }
+
+  /** Get active provider name. */
+  getProvider(): string {
+    return this.provider;
+  }
+
+  /** Switch active model (and optionally provider) mid-session without retroactively re-pricing prior turns. */
+  setModel(model: string, provider?: string): void {
+    const trimmed = model.trim();
+    if (!trimmed) throw new Error("Model name must be non-empty");
+    this.model = trimmed;
+    if (provider !== undefined && provider.trim()) {
+      this.provider = provider.trim();
+    }
+  }
+
   /** Get current price for this tracker's model. */
   getPrice(): ModelPrice {
     return lookupPrice(this.priceTable, this.provider, this.model);
   }
 
-  /** Record token usage from an API response. */
+  /** Record token usage from an API response using incremental cost calculation. */
   recordTokens(tokens: TokenUsage): void {
     if (!this.enabled) return;
 
@@ -97,9 +117,12 @@ export class UsageTracker {
     this.sessionTokens.output_tokens += tokens.output_tokens;
     this.sessionTokens.reasoning_tokens += tokens.reasoning_tokens;
 
-    // Recalculate cost
-    const price = this.getPrice();
-    this.sessionCost = calculateCost(this.sessionTokens, price);
+    const deltaCost = calculateCost(tokens, this.getPrice());
+    this.sessionCost.input_cost += deltaCost.input_cost;
+    this.sessionCost.cached_cost += deltaCost.cached_cost;
+    this.sessionCost.output_cost += deltaCost.output_cost;
+    this.sessionCost.reasoning_cost += deltaCost.reasoning_cost;
+    this.sessionCost.total_cost += deltaCost.total_cost;
   }
 
   /** Get current session tokens. */

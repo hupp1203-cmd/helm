@@ -517,5 +517,34 @@ describe("EvalRunner", () => {
       expect(suiteResult.failedCases).toBe(0);
       expect(suiteResult.summary).toContain("Cases: 2/2 passed");
     });
+
+    it("supports tool:count, turns:max, cost:max assertions and bounded concurrency", async () => {
+      const sampleEvents = [
+        { type: "run:start", runId: "r1", timestamp: 1 },
+        { type: "turn:start", runId: "r1", turnIndex: 0, timestamp: 2 },
+        { type: "tool:call", runId: "r1", turnIndex: 0, toolName: "echo", args: {}, timestamp: 3 },
+        { type: "tool:call", runId: "r1", turnIndex: 0, toolName: "echo", args: {}, timestamp: 4 },
+        { type: "usage:record", runId: "r1", turnIndex: 0, inputTokens: 100, outputTokens: 50, costUsd: 0.02, timestamp: 5 },
+        { type: "turn:start", runId: "r1", turnIndex: 1, timestamp: 6 },
+        { type: "run:end", runId: "r1", exitCode: 0, timestamp: 7 },
+      ] as Parameters<typeof evaluateAssertion>[1];
+
+      expect(evaluateAssertion({ type: "tool:count", toolName: "echo", equals: 2 }, sampleEvents, []).pass).toBe(true);
+      expect(evaluateAssertion({ type: "tool:count", toolName: "echo", min: 3 }, sampleEvents, []).pass).toBe(false);
+      expect(evaluateAssertion({ type: "tool:count", max: 2 }, sampleEvents, []).pass).toBe(true);
+      expect(evaluateAssertion({ type: "turns:max", maxTurns: 2 }, sampleEvents, []).pass).toBe(true);
+      expect(evaluateAssertion({ type: "turns:max", maxTurns: 1 }, sampleEvents, []).pass).toBe(false);
+      expect(evaluateAssertion({ type: "cost:max", maxUsd: 0.05 }, sampleEvents, []).pass).toBe(true);
+      expect(evaluateAssertion({ type: "cost:max", maxUsd: 0.01 }, sampleEvents, []).pass).toBe(false);
+
+      const cases: EvalCase[] = ["first", "second", "third", "fourth"].map((name) => ({
+        name,
+        script: [{ role: "assistant", content: name }],
+        assertions: [{ type: "final:answer", matches: name }, { type: "turns:max", maxTurns: 1 }],
+      }));
+      const parallelResult = await runner.runSuite(cases, { concurrency: 3 });
+      expect(parallelResult.passedCases).toBe(4);
+      expect(parallelResult.cases.map((c) => c.caseName)).toEqual(["first", "second", "third", "fourth"]);
+    });
   });
 });

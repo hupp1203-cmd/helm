@@ -34,4 +34,18 @@ describe("lookupPrice", () => {
     const price = lookupPrice(DEFAULT_PRICES, "no-provider", "no-model");
     expect(price.input).toBe(0.14);
   });
+
+  it("returns zero cost for ollama and scripted and includes groq defaults", () => {
+    expect(lookupPrice(DEFAULT_PRICES, "ollama", "any-local-model")).toEqual({
+      input: 0,
+      cached: 0,
+      output: 0,
+    });
+    expect(lookupPrice(DEFAULT_PRICES, "scripted", "scripted")).toEqual({
+      input: 0,
+      cached: 0,
+      output: 0,
+    });
+    expect(lookupPrice(DEFAULT_PRICES, "groq", "llama-3.3-70b-versatile").input).toBe(0.59);
+  });
 });

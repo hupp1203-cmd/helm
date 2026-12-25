@@ -689,3 +689,271 @@ describe("CLI M4 subcommands and flags", () => {
     expect(goodbyeMatches.length).toBe(1);
   });
 });
+
+// ── Feature Expansion: ask, sessions, doctor, init, timeline, REPL ───
+
+describe("CLI feature expansion subcommands and REPL upgrades", () => {
+  it("supports helm ask / -p / --print (text, json, stream-json, stdin, tool call, continue, permission denied)", async () => {
+    const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = mkdtempSync(join(tmpdir(), "helm-ask-test-"));
+    const sessionsDir = join(dir, "sessions");
+    try {
+      const sampleFile = join(dir, "hello.txt");
+      writeFileSync(sampleFile, "line1\nline2\nline3\nline4\n", "utf-8");
+
+      const simpleScript = join(dir, "simple.jsonl");
+      writeFileSync(
+        simpleScript,
+        JSON.stringify({ role: "assistant", content: "All done!" }) + "\n",
+        "utf-8",
+      );
+
+      // Text output via helm ask
+      const textRes = spawnSync(
+        "node",
+        [bin, "ask", "Say done", "--provider=scripted", `--script=${simpleScript}`, `--workspace=${dir}`, `--sessions-dir=${sessionsDir}`],
+        { encoding: "utf-8", timeout: 10000 },
+      );
+      expect(textRes.status).toBe(0);
+      expect(textRes.stdout.trim()).toBe("All done!");
+
+      // JSON output via -p + piped stdin
+      const jsonRes = spawnSync(
+        "node",
+        [bin, "-p", "Check stdin", "--json", "--provider=scripted", `--script=${simpleScript}`, `--workspace=${dir}`, `--sessions-dir=${sessionsDir}`],
+        { input: "piped context here\n", encoding: "utf-8", timeout: 10000 },
+      );
+      expect(jsonRes.status).toBe(0);
+      const jsonPayload = JSON.parse(jsonRes.stdout) as {
+        sessionId: string;
+        response: string;
+        turns: number;
+        permissionDenied: boolean;
+      };
+      expect(jsonPayload.response).toBe("All done!");
+      expect(jsonPayload.turns).toBe(1);
+      expect(jsonPayload.permissionDenied).toBe(false);
+
+      // Stream-JSON output via --print + tool call (read auto-allowed)
+      const readScript = join(dir, "read.jsonl");
+      writeFileSync(
+        readScript,
+        [
+          JSON.stringify({
+            role: "assistant",
+            content: "",
+            toolCalls: [{ id: "tc1", name: "read", args: { filePath: "hello.txt" } }],
+          }),
+          JSON.stringify({ role: "assistant", content: "Read complete." }),
+        ].join("\n") + "\n",
+        "utf-8",
+      );
+      const streamRes = spawnSync(
+        "node",
+        [bin, "--print=Read file", "--output-format=stream-json", "--provider=scripted", `--script=${readScript}`, `--workspace=${dir}`, `--sessions-dir=${sessionsDir}`],
+        { encoding: "utf-8", timeout: 10000 },
+      );
+      expect(streamRes.status).toBe(0);
+      const streamLines = streamRes.stdout.trim().split("\n").map((l) => JSON.parse(l) as { type: string; sessionId?: string; response?: string; toolCalls?: string[] });
+      expect(streamLines.some((e) => e.type === "tool:call")).toBe(true);
+      const finalEvent = streamLines[streamLines.length - 1]!;
+      expect(finalEvent.type).toBe("ask:result");
+      expect(finalEvent.response).toBe("Read complete.");
+      expect(finalEvent.toolCalls).toContain("read");
+
+      // Continue latest session
+      const contRes = spawnSync(
+        "node",
+        [bin, "ask", "Follow up", "--continue", "--json", "--provider=scripted", `--script=${simpleScript}`, `--workspace=${dir}`, `--sessions-dir=${sessionsDir}`],
+        { encoding: "utf-8", timeout: 10000 },
+      );
+      expect(contRes.status).toBe(0);
+      const contJson = JSON.parse(contRes.stdout) as { sessionId: string };
+      expect(contJson.sessionId).toBe(finalEvent.sessionId);
+
+      // Denied mutating tool returns exit code 2 by default in headless mode
+      const denyScript = join(dir, "deny.jsonl");
+      writeFileSync(
+        denyScript,
+        [
+          JSON.stringify({
+            role: "assistant",
+            content: "",
+            toolCalls: [{ id: "tc2", name: "write", args: { filePath: "x.txt", content: "blocked" } }],
+          }),
+          JSON.stringify({ role: "assistant", content: "Done." }),
+        ].join("\n") + "\n",
+        "utf-8",
+      );
+      const denyRes = spawnSync(
+        "node",
+        [bin, "ask", "Try write", "--provider=scripted", `--script=${denyScript}`, `--workspace=${dir}`, `--sessions-dir=${sessionsDir}`],
+        { encoding: "utf-8", timeout: 10000 },
+      );
+      expect(denyRes.status).toBe(2);
+
+      // Sessions subcommands: list, show, export (md & json), delete
+      const listRes = spawnSync("node", [bin, "sessions", "list", `--sessions-dir=${sessionsDir}`, "--json"], {
+        encoding: "utf-8",
+        timeout: 10000,
+      });
+      expect(listRes.status).toBe(0);
+      const list = JSON.parse(listRes.stdout) as Array<{ id: string }>;
+      expect(list.length).toBeGreaterThanOrEqual(2);
+
+      const targetId = list[0]!.id;
+      const showRes = spawnSync("node", [bin, "sessions", "show", targetId, `--sessions-dir=${sessionsDir}`], {
+        encoding: "utf-8",
+        timeout: 10000,
+      });
+      expect(showRes.status).toBe(0);
+      expect(showRes.stdout).toContain(targetId);
+
+      const exportJsonRes = spawnSync(
+        "node",
+        [bin, "sessions", "export", targetId, "--format=json", `--sessions-dir=${sessionsDir}`],
+        { encoding: "utf-8", timeout: 10000 },
+      );
+      expect(exportJsonRes.status).toBe(0);
+      expect(JSON.parse(exportJsonRes.stdout).id).toBe(targetId);
+
+      const delRes = spawnSync("node", [bin, "sessions", "delete", targetId, `--sessions-dir=${sessionsDir}`], {
+        encoding: "utf-8",
+        timeout: 10000,
+      });
+      expect(delRes.status).toBe(0);
+      expect(delRes.stdout).toContain("Deleted session");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports helm doctor --json and helm init", async () => {
+    const { mkdtempSync, existsSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = mkdtempSync(join(tmpdir(), "helm-init-doctor-"));
+    try {
+      const docRes = spawnSync("node", [bin, "doctor", "--json", `--workspace=${dir}`, `--sessions-dir=${join(dir, "sessions")}`], {
+        encoding: "utf-8",
+        timeout: 10000,
+      });
+      expect(docRes.status).toBe(0);
+      const report = JSON.parse(docRes.stdout) as {
+        node: { ok: boolean };
+        providers: { ollama: { configured: boolean } };
+        workspace: { path: string };
+      };
+      expect(report.node.ok).toBe(true);
+      expect(report.providers.ollama.configured).toBe(true);
+      expect(report.workspace.path).toBe(dir);
+
+      const init1 = spawnSync("node", [bin, "init", `--workspace=${dir}`], {
+        encoding: "utf-8",
+        timeout: 10000,
+      });
+      expect(init1.status).toBe(0);
+      expect(existsSync(join(dir, ".helm", "settings.json"))).toBe(true);
+      expect(existsSync(join(dir, ".helm", "memory", "project.md"))).toBe(true);
+
+      writeFileSync(join(dir, ".helm", "settings.json"), '{"custom":true}\n', "utf-8");
+      const init2 = spawnSync("node", [bin, "init", `--workspace=${dir}`], {
+        encoding: "utf-8",
+        timeout: 10000,
+      });
+      expect(init2.status).toBe(0);
+      expect(init2.stdout).toContain("Skipped");
+      expect(readFileSync(join(dir, ".helm", "settings.json"), "utf-8")).toContain('"custom":true');
+
+      const init3 = spawnSync("node", [bin, "init", "--force", `--workspace=${dir}`], {
+        encoding: "utf-8",
+        timeout: 10000,
+      });
+      expect(init3.status).toBe(0);
+      expect(readFileSync(join(dir, ".helm", "settings.json"), "utf-8")).toContain("deepseek");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports helm replay --timeline --run-id and helm eval --concurrency=2", async () => {
+    const { writeFileSync, rmSync } = await import("node:fs");
+    const runId = "replay-timeline-test";
+    const runRes = runCli([tools, script, perms, runId]);
+    expect(runRes.status).toBe(0);
+
+    const tlRes = spawnSync("node", [bin, "replay", `/tmp/helm-${runId}.jsonl`, "--timeline", `--run-id=${runId}`], {
+      encoding: "utf-8",
+      timeout: 10000,
+    });
+    expect(tlRes.status).toBe(0);
+    expect(tlRes.stdout).toContain("run:start");
+    expect(tlRes.stdout).toContain("Summary:");
+
+    const suitePath = "/tmp/helm-eval-concurrency-test.json";
+    try {
+      writeFileSync(
+        suitePath,
+        JSON.stringify([
+          { name: "c1", script: [{ role: "assistant", content: "one" }], assertions: [{ type: "final:answer", contains: "one" }] },
+          { name: "c2", script: [{ role: "assistant", content: "two" }], assertions: [{ type: "final:answer", contains: "two" }] },
+        ]),
+      );
+      const evalRes = spawnSync("node", [bin, "eval", suitePath, "--json", "--concurrency=2"], {
+        encoding: "utf-8",
+        timeout: 10000,
+      });
+      expect(evalRes.status).toBe(0);
+      const parsed = JSON.parse(evalRes.stdout) as { passedCases: number; cases: Array<{ caseName: string }> };
+      expect(parsed.passedCases).toBe(2);
+      expect(parsed.cases.map((r) => r.caseName)).toEqual(["c1", "c2"]);
+    } finally {
+      rmSync(suitePath, { force: true });
+    }
+  });
+
+  it("supports REPL /model, /context, /tasks, /diff, /sessions, /export, /init, !shell, and @file mentions", async () => {
+    const { mkdtempSync, writeFileSync, existsSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = mkdtempSync(join(tmpdir(), "helm-repl-expand-"));
+    const sessionsDir = join(dir, "sessions");
+    try {
+      writeFileSync(join(dir, "note.txt"), "alpha\nbeta\ngamma\ndelta\n", "utf-8");
+      const input = [
+        "/model custom-model-x",
+        "/model",
+        "/context",
+        "/tasks",
+        "/diff",
+        "/sessions",
+        "/init",
+        "!echo helm-shell-ok",
+        "Summarize @note.txt:1-3",
+        "/export exported.md",
+        "/exit",
+      ].join("\n") + "\n";
+
+      const res = spawnSync(
+        "node",
+        [bin, "repl", "--provider=scripted", `--workspace=${dir}`, `--sessions-dir=${sessionsDir}`, `--checkpoint-dir=${join(dir, "cp")}`],
+        { input, encoding: "utf-8", timeout: 15000 },
+      );
+      expect(res.status).toBe(0);
+      expect(res.stdout).toContain("Model switched to: custom-model-x");
+      expect(res.stdout).toContain("Provider: scripted, Model: custom-model-x");
+      expect(res.stdout).toContain("Context Budget");
+      expect(res.stdout).toContain("No tasks tracked.");
+      expect(res.stdout).toContain("No saved sessions.");
+      expect(res.stdout).toContain("helm-shell-ok");
+      expect(res.stdout).toContain("Attached note.txt (3 lines)");
+      expect(existsSync(join(dir, ".helm", "settings.json"))).toBe(true);
+      expect(existsSync(join(dir, "exported.md"))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+

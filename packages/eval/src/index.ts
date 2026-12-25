@@ -21,6 +21,9 @@ export type EvalAssertion =
   | { type: "event:exists"; eventType: string }
   | { type: "event:order"; eventTypes: string[] }
   | { type: "tool:called"; toolName: string; args?: Record<string, unknown> }
+  | { type: "tool:count"; toolName?: string; min?: number; max?: number; equals?: number }
+  | { type: "turns:max"; maxTurns: number }
+  | { type: "cost:max"; maxUsd: number }
   | { type: "final:answer"; contains?: string; matches?: string }
   | { type: "error:category"; errorCategory: string }
   | { type: "no:error" };
@@ -210,6 +213,70 @@ export function evaluateAssertion(
       };
     }
 
+    case "tool:count": {
+      const count = events.filter(
+        (e) =>
+          e.type === "tool:call" &&
+          (assertion.toolName === undefined || e.toolName === assertion.toolName),
+      ).length;
+      const failsEquals = assertion.equals !== undefined && count !== assertion.equals;
+      const failsMin = assertion.min !== undefined && count < assertion.min;
+      const failsMax = assertion.max !== undefined && count > assertion.max;
+      const pass = !failsEquals && !failsMin && !failsMax;
+      const label = assertion.toolName ? `tool "${assertion.toolName}"` : "tools";
+      let message: string | undefined;
+      if (failsEquals) {
+        message = `expected ${label} count === ${assertion.equals}, got ${count}`;
+      } else if (failsMin) {
+        message = `expected ${label} count >= ${assertion.min}, got ${count}`;
+      } else if (failsMax) {
+        message = `expected ${label} count <= ${assertion.max}, got ${count}`;
+      }
+      return {
+        assertion,
+        pass,
+        actual: count,
+        expected: {
+          ...(assertion.toolName !== undefined ? { toolName: assertion.toolName } : {}),
+          ...(assertion.equals !== undefined ? { equals: assertion.equals } : {}),
+          ...(assertion.min !== undefined ? { min: assertion.min } : {}),
+          ...(assertion.max !== undefined ? { max: assertion.max } : {}),
+        },
+        message,
+      };
+    }
+
+    case "turns:max": {
+      const turns = events.filter((e) => e.type === "turn:start").length;
+      const pass = turns <= assertion.maxTurns;
+      return {
+        assertion,
+        pass,
+        actual: turns,
+        expected: assertion.maxTurns,
+        message: pass ? undefined : `expected at most ${assertion.maxTurns} turn(s), got ${turns}`,
+      };
+    }
+
+    case "cost:max": {
+      let totalCost = 0;
+      for (const e of events) {
+        if (e.type === "usage:record" && e.costUsd !== undefined) {
+          totalCost += e.costUsd;
+        }
+      }
+      const pass = totalCost <= assertion.maxUsd;
+      return {
+        assertion,
+        pass,
+        actual: totalCost,
+        expected: assertion.maxUsd,
+        message: pass
+          ? undefined
+          : `expected total cost <= $${assertion.maxUsd.toFixed(6)}, got $${totalCost.toFixed(6)}`,
+      };
+    }
+
     case "final:answer": {
       const lastAssistant = [...capturedMessages]
         .reverse()
@@ -369,28 +436,43 @@ export class EvalRunner {
     }
   }
 
-  async runSuite(cases: EvalCase[]): Promise<EvalSuiteResult> {
-    const caseResults: EvalCaseResult[] = [];
-    for (const evalCase of cases) {
-      try {
-        caseResults.push(await this.runCase(evalCase));
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        caseResults.push({
-          caseName: evalCase.name,
-          pass: false,
-          results: [
-            {
-              assertion: { type: "no:error" },
-              pass: false,
-              actual: message,
-              expected: "case runs without throwing",
-              message: `case setup/execution failed: ${message}`,
-            },
-          ],
-        });
+  async runSuite(
+    cases: EvalCase[],
+    options: { concurrency?: number } = {},
+  ): Promise<EvalSuiteResult> {
+    const requested = options.concurrency ?? 1;
+    const concurrency = Math.max(1, Math.min(cases.length || 1, Number.isInteger(requested) ? requested : 1));
+    const caseResults: EvalCaseResult[] = new Array(cases.length);
+
+    let nextIndex = 0;
+    const worker = async (): Promise<void> => {
+      while (true) {
+        const idx = nextIndex++;
+        if (idx >= cases.length) return;
+        const evalCase = cases[idx]!;
+        try {
+          caseResults[idx] = await this.runCase(evalCase);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          caseResults[idx] = {
+            caseName: evalCase.name,
+            pass: false,
+            results: [
+              {
+                assertion: { type: "no:error" },
+                pass: false,
+                actual: message,
+                expected: "case runs without throwing",
+                message: `case setup/execution failed: ${message}`,
+              },
+            ],
+          };
+        }
       }
-    }
+    };
+
+    const workers = Array.from({ length: concurrency }, () => worker());
+    await Promise.all(workers);
 
     const passedCases = caseResults.filter((c) => c.pass).length;
     const failedCases = caseResults.filter((c) => !c.pass).length;

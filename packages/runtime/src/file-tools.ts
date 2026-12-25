@@ -834,6 +834,203 @@ export function createGrepTool(opts: FileToolOptions): Tool {
   };
 }
 
+// ── Multi-edit (atomic batch edit) ────────────────────────────────────────
+
+export function createMultiEditTool(opts: FileToolOptions): Tool {
+  return {
+    name: "multi_edit",
+    description:
+      "Apply multiple exact string replacements to a single file atomically. If any edit fails, the file is left unchanged.",
+    riskLevel: RiskLevel.HIGH,
+    parameters: {
+      type: "object",
+      properties: {
+        filePath: { type: "string", description: "Path to the file to edit" },
+        edits: {
+          type: "array",
+          description: "Ordered list of edits to apply in memory before writing once",
+          items: {
+            type: "object",
+            properties: {
+              oldString: { type: "string", description: "Exact text to replace" },
+              newString: { type: "string", description: "Replacement text" },
+              replaceAll: {
+                type: "boolean",
+                description: "Replace all occurrences (default: false; requires unique match)",
+              },
+            },
+            required: ["oldString", "newString"],
+          },
+        },
+      },
+      required: ["filePath", "edits"],
+    },
+    async execute(args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
+      throwIfAborted(signal);
+      const rawPath = String(args.filePath ?? "");
+      if (!rawPath) return "Error: filePath is required";
+      if (!Array.isArray(args.edits) || args.edits.length === 0) {
+        return "Error: edits must be a non-empty array";
+      }
+
+      let resolved: string;
+      try {
+        resolved = opts.guard.validate(rawPath);
+      } catch (err) {
+        return `Error: ${err instanceof Error ? err.message : String(err)}`;
+      }
+
+      let content: string;
+      try {
+        const stat = fs.statSync(resolved);
+        if (!stat.isFile()) {
+          return `Error: "${rawPath}" is not a file`;
+        }
+        if (stat.size > MAX_READ_BYTES) {
+          return `Error: "${rawPath}" is too large (${stat.size} bytes, max ${MAX_READ_BYTES} bytes)`;
+        }
+        if (isBinary(resolved)) {
+          return `Error: "${rawPath}" appears to be a binary file and cannot be edited`;
+        }
+        content = fs.readFileSync(resolved, "utf-8");
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ENOENT") {
+          return `Error: file not found: "${rawPath}"`;
+        }
+        return `Error: ${err instanceof Error ? err.message : String(err)}`;
+      }
+
+      let next = content;
+      let totalReplacements = 0;
+
+      for (let i = 0; i < args.edits.length; i++) {
+        throwIfAborted(signal);
+        const rawEdit = args.edits[i];
+        if (!rawEdit || typeof rawEdit !== "object" || Array.isArray(rawEdit)) {
+          return `Error: edit[${i}] must be an object`;
+        }
+        const edit = rawEdit as Record<string, unknown>;
+        if (typeof edit.oldString !== "string" || edit.oldString.length === 0) {
+          return `Error: edit[${i}].oldString must be a non-empty string`;
+        }
+        if (typeof edit.newString !== "string") {
+          return `Error: edit[${i}].newString must be a string`;
+        }
+        const replaceAll = edit.replaceAll === true;
+        const firstIdx = next.indexOf(edit.oldString);
+        if (firstIdx === -1) {
+          return `Error: edit[${i}] oldString not found in "${rawPath}" (no changes written)`;
+        }
+        if (replaceAll) {
+          const parts = next.split(edit.oldString);
+          totalReplacements += parts.length - 1;
+          next = parts.join(edit.newString);
+        } else {
+          const secondIdx = next.indexOf(edit.oldString, firstIdx + edit.oldString.length);
+          if (secondIdx !== -1) {
+            return `Error: edit[${i}] oldString matches multiple locations in "${rawPath}"; pass replaceAll: true or provide more context (no changes written)`;
+          }
+          totalReplacements += 1;
+          next =
+            next.slice(0, firstIdx) +
+            edit.newString +
+            next.slice(firstIdx + edit.oldString.length);
+        }
+      }
+
+      const tmpPath = `${resolved}.helm-tmp.${process.pid}.${Date.now()}`;
+      try {
+        const mode = fs.statSync(resolved).mode;
+        fs.writeFileSync(tmpPath, next, { encoding: "utf-8", mode });
+        fs.renameSync(tmpPath, resolved);
+      } catch (err) {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore cleanup failure
+        }
+        return `Error: failed to write "${rawPath}": ${err instanceof Error ? err.message : String(err)}`;
+      }
+
+      return JSON.stringify({
+        path: rawPath,
+        editsApplied: args.edits.length,
+        totalReplacements,
+      });
+    },
+  };
+}
+
+// ── Delete file / directory ───────────────────────────────────────────────
+
+export function createDeleteFileTool(opts: FileToolOptions): Tool {
+  return {
+    name: "delete_file",
+    description:
+      "Delete a file, symlink, or directory within the workspace. Refuses to delete workspace root or non-empty directories unless recursive is true.",
+    riskLevel: RiskLevel.HIGH,
+    parameters: {
+      type: "object",
+      properties: {
+        filePath: { type: "string", description: "Path to delete" },
+        recursive: {
+          type: "boolean",
+          description: "Allow deleting non-empty directories (default: false)",
+        },
+      },
+      required: ["filePath"],
+    },
+    async execute(args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
+      throwIfAborted(signal);
+      const rawPath = String(args.filePath ?? "");
+      if (!rawPath) return "Error: filePath is required";
+      const recursive = args.recursive === true;
+
+      let resolved: string;
+      try {
+        resolved = opts.guard.validate(rawPath);
+      } catch (err) {
+        return `Error: ${err instanceof Error ? err.message : String(err)}`;
+      }
+
+      if (path.resolve(resolved) === opts.guard.root) {
+        return "Error: refusing to delete workspace root";
+      }
+
+      let lstat: fs.Stats;
+      try {
+        lstat = fs.lstatSync(resolved);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ENOENT") {
+          return `Error: file not found: "${rawPath}"`;
+        }
+        return `Error: ${err instanceof Error ? err.message : String(err)}`;
+      }
+
+      try {
+        if (lstat.isSymbolicLink()) {
+          fs.unlinkSync(resolved);
+          return JSON.stringify({ path: rawPath, deleted: true, type: "symlink" });
+        }
+        if (lstat.isDirectory()) {
+          const entries = fs.readdirSync(resolved);
+          if (entries.length > 0 && !recursive) {
+            return `Error: directory "${rawPath}" is not empty; pass recursive: true to delete it`;
+          }
+          fs.rmSync(resolved, { recursive, force: false });
+          return JSON.stringify({ path: rawPath, deleted: true, type: "directory" });
+        }
+        fs.unlinkSync(resolved);
+        return JSON.stringify({ path: rawPath, deleted: true, type: "file" });
+      } catch (err) {
+        return `Error: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    },
+  };
+}
+
 // ── Registration helper ───────────────────────────────────────────────────
 
 export function registerFileTools(
@@ -846,6 +1043,8 @@ export function registerFileTools(
   toolRuntime.register(createReadTool(opts));
   toolRuntime.register(createWriteTool(opts));
   toolRuntime.register(createEditTool(opts));
+  toolRuntime.register(createMultiEditTool(opts));
+  toolRuntime.register(createDeleteFileTool(opts));
   toolRuntime.register(createLsTool(opts));
   toolRuntime.register(createGlobTool(opts));
   toolRuntime.register(createGrepTool(opts));
@@ -862,4 +1061,6 @@ export const FILE_TOOL_RISK_LEVELS: Record<string, RiskLevel> = {
   grep: RiskLevel.LOW,
   write: RiskLevel.HIGH,
   edit: RiskLevel.HIGH,
+  multi_edit: RiskLevel.HIGH,
+  delete_file: RiskLevel.HIGH,
 };

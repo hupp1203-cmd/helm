@@ -20,6 +20,8 @@ export interface OpenAICompatibleProviderOptions {
   maxRetries?: number;
   /** Request timeout in ms passed to the OpenAI SDK client. */
   timeout?: number;
+  /** Default HTTP headers passed to the OpenAI SDK client (e.g. OpenRouter headers). */
+  defaultHeaders?: Record<string, string>;
   /** Request token usage in SSE streams via stream_options.include_usage. Default: true. */
   includeUsage?: boolean;
   /**
@@ -356,6 +358,7 @@ export class OpenAICompatibleProvider implements Provider {
       baseURL: options.baseURL ?? DEFAULT_BASE_URL,
       maxRetries: options.maxRetries ?? 0,
       ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
+      ...(options.defaultHeaders ? { defaultHeaders: options.defaultHeaders } : {}),
     });
     this.model = options.model ?? DEFAULT_MODEL;
     this.maxTokens = options.maxTokens ?? DEFAULT_MAX_TOKENS;
@@ -363,6 +366,20 @@ export class OpenAICompatibleProvider implements Provider {
     this.includeUsage = options.includeUsage ?? true;
     this.onText = options.onText;
     this._streamingBus = options.streamingBus;
+  }
+
+  /** Get active model identifier. */
+  getModel(): string {
+    return this.model;
+  }
+
+  /** Switch active model identifier for subsequent requests. */
+  setModel(model: string): void {
+    const trimmed = model.trim();
+    if (!trimmed) {
+      throw new Error("Model name must be non-empty");
+    }
+    this.model = trimmed;
   }
 
   /** Set or replace the StreamingBus (used by REPL after construction). */

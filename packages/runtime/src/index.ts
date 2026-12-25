@@ -16,6 +16,8 @@ export {
   createReadTool,
   createWriteTool,
   createEditTool,
+  createMultiEditTool,
+  createDeleteFileTool,
   createLsTool,
   createGlobTool,
   createGrepTool,
@@ -23,6 +25,32 @@ export {
   FILE_TOOL_RISK_LEVELS,
 } from "./file-tools.js";
 export type { FileToolOptions, GrepMatch } from "./file-tools.js";
+export {
+  createGitStatusTool,
+  createGitDiffTool,
+  createGitLogTool,
+  registerGitTools,
+  GIT_TOOL_RISK_LEVELS,
+} from "./git-tools.js";
+export type { GitToolOptions } from "./git-tools.js";
+export {
+  TaskStore,
+  createTodoWriteTool,
+  createTodoReadTool,
+  registerTaskTools,
+  TASK_TOOL_RISK_LEVELS,
+} from "./task-tools.js";
+export type { TaskItem, TaskStatus, TaskPriority } from "./task-tools.js";
+export {
+  isBlockedUrl,
+  htmlToText,
+  createWebFetchTool,
+  registerWebFetchTool,
+  WEB_FETCH_TOOL_RISK_LEVEL,
+} from "./web-fetch-tool.js";
+export type { WebFetchToolOptions } from "./web-fetch-tool.js";
+export { FallbackProvider } from "./fallback-provider.js";
+export type { FallbackProviderOptions } from "./fallback-provider.js";
 export { BashSafety } from "./bash-safety.js";
 export type { BashSafetyResult } from "./bash-safety.js";
 export { createBashTool, registerBashTool, BASH_TOOL_RISK_LEVEL } from "./bash-tool.js";

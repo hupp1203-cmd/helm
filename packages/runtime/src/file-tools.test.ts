@@ -432,9 +432,12 @@ describe("registerFileTools", () => {
       expect(tr.has("read")).toBe(true);
       expect(tr.has("write")).toBe(true);
       expect(tr.has("edit")).toBe(true);
+      expect(tr.has("multi_edit")).toBe(true);
+      expect(tr.has("delete_file")).toBe(true);
       expect(tr.has("ls")).toBe(true);
       expect(tr.has("glob")).toBe(true);
-      expect(tr.list()).toHaveLength(6);
+      expect(tr.has("grep")).toBe(true);
+      expect(tr.list()).toHaveLength(8);
     } finally {
       cleanup(dir);
     }
@@ -645,6 +648,97 @@ describe("registerFileTools", () => {
       expect(litRes.matches[0].file).toBe(path.join("src", "lit.ts"));
     } finally {
       cleanup(dir);
+    }
+  });
+
+  it("multi_edit applies sequential edits atomically and rolls back on failure", async () => {
+    const { dir } = setupWorkspace();
+    try {
+      const target = path.join(dir, "code.ts");
+      fs.writeFileSync(target, "const a = 1;\nconst b = 2;\nconst dup = 1;\nconst dup = 1;\n", "utf-8");
+
+      const tr = new ToolRuntime();
+      registerFileTools(tr, dir);
+
+      // Fail on second edit -> first edit must NOT be written
+      const failRes = await tr.execute("multi_edit", {
+        filePath: "code.ts",
+        edits: [
+          { oldString: "const a = 1;", newString: "const a = 10;" },
+          { oldString: "missing line", newString: "nope" },
+        ],
+      });
+      expect(failRes).toContain("no changes written");
+      expect(fs.readFileSync(target, "utf-8")).toContain("const a = 1;");
+
+      // Ambiguous edit without replaceAll must fail atomically
+      const ambigRes = await tr.execute("multi_edit", {
+        filePath: "code.ts",
+        edits: [{ oldString: "const dup = 1;", newString: "const dup = 2;" }],
+      });
+      expect(ambigRes).toContain("multiple locations");
+
+      // Valid batch succeeds once atomically
+      const okRes = JSON.parse(
+        await tr.execute("multi_edit", {
+          filePath: "code.ts",
+          edits: [
+            { oldString: "const a = 1;", newString: "const a = 10;" },
+            { oldString: "const b = 2;", newString: "const b = 20;" },
+            { oldString: "const dup = 1;", newString: "const dup = 9;", replaceAll: true },
+          ],
+        }),
+      );
+      expect(okRes).toEqual({ path: "code.ts", editsApplied: 3, totalReplacements: 4 });
+      expect(fs.readFileSync(target, "utf-8")).toBe("const a = 10;\nconst b = 20;\nconst dup = 9;\nconst dup = 9;\n");
+    } finally {
+      cleanup(dir);
+    }
+  });
+
+  it("delete_file deletes files, symlinks safely, guards root and non-empty directories", async () => {
+    const { dir } = setupWorkspace();
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "helm-outside-"));
+    try {
+      const target = path.join(dir, "temp.txt");
+      const subDir = path.join(dir, "sub");
+      const nested = path.join(subDir, "inside.txt");
+      fs.writeFileSync(target, "bye", "utf-8");
+      fs.mkdirSync(subDir, { recursive: true });
+      fs.writeFileSync(nested, "keep", "utf-8");
+
+      const outsideFile = path.join(outsideDir, "secret.txt");
+      fs.writeFileSync(outsideFile, "untouched", "utf-8");
+      fs.symlinkSync(outsideFile, path.join(dir, "ext-link"));
+
+      const innerLinkTarget = path.join(dir, "target.txt");
+      fs.writeFileSync(innerLinkTarget, "keep target", "utf-8");
+      fs.symlinkSync(innerLinkTarget, path.join(dir, "in-link"));
+
+      const tr = new ToolRuntime();
+      registerFileTools(tr, dir);
+
+      // Refuses deleting workspace root
+      expect(await tr.execute("delete_file", { filePath: "." })).toContain("workspace root");
+      // Blocks symlink pointing outside workspace
+      expect(await tr.execute("delete_file", { filePath: "ext-link" })).toContain("Workspace escape blocked");
+      // Deletes in-workspace symlink without deleting target
+      const linkRes = JSON.parse(await tr.execute("delete_file", { filePath: "in-link" }));
+      expect(linkRes.type).toBe("symlink");
+      expect(fs.existsSync(innerLinkTarget)).toBe(true);
+      // Refuses non-empty dir without recursive: true
+      expect(await tr.execute("delete_file", { filePath: "sub" })).toContain("not empty");
+      // Deletes recursively when requested
+      const dirRes = JSON.parse(await tr.execute("delete_file", { filePath: "sub", recursive: true }));
+      expect(dirRes.type).toBe("directory");
+      expect(fs.existsSync(subDir)).toBe(false);
+      // Deletes regular file
+      const fileRes = JSON.parse(await tr.execute("delete_file", { filePath: "temp.txt" }));
+      expect(fileRes.type).toBe("file");
+      expect(fs.existsSync(target)).toBe(false);
+    } finally {
+      cleanup(dir);
+      cleanup(outsideDir);
     }
   });
 });

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { readFileSync, existsSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { readFileSync, existsSync, readdirSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -13,6 +14,7 @@ import {
 import type { Provider, Message } from "@helm/core";
 import {
   ScriptedProvider,
+  FallbackProvider,
   AgentLoop,
   ToolRuntime,
   PermissionRuntime,
@@ -20,12 +22,68 @@ import {
   CharTokenCounter,
   ContextBuilder,
   SubagentRuntime,
+  WorkspaceGuard,
+  DEFAULT_RETRY_POLICY,
   createSubagentTool,
+  registerFileTools,
+  registerBashTool,
+  registerGitTools,
+  registerTaskTools,
+  registerWebFetchTool,
+  type CompactionStrategy,
+  type MessageRecord,
 } from "@helm/runtime";
-import type { CompactionStrategy } from "@helm/runtime";
 import type { EvalCase } from "@helm/eval";
+import { UsageTracker } from "@helm/usage";
+import { MemoryStore } from "@helm/memory";
+import { PromptBuilder } from "@helm/prompt";
 import { VALID_THEME_PRESETS, type ThemePreset } from "../src/theme.js";
-import type { McpServerFlag } from "../src/repl.js";
+import type { McpServerFlag, ReplProviderKind } from "../src/repl.js";
+import { SessionStore } from "../src/session-store.js";
+import { expandFileMentions } from "../src/mentions.js";
+import { scaffoldWorkspace } from "../src/init.js";
+
+type PresetProviderKind = Exclude<ReplProviderKind, "scripted">;
+
+const VALID_PROVIDER_KINDS: readonly ReplProviderKind[] = [
+  "scripted",
+  "deepseek",
+  "openai",
+  "openrouter",
+  "ollama",
+  "groq",
+];
+
+const VALID_PRESET_KINDS: readonly PresetProviderKind[] = [
+  "deepseek",
+  "openai",
+  "openrouter",
+  "ollama",
+  "groq",
+];
+
+const READ_ONLY_BUILTINS = new Set<string>([
+  "read",
+  "ls",
+  "glob",
+  "grep",
+  "git_status",
+  "git_diff",
+  "git_log",
+  "todo_read",
+  "todo_write",
+]);
+
+const EXIT_PERMISSION_DENIED = 2;
+const EXIT_TIMEOUT = 124;
+
+function isProviderKind(s: string): s is ReplProviderKind {
+  return (VALID_PROVIDER_KINDS as readonly string[]).includes(s);
+}
+
+function isPresetKind(s: string): s is PresetProviderKind {
+  return (VALID_PRESET_KINDS as readonly string[]).includes(s);
+}
 
 interface ToolDef {
   name: string;
@@ -74,6 +132,68 @@ function loadJson<T>(path: string): T {
   return JSON.parse(readFileSync(fullPath, "utf-8")) as T;
 }
 
+function loadScriptMessages(scriptPath: string): Message[] {
+  const resolvedScript = resolve(scriptPath);
+  if (!existsSync(resolvedScript)) {
+    throw new Error(`File not found: ${resolvedScript}`);
+  }
+  const rawScript = readFileSync(resolvedScript, "utf-8").trim();
+  if (!rawScript) {
+    throw new Error(`Script file is empty: ${resolvedScript}`);
+  }
+  const scriptLines: ScriptLine[] = rawScript
+    .split(/\r?\n/)
+    .filter((l) => l.trim().length > 0)
+    .map((l) => JSON.parse(l) as ScriptLine);
+  return scriptLines.map(
+    (s) => ({ role: s.role, content: s.content, toolCalls: s.toolCalls }) as Message,
+  );
+}
+
+async function readStdin(idleTimeoutMs?: number): Promise<string> {
+  if (process.stdin.isTTY) return "";
+  return new Promise<string>((resolveStdin) => {
+    const chunks: Buffer[] = [];
+    let settled = false;
+    let sawData = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const finish = (value: string) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      process.stdin.off("data", onData);
+      process.stdin.off("end", onEnd);
+      process.stdin.off("error", onError);
+      process.stdin.pause();
+      resolveStdin(value);
+    };
+
+    const onData = (chunk: Buffer | string) => {
+      sawData = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+    };
+    const onEnd = () => finish(Buffer.concat(chunks).toString("utf-8").trim());
+    const onError = () => finish("");
+
+    process.stdin.on("data", onData);
+    process.stdin.once("end", onEnd);
+    process.stdin.once("error", onError);
+    process.stdin.resume();
+
+    if (idleTimeoutMs !== undefined) {
+      timer = setTimeout(() => {
+        if (!sawData) finish("");
+      }, idleTimeoutMs);
+      timer.unref?.();
+    }
+  });
+}
+
 function formatTime(): string {
   return new Date().toISOString().slice(11, 19);
 }
@@ -96,41 +216,60 @@ function printHelp(): void {
 
 Usage:
   helm [repl] [flags]                                   Start interactive REPL (default)
+  helm ask "<prompt>" [flags]                           Headless one-shot prompt execution
+  helm -p|--print "<prompt>" [flags]                    Alias for helm ask (also reads piped stdin)
+  helm sessions [list|show|delete|export] [flags]       Manage saved sessions
+  helm doctor [--json] [--workspace=<dir>]              Check environment, keys, and config health
+  helm init [--force] [--workspace=<dir>]               Scaffold .helm/settings.json and memory template
   helm run <tools.json> <script.jsonl> <perms.json> [runId] [flags]
   helm plugin <add <pkg> | list | remove <name>>        Manage installed plugins
-  helm replay <journal.jsonl> [--stats] [--json] [--filter=<type>]
-  helm eval <suite.json> [--json]                       Run an evaluation suite
+  helm replay <journal.jsonl> [--stats] [--timeline] [--json] [--filter=<type>] [--run-id=<id>]
+  helm eval <suite.json> [--json] [--concurrency=<n>]   Run an evaluation suite
 
 Global flags:
   -h, --help                                            Show this help message
   -v, --version                                         Show version number
 
-REPL flags:
-  --provider=<scripted|deepseek>                        Provider backend (default: scripted)
+Provider flags (REPL & ask):
+  --provider=<scripted|deepseek|openai|openrouter|ollama|groq>
+  --fallback-provider=<deepseek|openai|openrouter|ollama|groq>
+  --fallback-model=<name>                               Model override for fallback provider
   --model=<name>                                        Model identifier
-  --api-key=<key>                                       API key (or DEEPSEEK_API_KEY)
+  --api-key=<key>                                       API key (overrides provider env var)
   --base-url=<url>                                      Custom OpenAI-compatible base URL
+  --script=<script.jsonl>                               Script JSONL file for scripted ask mode
+  --retries=<n>                                         Retries on transient provider failures (default: 2)
+
+Session & tool flags (REPL & ask):
+  -c, --continue                                        Resume latest session for workspace
+  --resume=<id>                                         Resume specific session by ID or prefix
+  --sessions-dir=<dir>                                  Custom sessions directory
   --tools=<tools.json>                                  Custom tool definitions file
   --perms=<perms.json>                                  Permission rules file
   --workspace=<dir>                                     Workspace root directory
   --non-interactive=<auto-approve|auto-deny|risk-threshold>
   --risk-threshold=<LOW|MEDIUM|HIGH|CRITICAL>
-  --compaction=<summarize|truncate>
-  --compaction-keep-turns=<n>
-  --token-budget=<n>
   --max-turns=<n>
+  --timeout=<ms>                                        Wall-clock timeout (ask/run)
   --subagent                                            Enable spawn_subagent tool
   --subagent-max-depth=<n>                              Max subagent nesting depth
   --no-bash                                             Disable built-in bash tool
+  --no-git                                              Disable built-in git tools
+  --no-web-fetch                                        Disable built-in web_fetch tool
+  --no-parallel-tools                                   Run read-only tools sequentially
+
+Ask output flags:
+  --output-format=<text|json|stream-json>               Output format (default: text)
+  --json                                                Alias for --output-format=json
+
+REPL-only flags:
+  --compaction=<summarize|truncate>
+  --compaction-keep-turns=<n>
+  --token-budget=<n>
   --theme=<dark|light|high-contrast|no-color>           UI color theme
-  --system-prompt=<text>                                Override system prompt
-  --no-system-prompt                                    Disable system prompt
-  --prompt-file=<path>                                  Load prompt template from file
-  --prompt-var=<key=value>                              Inject prompt template variable
-  --output-style=<name>                                 Apply prompt output style
-  --append-prompt=<text>                                Append text to system prompt
-  --mcp-server=<name>=<command>                         Connect stdio MCP server
-  --mcp-config=<mcp.json>                               Load stdio/HTTP MCP servers
+  --system-prompt=<text> | --no-system-prompt
+  --prompt-file=<path> | --prompt-var=<key=value> | --output-style=<name> | --append-prompt=<text>
+  --mcp-server=<name>=<command> | --mcp-config=<mcp.json>
   --no-hooks | --disable-hook=<event> | --dangerously-bypass-hook-trust
   --no-telemetry | --telemetry-verbose
   --budget-session=<usd> | --budget-daily=<usd> | --budget-monthly=<usd> | --budget-warning=<0..1> | --no-budget
@@ -225,12 +364,12 @@ function isNonInteractiveStrategy(
   return (VALID_STRATEGIES as string[]).includes(s);
 }
 
-const EXIT_PERMISSION_DENIED = 2;
-
 // ── Config file: ~/.helm/settings.json (like ~/.claude/settings.json) ──────
 
 interface HelmSettings {
-  provider?: "scripted" | "deepseek";
+  provider?: ReplProviderKind;
+  fallbackProvider?: PresetProviderKind;
+  fallbackModel?: string;
   model?: string;
   /** API key inline. */
   apiKey?: string;
@@ -240,6 +379,7 @@ interface HelmSettings {
   tools?: string;
   perms?: string;
   workspace?: string;
+  sessionsDir?: string;
   nonInteractive?: "auto-approve" | "auto-deny" | "risk-threshold";
   riskThreshold?: "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
   compaction?: "summarize" | "truncate";
@@ -248,6 +388,10 @@ interface HelmSettings {
   maxTurns?: number;
   theme?: ThemePreset;
   noBash?: boolean;
+  noGit?: boolean;
+  noWebFetch?: boolean;
+  noParallelTools?: boolean;
+  retries?: number;
   subagent?: boolean;
   subagentMaxDepth?: number;
 }
@@ -285,19 +429,99 @@ function parseNonNegativeBudget(flagName: string, raw: string): number {
   return v;
 }
 
+async function buildProvider(opts: {
+  providerKind: ReplProviderKind;
+  model?: string;
+  apiKey?: string;
+  baseUrl?: string;
+  fallbackProvider?: PresetProviderKind;
+  fallbackModel?: string;
+  scriptPath?: string;
+  streamingBus?: StreamingBus;
+  allowModuleFallback?: boolean;
+}): Promise<{
+  provider: Provider;
+  providerName: string;
+  model: string;
+  onSwitchModel?: (model: string) => void;
+}> {
+  if (opts.providerKind === "scripted") {
+    const messages = opts.scriptPath ? loadScriptMessages(opts.scriptPath) : [];
+    const scripted = new ScriptedProvider(messages);
+    return {
+      provider: scripted,
+      providerName: "scripted",
+      model: opts.model ?? "scripted",
+    };
+  }
+
+  let mod: typeof import("@helm/provider-deepseek");
+  try {
+    mod = await import("@helm/provider-deepseek");
+  } catch (err) {
+    if (opts.allowModuleFallback) {
+      console.error(
+        `Failed to load @helm/provider-deepseek (${err instanceof Error ? err.message : String(err)}). Falling back to ScriptedProvider.`,
+      );
+      return {
+        provider: new ScriptedProvider([]),
+        providerName: "scripted (fallback)",
+        model: opts.model ?? "scripted (fallback)",
+      };
+    }
+    throw new Error(
+      `Failed to load @helm/provider-deepseek: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  const primary = mod.createProviderFromPreset(opts.providerKind, {
+    apiKey: opts.apiKey,
+    model: opts.model,
+    baseURL: opts.baseUrl,
+    streamingBus: opts.streamingBus,
+  });
+  const activeModel = primary.getModel();
+
+  if (opts.fallbackProvider) {
+    const fallback = mod.createProviderFromPreset(opts.fallbackProvider, {
+      model: opts.fallbackModel,
+      streamingBus: opts.streamingBus,
+    });
+    const wrapped = new FallbackProvider([primary, fallback]);
+    return {
+      provider: wrapped,
+      providerName: `${activeModel} (fallback: ${opts.fallbackProvider}/${fallback.getModel()})`,
+      model: activeModel,
+      onSwitchModel: (nextModel: string) => primary.setModel(nextModel),
+    };
+  }
+
+  return {
+    provider: primary,
+    providerName: activeModel,
+    model: activeModel,
+    onSwitchModel: (nextModel: string) => primary.setModel(nextModel),
+  };
+}
+
 // ── REPL argument parsing ─────────────────────────────────────────────────
 
 function parseReplArgs(
   args: string[],
   base: HelmSettings = {},
 ): {
-  providerKind: "scripted" | "deepseek";
+  providerKind: ReplProviderKind;
+  fallbackProvider?: PresetProviderKind;
+  fallbackModel?: string;
   model?: string;
   apiKey?: string;
   baseUrl?: string;
   toolsPath?: string;
   permsPath?: string;
   workspaceRoot?: string;
+  sessionsDir?: string;
+  continueSession: boolean;
+  resumeSessionId?: string;
   nonInteractive?: NonInteractiveStrategy;
   riskThreshold?: RiskLevel;
   compaction?: CompactionStrategy;
@@ -307,6 +531,10 @@ function parseReplArgs(
   subagent: boolean;
   subagentMaxDepth: number;
   noBash: boolean;
+  noGit: boolean;
+  noWebFetch: boolean;
+  noParallelTools: boolean;
+  retries: number;
   themePreset?: ThemePreset;
   systemPrompt?: string | null;
   promptFile?: string;
@@ -332,7 +560,13 @@ function parseReplArgs(
   mcpServers: McpServerFlag[];
 } {
   // Apply config file first, CLI flags override
-  let providerKind: "scripted" | "deepseek" = base.provider ?? "scripted";
+  let providerKind: ReplProviderKind =
+    base.provider && isProviderKind(base.provider) ? base.provider : "scripted";
+  let fallbackProvider: PresetProviderKind | undefined =
+    base.fallbackProvider && isPresetKind(base.fallbackProvider)
+      ? base.fallbackProvider
+      : undefined;
+  let fallbackModel: string | undefined = base.fallbackModel;
   let model: string | undefined = base.model;
   let apiKey: string | undefined = base.apiKey;
   let baseUrl: string | undefined = base.baseUrl;
@@ -340,6 +574,9 @@ function parseReplArgs(
   let toolsPath: string | undefined = base.tools;
   let permsPath: string | undefined = base.perms;
   let workspaceRoot: string | undefined = base.workspace;
+  let sessionsDir: string | undefined = base.sessionsDir;
+  let continueSession = false;
+  let resumeSessionId: string | undefined;
   let nonInteractive: NonInteractiveStrategy | undefined;
   let riskThreshold: RiskLevel | undefined;
   let compaction: CompactionStrategy | undefined = base.compaction;
@@ -349,6 +586,10 @@ function parseReplArgs(
   let subagent = base.subagent ?? false;
   let subagentMaxDepth = base.subagentMaxDepth ?? 3;
   let noBash = base.noBash ?? false;
+  let noGit = base.noGit ?? false;
+  let noWebFetch = base.noWebFetch ?? false;
+  let noParallelTools = base.noParallelTools ?? false;
+  let retries = base.retries ?? 2;
   let themePreset: ThemePreset | undefined =
     base.theme && isThemePreset(base.theme) ? base.theme : undefined;
   let promptFile: string | undefined;
@@ -390,11 +631,24 @@ function parseReplArgs(
       process.exit(0);
     } else if (arg.startsWith("--provider=")) {
       const p = arg.slice("--provider=".length);
-      if (p !== "scripted" && p !== "deepseek") {
-        console.error(`Invalid --provider: ${p}. Must be scripted or deepseek.`);
+      if (!isProviderKind(p)) {
+        console.error(
+          `Invalid --provider: ${p}. Must be one of: ${VALID_PROVIDER_KINDS.join(", ")}.`,
+        );
         process.exit(1);
       }
       providerKind = p;
+    } else if (arg.startsWith("--fallback-provider=")) {
+      const p = arg.slice("--fallback-provider=".length);
+      if (!isPresetKind(p)) {
+        console.error(
+          `Invalid --fallback-provider: ${p}. Must be one of: ${VALID_PRESET_KINDS.join(", ")}.`,
+        );
+        process.exit(1);
+      }
+      fallbackProvider = p;
+    } else if (arg.startsWith("--fallback-model=")) {
+      fallbackModel = arg.slice("--fallback-model=".length);
     } else if (arg.startsWith("--model=")) {
       model = arg.slice("--model=".length);
     } else if (arg.startsWith("--api-key=")) {
@@ -412,6 +666,12 @@ function parseReplArgs(
       permsPath = arg.slice("--perms=".length);
     } else if (arg.startsWith("--workspace=")) {
       workspaceRoot = arg.slice("--workspace=".length);
+    } else if (arg.startsWith("--sessions-dir=")) {
+      sessionsDir = arg.slice("--sessions-dir=".length);
+    } else if (arg === "--continue" || arg === "-c") {
+      continueSession = true;
+    } else if (arg.startsWith("--resume=")) {
+      resumeSessionId = arg.slice("--resume=".length);
     } else if (arg.startsWith("--system-prompt=")) {
       systemPrompt = arg.slice("--system-prompt=".length);
     } else if (arg === "--no-system-prompt") {
@@ -459,6 +719,13 @@ function parseReplArgs(
         process.exit(1);
       }
       maxTurns = v;
+    } else if (arg.startsWith("--retries=")) {
+      const v = Number(arg.slice("--retries=".length));
+      if (!Number.isInteger(v) || v < 0) {
+        console.error(`Invalid --retries: ${arg}. Must be an integer >= 0.`);
+        process.exit(1);
+      }
+      retries = v;
     } else if (arg === "--subagent") {
       subagent = true;
     } else if (arg.startsWith("--subagent-max-depth=")) {
@@ -470,6 +737,12 @@ function parseReplArgs(
       subagentMaxDepth = v;
     } else if (arg === "--no-bash") {
       noBash = true;
+    } else if (arg === "--no-git") {
+      noGit = true;
+    } else if (arg === "--no-web-fetch") {
+      noWebFetch = true;
+    } else if (arg === "--no-parallel-tools") {
+      noParallelTools = true;
     } else if (arg.startsWith("--theme=")) {
       const preset = arg.slice("--theme=".length);
       if (!isThemePreset(preset)) {
@@ -564,12 +837,17 @@ function parseReplArgs(
 
   return {
     providerKind,
+    fallbackProvider,
+    fallbackModel,
     model,
     apiKey,
     baseUrl,
     toolsPath,
     permsPath,
     workspaceRoot,
+    sessionsDir,
+    continueSession,
+    resumeSessionId,
     nonInteractive,
     riskThreshold,
     compaction,
@@ -579,6 +857,10 @@ function parseReplArgs(
     subagent,
     subagentMaxDepth,
     noBash,
+    noGit,
+    noWebFetch,
+    noParallelTools,
+    retries,
     themePreset,
     systemPrompt,
     promptFile,
@@ -605,6 +887,708 @@ function parseReplArgs(
   };
 }
 
+async function runAskMode(rawArgs: string[], base: HelmSettings): Promise<void> {
+  let providerKind: ReplProviderKind =
+    base.provider && isProviderKind(base.provider) ? base.provider : "scripted";
+  let fallbackProvider: PresetProviderKind | undefined =
+    base.fallbackProvider && isPresetKind(base.fallbackProvider)
+      ? base.fallbackProvider
+      : undefined;
+  let fallbackModel: string | undefined = base.fallbackModel;
+  let model: string | undefined = base.model;
+  let apiKey: string | undefined = base.apiKey;
+  let baseUrl: string | undefined = base.baseUrl;
+  let scriptPath: string | undefined;
+  let workspaceRoot: string = resolve(base.workspace ?? process.cwd());
+  let sessionsDir: string | undefined = base.sessionsDir;
+  let continueSession = false;
+  let resumeSessionId: string | undefined;
+  let toolsPath: string | undefined = base.tools;
+  let permsPath: string | undefined = base.perms;
+  let systemPrompt: string | null | undefined = base.systemPrompt;
+  let nonInteractive: NonInteractiveStrategy | undefined =
+    base.nonInteractive && isNonInteractiveStrategy(base.nonInteractive)
+      ? base.nonInteractive
+      : undefined;
+  let riskThreshold: RiskLevel | undefined = base.riskThreshold
+    ? (parseRiskLevelName(base.riskThreshold) ?? undefined)
+    : undefined;
+  let maxTurns = base.maxTurns ?? 20;
+  let timeoutMs: number | undefined;
+  let noBash = base.noBash ?? false;
+  let noGit = base.noGit ?? false;
+  let noWebFetch = base.noWebFetch ?? false;
+  let noParallelTools = base.noParallelTools ?? false;
+  let retries = base.retries ?? 2;
+  let subagent = base.subagent ?? false;
+  let subagentMaxDepth = base.subagentMaxDepth ?? 3;
+  let outputFormat: "text" | "json" | "stream-json" = "text";
+  const promptParts: string[] = [];
+
+  for (let i = 0; i < rawArgs.length; i++) {
+    const arg = rawArgs[i]!;
+    if (i === 0 && arg === "ask") continue;
+    if (arg === "--help" || arg === "-h") {
+      printHelp();
+      return;
+    } else if (arg === "-p" || arg === "--print") {
+      const next = rawArgs[i + 1];
+      if (next !== undefined && !next.startsWith("-")) {
+        promptParts.push(next);
+        i++;
+      }
+    } else if (arg.startsWith("--print=")) {
+      promptParts.push(arg.slice("--print=".length));
+    } else if (arg.startsWith("-p=")) {
+      promptParts.push(arg.slice("-p=".length));
+    } else if (arg === "--json") {
+      outputFormat = "json";
+    } else if (arg.startsWith("--output-format=")) {
+      const fmt = arg.slice("--output-format=".length);
+      if (fmt !== "text" && fmt !== "json" && fmt !== "stream-json") {
+        console.error(`Invalid --output-format: ${fmt}. Must be text, json, or stream-json.`);
+        process.exit(1);
+      }
+      outputFormat = fmt;
+    } else if (arg.startsWith("--provider=")) {
+      const p = arg.slice("--provider=".length);
+      if (!isProviderKind(p)) {
+        console.error(`Invalid --provider: ${p}. Must be one of: ${VALID_PROVIDER_KINDS.join(", ")}.`);
+        process.exit(1);
+      }
+      providerKind = p;
+    } else if (arg.startsWith("--fallback-provider=")) {
+      const p = arg.slice("--fallback-provider=".length);
+      if (!isPresetKind(p)) {
+        console.error(`Invalid --fallback-provider: ${p}. Must be one of: ${VALID_PRESET_KINDS.join(", ")}.`);
+        process.exit(1);
+      }
+      fallbackProvider = p;
+    } else if (arg.startsWith("--fallback-model=")) {
+      fallbackModel = arg.slice("--fallback-model=".length);
+    } else if (arg.startsWith("--model=")) {
+      model = arg.slice("--model=".length);
+    } else if (arg.startsWith("--api-key=")) {
+      apiKey = arg.slice("--api-key=".length);
+    } else if (arg.startsWith("--base-url=")) {
+      const val = arg.slice("--base-url=".length).trim();
+      if (!val) {
+        console.error("Invalid --base-url: value cannot be empty.");
+        process.exit(1);
+      }
+      baseUrl = val;
+    } else if (arg.startsWith("--script=")) {
+      scriptPath = arg.slice("--script=".length);
+    } else if (arg.startsWith("--workspace=")) {
+      workspaceRoot = resolve(arg.slice("--workspace=".length));
+    } else if (arg.startsWith("--sessions-dir=")) {
+      sessionsDir = arg.slice("--sessions-dir=".length);
+    } else if (arg === "--continue" || arg === "-c") {
+      continueSession = true;
+    } else if (arg.startsWith("--resume=")) {
+      resumeSessionId = arg.slice("--resume=".length);
+    } else if (arg.startsWith("--tools=")) {
+      toolsPath = arg.slice("--tools=".length);
+    } else if (arg.startsWith("--perms=")) {
+      permsPath = arg.slice("--perms=".length);
+    } else if (arg.startsWith("--system-prompt=")) {
+      systemPrompt = arg.slice("--system-prompt=".length);
+    } else if (arg === "--no-system-prompt") {
+      systemPrompt = null;
+    } else if (arg.startsWith("--non-interactive=")) {
+      const s = arg.slice("--non-interactive=".length);
+      if (!isNonInteractiveStrategy(s)) {
+        console.error(`Invalid --non-interactive: ${s}`);
+        process.exit(1);
+      }
+      nonInteractive = s;
+    } else if (arg.startsWith("--risk-threshold=")) {
+      const level = arg.slice("--risk-threshold=".length);
+      const parsedRisk = parseRiskLevelName(level);
+      if (parsedRisk === null) {
+        console.error(`Invalid --risk-threshold: ${level}. Must be LOW, MEDIUM, HIGH, or CRITICAL.`);
+        process.exit(1);
+      }
+      riskThreshold = parsedRisk;
+    } else if (arg.startsWith("--max-turns=")) {
+      const v = Number(arg.slice("--max-turns=".length));
+      if (!Number.isInteger(v) || v < 1) {
+        console.error(`Invalid --max-turns: ${arg}. Must be an integer >= 1.`);
+        process.exit(1);
+      }
+      maxTurns = v;
+    } else if (arg.startsWith("--timeout=")) {
+      const v = Number(arg.slice("--timeout=".length));
+      if (!Number.isFinite(v) || v <= 0) {
+        console.error(`Invalid --timeout: ${arg}. Must be a positive number.`);
+        process.exit(1);
+      }
+      timeoutMs = v;
+    } else if (arg.startsWith("--retries=")) {
+      const v = Number(arg.slice("--retries=".length));
+      if (!Number.isInteger(v) || v < 0) {
+        console.error(`Invalid --retries: ${arg}. Must be an integer >= 0.`);
+        process.exit(1);
+      }
+      retries = v;
+    } else if (arg === "--no-bash") {
+      noBash = true;
+    } else if (arg === "--no-git") {
+      noGit = true;
+    } else if (arg === "--no-web-fetch") {
+      noWebFetch = true;
+    } else if (arg === "--no-parallel-tools") {
+      noParallelTools = true;
+    } else if (arg === "--subagent") {
+      subagent = true;
+    } else if (arg.startsWith("--subagent-max-depth=")) {
+      const v = Number(arg.slice("--subagent-max-depth=".length));
+      if (!Number.isInteger(v) || v < 1) {
+        console.error(`Invalid --subagent-max-depth: ${arg}. Must be an integer >= 1.`);
+        process.exit(1);
+      }
+      subagentMaxDepth = v;
+    } else if (arg.startsWith("-")) {
+      console.error(`Unknown flag for ask: ${arg}. Run "helm --help" for usage.`);
+      process.exit(1);
+    } else {
+      promptParts.push(arg);
+    }
+  }
+
+  if (nonInteractive === "risk-threshold" && riskThreshold === undefined) {
+    console.error(
+      "--non-interactive=risk-threshold requires --risk-threshold=<LOW|MEDIUM|HIGH|CRITICAL>",
+    );
+    process.exit(1);
+  }
+
+  const argPrompt = promptParts.join(" ").trim();
+  const stdinPrompt = await readStdin(argPrompt ? 100 : undefined);
+  const rawPrompt = [argPrompt, stdinPrompt].filter(Boolean).join("\n\n").trim();
+  if (!rawPrompt) {
+    console.error('Usage: helm ask "<prompt>" [flags]  (or pipe stdin into helm -p)');
+    process.exit(1);
+  }
+
+  const streamingBus = new StreamingBus();
+  const built = await buildProvider({
+    providerKind,
+    model,
+    apiKey,
+    baseUrl,
+    fallbackProvider,
+    fallbackModel,
+    scriptPath,
+    streamingBus,
+    allowModuleFallback: false,
+  });
+
+  const permissionRuntime = new PermissionRuntime();
+  if (permsPath) {
+    const permRules = loadJson<PermRule[]>(permsPath);
+    for (const rule of permRules) {
+      const parsedRisk = parseRiskLevelName(rule.riskLevel);
+      if (parsedRisk === null) {
+        throw new Error(`Invalid permission rule riskLevel "${rule.riskLevel}" for pattern "${rule.pattern}"`);
+      }
+      if (rule.action === "deny") {
+        permissionRuntime.deny({ pattern: rule.pattern, riskLevel: parsedRisk, description: rule.description });
+      } else {
+        permissionRuntime.allow({ pattern: rule.pattern, riskLevel: parsedRisk, description: rule.description });
+      }
+    }
+  }
+
+  const permissionPolicy: PermissionPolicy = {
+    strategy: nonInteractive ?? "auto-deny",
+    riskThreshold,
+  };
+
+  const toolRuntime = new ToolRuntime(permissionRuntime, permissionPolicy);
+  let workspaceGuard: WorkspaceGuard;
+  if (toolsPath) {
+    workspaceGuard = new WorkspaceGuard(workspaceRoot);
+    const toolDefs = loadJson<ToolDef[]>(toolsPath);
+    for (const td of toolDefs) {
+      const toolRisk = td.riskLevel ? parseRiskLevelName(td.riskLevel) : undefined;
+      if (td.riskLevel && toolRisk === null) {
+        throw new Error(`Invalid tool riskLevel "${td.riskLevel}" for tool "${td.name}"`);
+      }
+      toolRuntime.register({
+        name: td.name,
+        description: td.description,
+        parameters: td.parameters,
+        riskLevel: toolRisk ?? undefined,
+        async execute(args: Record<string, unknown>) {
+          return JSON.stringify(Object.entries(args).map(([k, v]) => `${k}=${v}`));
+        },
+      });
+    }
+  } else {
+    workspaceGuard = registerFileTools(toolRuntime, workspaceRoot);
+    if (!noBash) registerBashTool(toolRuntime, workspaceRoot);
+    if (!noGit) registerGitTools(toolRuntime, workspaceRoot, workspaceGuard);
+    registerTaskTools(toolRuntime);
+    if (!noWebFetch) registerWebFetchTool(toolRuntime);
+    if (!permsPath) {
+      for (const tool of toolRuntime.list()) {
+        if (READ_ONLY_BUILTINS.has(tool.name)) {
+          permissionRuntime.allow({
+            pattern: tool.name,
+            riskLevel: tool.riskLevel ?? RiskLevel.LOW,
+            description: `Read-only built-in tool: ${tool.name}`,
+          });
+        }
+      }
+    }
+  }
+
+  const runId = `ask-${Date.now()}`;
+  const journalPath = join(tmpdir(), `helm-${runId}.jsonl`);
+  const journal = new JsonlJournal(journalPath);
+  await journal.open();
+
+  if (subagent) {
+    const subagentRuntime = new SubagentRuntime({
+      provider: built.provider,
+      journalPath,
+      toolRuntime,
+      permissionRuntime,
+      permissionPolicy,
+      maxDepth: subagentMaxDepth,
+    });
+    toolRuntime.register(createSubagentTool(subagentRuntime, runId, 0));
+  }
+
+  const sessionStore = new SessionStore(sessionsDir);
+  let sessionId = runId;
+  let createdAt = new Date().toISOString();
+  let priorTurns = 0;
+
+  const promptBuilder = PromptBuilder.create()
+    .withProvider(providerKind)
+    .registerBuiltins({
+      agentName: "Helm",
+      providerName: built.providerName,
+      modelName: built.model,
+      toolCount: toolRuntime.getToolNames().length,
+    });
+  if (systemPrompt !== undefined) {
+    promptBuilder.setSystemPromptOverride(systemPrompt);
+  }
+  const builtPrompt = promptBuilder.build();
+  const sysMsg: MessageRecord | null = builtPrompt.content
+    ? { role: "system", content: builtPrompt.content }
+    : null;
+
+  let history: MessageRecord[] = sysMsg ? [{ ...sysMsg }] : [];
+  if (resumeSessionId || continueSession) {
+    const loaded = resumeSessionId
+      ? sessionStore.load(resumeSessionId)
+      : sessionStore.latest(workspaceRoot);
+    if (loaded) {
+      sessionId = loaded.id;
+      createdAt = loaded.createdAt;
+      priorTurns = loaded.turnCount;
+      if (loaded.messages.length > 0) {
+        history =
+          sysMsg && loaded.messages[0]?.role !== "system"
+            ? [{ ...sysMsg }, ...loaded.messages]
+            : [...loaded.messages];
+      }
+    } else if (resumeSessionId) {
+      console.error(`Session "${resumeSessionId}" not found.`);
+      await journal.close();
+      process.exit(1);
+    }
+  }
+
+  const mentionRes = expandFileMentions(rawPrompt, workspaceGuard);
+  for (const w of mentionRes.warnings) {
+    console.error(`[warn] ${w}`);
+  }
+
+  const toolCalls: string[] = [];
+  let runTurns = 0;
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  const usageTracker = new UsageTracker(providerKind, built.model, { enabled: false });
+
+  const originalAppend = journal.append.bind(journal) as (event: Record<string, unknown>) => Promise<void>;
+  journal.append = async (event) => {
+    if (event.type === "turn:start") {
+      runTurns++;
+    } else if (event.type === "tool:call" && typeof event.toolName === "string") {
+      toolCalls.push(event.toolName);
+    }
+    if (outputFormat === "stream-json") {
+      console.log(JSON.stringify(event));
+    }
+    await originalAppend(event);
+  };
+
+  const retryPolicy =
+    providerKind !== "scripted" && retries > 0
+      ? { ...DEFAULT_RETRY_POLICY, maxAttempts: retries + 1 }
+      : undefined;
+
+  let result: Awaited<ReturnType<AgentLoop["run"]>>;
+  try {
+    const loop = new AgentLoop(built.provider, toolRuntime, journal, {
+      maxTurns,
+      maxDurationMs: timeoutMs,
+      streamingBus,
+      parallelReadOnlyTools: !noParallelTools,
+      ...(retryPolicy ? { retryPolicy } : {}),
+      onProviderResponse: ({ message }) => {
+        const usage = message.role === "assistant" ? message.usage : undefined;
+        if (usage) {
+          totalInputTokens += usage.inputTokens;
+          totalOutputTokens += usage.outputTokens;
+          usageTracker.recordTokens({
+            input_tokens: usage.inputTokens,
+            cached_tokens: usage.cachedTokens ?? 0,
+            output_tokens: usage.outputTokens,
+            reasoning_tokens: usage.reasoningTokens ?? 0,
+          });
+        }
+      },
+    });
+    result = await loop.run(runId, mentionRes.expandedPrompt, history);
+  } finally {
+    await journal.close();
+  }
+
+  const lastAssistant = [...result.messages]
+    .reverse()
+    .find((m) => m.role === "assistant" && m.content);
+  const response = lastAssistant?.content ?? "";
+  const costUsd = usageTracker.getSessionCost().total_cost;
+  const totalTurns = priorTurns + runTurns;
+
+  sessionStore.save({
+    id: sessionId,
+    title: rawPrompt.replace(/\s+/g, " ").trim().slice(0, 60) || sessionId,
+    workspaceRoot,
+    provider: providerKind,
+    model: built.model,
+    createdAt,
+    updatedAt: new Date().toISOString(),
+    turnCount: totalTurns,
+    costUsd,
+    messages: result.messages,
+  });
+
+  const payload = {
+    sessionId,
+    provider: providerKind,
+    model: built.model,
+    response,
+    turns: runTurns,
+    toolCalls,
+    usage: {
+      inputTokens: totalInputTokens,
+      outputTokens: totalOutputTokens,
+      costUsd,
+    },
+    exitCode: result.exitCode,
+    permissionDenied: result.permissionDenied,
+    cancelled: result.cancelled ?? null,
+  };
+
+  if (outputFormat === "json") {
+    console.log(JSON.stringify(payload, null, 2));
+  } else if (outputFormat === "stream-json") {
+    console.log(JSON.stringify({ type: "ask:result", ...payload }));
+  } else if (response) {
+    console.log(response);
+  }
+
+  if (result.cancelled?.reason === "timeout") {
+    process.exit(EXIT_TIMEOUT);
+  }
+  if (result.permissionDenied) {
+    process.exit(EXIT_PERMISSION_DENIED);
+  }
+  if (result.exitCode !== 0) {
+    process.exit(result.exitCode);
+  }
+}
+
+function runSessionsCommand(args: string[]): void {
+  let subcmd: string | undefined;
+  let targetId: string | undefined;
+  let sessionsDir: string | undefined;
+  let asJson = false;
+  let exportFormat: "md" | "json" = "md";
+
+  for (const arg of args) {
+    if (arg === "--help" || arg === "-h") {
+      console.log(
+        "Usage: helm sessions [list|show <id>|delete <id>|export <id> [--format=md|json]] [--sessions-dir=<dir>] [--json]",
+      );
+      return;
+    } else if (arg === "--json") {
+      asJson = true;
+    } else if (arg.startsWith("--sessions-dir=")) {
+      sessionsDir = arg.slice("--sessions-dir=".length);
+    } else if (arg.startsWith("--format=")) {
+      const f = arg.slice("--format=".length);
+      if (f !== "md" && f !== "json") {
+        console.error(`Invalid --format: ${f}. Must be md or json.`);
+        process.exit(1);
+      }
+      exportFormat = f;
+    } else if (arg.startsWith("-")) {
+      console.error(`Unknown flag for sessions: ${arg}`);
+      process.exit(1);
+    } else if (!subcmd) {
+      subcmd = arg;
+    } else if (!targetId) {
+      targetId = arg;
+    } else {
+      console.error(`Unexpected argument for sessions: ${arg}`);
+      process.exit(1);
+    }
+  }
+
+  const store = new SessionStore(sessionsDir);
+  const action = subcmd ?? "list";
+
+  if (action === "list") {
+    const entries = store.list();
+    if (asJson) {
+      console.log(JSON.stringify(entries, null, 2));
+      return;
+    }
+    if (entries.length === 0) {
+      console.log("No saved sessions.");
+      return;
+    }
+    console.log(`Saved sessions (${entries.length}):`);
+    for (const e of entries) {
+      console.log(
+        `  ${e.id}  ${e.turnCount} turn(s)  $${e.costUsd.toFixed(6)}  ${e.title}  (${e.updatedAt})`,
+      );
+    }
+    return;
+  }
+
+  if (!targetId) {
+    console.error(`Usage: helm sessions ${action} <id>`);
+    process.exit(1);
+  }
+
+  if (action === "show") {
+    const session = store.load(targetId);
+    if (!session) {
+      console.error(`Session "${targetId}" not found.`);
+      process.exit(1);
+    }
+    if (asJson) {
+      console.log(JSON.stringify(session, null, 2));
+    } else {
+      console.log(store.formatMarkdown(session));
+    }
+    return;
+  }
+
+  if (action === "export") {
+    const session = store.load(targetId);
+    if (!session) {
+      console.error(`Session "${targetId}" not found.`);
+      process.exit(1);
+    }
+    if (exportFormat === "json" || asJson) {
+      console.log(JSON.stringify(session, null, 2));
+    } else {
+      console.log(store.formatMarkdown(session));
+    }
+    return;
+  }
+
+  if (action === "delete") {
+    const deleted = store.remove(targetId);
+    if (!deleted) {
+      console.error(`Session "${targetId}" not found.`);
+      process.exit(1);
+    }
+    console.log(`Deleted session "${targetId}".`);
+    return;
+  }
+
+  console.error(`Unknown sessions subcommand: ${action}`);
+  process.exit(1);
+}
+
+async function runDoctorCommand(args: string[]): Promise<void> {
+  let asJson = false;
+  let workspaceRoot = process.cwd();
+  let sessionsDir: string | undefined;
+
+  for (const arg of args) {
+    if (arg === "--help" || arg === "-h") {
+      console.log("Usage: helm doctor [--json] [--workspace=<dir>] [--sessions-dir=<dir>]");
+      return;
+    } else if (arg === "--json") {
+      asJson = true;
+    } else if (arg.startsWith("--workspace=")) {
+      workspaceRoot = resolve(arg.slice("--workspace=".length));
+    } else if (arg.startsWith("--sessions-dir=")) {
+      sessionsDir = arg.slice("--sessions-dir=".length);
+    } else if (arg.startsWith("-")) {
+      console.error(`Unknown flag for doctor: ${arg}`);
+      process.exit(1);
+    }
+  }
+
+  const resolvedWs = resolve(workspaceRoot);
+  const nodeVersion = process.version;
+  const nodeMajor = Number.parseInt(nodeVersion.slice(1).split(".")[0] ?? "0", 10);
+
+  let gitAvailable = false;
+  let gitVersion: string | null = null;
+  try {
+    gitVersion = execFileSync("git", ["--version"], { encoding: "utf-8", timeout: 5000 }).trim();
+    gitAvailable = true;
+  } catch {
+    gitAvailable = false;
+  }
+
+  const { path: settingsPath } = loadSettings();
+
+  const providers = {
+    deepseek: { env: "DEEPSEEK_API_KEY", configured: Boolean(process.env.DEEPSEEK_API_KEY) },
+    openai: { env: "OPENAI_API_KEY", configured: Boolean(process.env.OPENAI_API_KEY) },
+    openrouter: { env: "OPENROUTER_API_KEY", configured: Boolean(process.env.OPENROUTER_API_KEY) },
+    groq: { env: "GROQ_API_KEY", configured: Boolean(process.env.GROQ_API_KEY) },
+    ollama: { env: null, configured: true, note: "local server http://localhost:11434/v1 (no API key required)" },
+  };
+
+  let hooksCount = 0;
+  let hooksPath: string | null = null;
+  for (const candidate of [
+    join(resolvedWs, ".helm", "hooks.json"),
+    join(homedir(), ".helm", "hooks.json"),
+  ]) {
+    if (existsSync(candidate)) {
+      hooksPath = candidate;
+      try {
+        const parsed = JSON.parse(readFileSync(candidate, "utf-8")) as { hooks?: Record<string, unknown[]> };
+        if (isPlainObject(parsed.hooks)) {
+          hooksCount = Object.values(parsed.hooks).reduce(
+            (sum, arr) => sum + (Array.isArray(arr) ? arr.length : 0),
+            0,
+          );
+        }
+      } catch {
+        // leave 0
+      }
+      break;
+    }
+  }
+
+  const memStore = new MemoryStore({ projectDir: join(resolvedWs, ".helm", "memory") });
+  memStore.load();
+  const memorySummary = memStore.summary();
+
+  const { listInstalledPlugins } = await import("@helm/plugin");
+  const pluginsCount = listInstalledPlugins().length;
+
+  const sessionStore = new SessionStore(sessionsDir);
+  const sessionsCount = sessionStore.list().length;
+
+  const checkpointDir = join(homedir(), ".helm", "checkpoints");
+  let checkpointCount = 0;
+  if (existsSync(checkpointDir)) {
+    try {
+      checkpointCount = readdirSync(checkpointDir).length;
+    } catch {
+      checkpointCount = 0;
+    }
+  }
+
+  const colorLevel = process.env.NO_COLOR
+    ? "none"
+    : process.env.FORCE_COLOR
+      ? `force(${process.env.FORCE_COLOR})`
+      : process.stdout.isTTY
+        ? "tty"
+        : "none";
+
+  const report = {
+    version: getHelmVersion(),
+    node: { version: nodeVersion, ok: nodeMajor >= 20 },
+    git: { available: gitAvailable, version: gitVersion },
+    workspace: { path: resolvedWs, exists: existsSync(resolvedWs) },
+    settings: { path: settingsPath ?? null },
+    providers,
+    hooks: { path: hooksPath, rules: hooksCount },
+    memory: memorySummary,
+    plugins: { count: pluginsCount },
+    sessions: { dir: sessionStore.dir, count: sessionsCount },
+    checkpoints: { dir: checkpointDir, entries: checkpointCount },
+    terminal: {
+      isTTY: Boolean(process.stdout.isTTY),
+      columns: process.stdout.columns ?? null,
+      rows: process.stdout.rows ?? null,
+      colorLevel,
+    },
+  };
+
+  if (asJson) {
+    console.log(JSON.stringify(report, null, 2));
+    return;
+  }
+
+  console.log(`Helm Doctor v${report.version}`);
+  console.log(`  ${report.node.ok ? "✓" : "!"} Node.js:     ${report.node.version}`);
+  console.log(`  ${report.git.available ? "✓" : "!"} Git:         ${report.git.version ?? "not found"}`);
+  console.log(`  ${report.workspace.exists ? "✓" : "!"} Workspace:   ${report.workspace.path}`);
+  console.log(`  ${report.settings.path ? "✓" : "○"} Settings:    ${report.settings.path ?? "(none)"}`);
+  console.log("  Providers:");
+  console.log(`    ${providers.deepseek.configured ? "✓" : "○"} deepseek   (${providers.deepseek.env}: ${providers.deepseek.configured ? "set" : "unset"})`);
+  console.log(`    ${providers.openai.configured ? "✓" : "○"} openai     (${providers.openai.env}: ${providers.openai.configured ? "set" : "unset"})`);
+  console.log(`    ${providers.openrouter.configured ? "✓" : "○"} openrouter (${providers.openrouter.env}: ${providers.openrouter.configured ? "set" : "unset"})`);
+  console.log(`    ${providers.groq.configured ? "✓" : "○"} groq       (${providers.groq.env}: ${providers.groq.configured ? "set" : "unset"})`);
+  console.log(`    ○ ollama     (${providers.ollama.note})`);
+  console.log(`  ${report.hooks.path ? "✓" : "○"} Hooks:       ${report.hooks.path ? `${report.hooks.rules} rule(s) (${report.hooks.path})` : "(none)"}`);
+  const memTotal = memorySummary.instructions + memorySummary.auto + memorySummary.rules;
+  console.log(`  ${memTotal > 0 ? "✓" : "○"} Memory:      ${memTotal} entry/ies`);
+  console.log(`  ${pluginsCount > 0 ? "✓" : "○"} Plugins:     ${pluginsCount} installed`);
+  console.log(`  ○ Sessions:    ${sessionsCount} saved (${sessionStore.dir})`);
+  console.log(`  ○ Checkpoints: ${checkpointCount} entry/ies (${checkpointDir})`);
+  console.log(`  ○ Terminal:    TTY=${report.terminal.isTTY} color=${colorLevel}`);
+}
+
+function runInitCommand(args: string[]): void {
+  let force = false;
+  let workspaceRoot = process.cwd();
+  for (const arg of args) {
+    if (arg === "--help" || arg === "-h") {
+      console.log("Usage: helm init [--force] [--workspace=<dir>]");
+      return;
+    } else if (arg === "--force") {
+      force = true;
+    } else if (arg.startsWith("--workspace=")) {
+      workspaceRoot = resolve(arg.slice("--workspace=".length));
+    } else if (arg.startsWith("-")) {
+      console.error(`Unknown flag for init: ${arg}`);
+      process.exit(1);
+    }
+  }
+  const res = scaffoldWorkspace(workspaceRoot, force);
+  if (res.created.length > 0) {
+    console.log("Created:");
+    for (const p of res.created) console.log(`  + ${p}`);
+  }
+  if (res.skipped.length > 0) {
+    console.log("Skipped (already exists; pass --force to overwrite):");
+    for (const p of res.skipped) console.log(`  = ${p}`);
+  }
+}
+
 async function main() {
   const rawArgs = process.argv.slice(2);
 
@@ -616,104 +1600,6 @@ async function main() {
   if (rawArgs[0] === "--version" || rawArgs[0] === "-v" || rawArgs[0] === "version") {
     console.log(getHelmVersion());
     return;
-  }
-
-  // Dispatch:
-  //   `helm` / `helm repl` / `helm --flags` → REPL
-  //   `helm plugin ...` → plugin manager
-  //   `helm replay ...` → journal replay & stats
-  //   `helm eval ...` → eval suite runner
-  //   `helm run ...` / `helm tools.json ...` → batch
-  const isRepl =
-    rawArgs.length === 0 ||
-    rawArgs[0] === "repl" ||
-    rawArgs[0]?.startsWith("--");
-
-  if (isRepl) {
-    const replArgs = rawArgs[0] === "repl" ? rawArgs.slice(1) : rawArgs;
-    const { settings: config, path: configPath } = loadSettings();
-    const parsed = parseReplArgs(replArgs, config);
-    const { startRepl } = await import("../src/repl.js");
-
-    // Create streaming bus (shared between provider and REPL)
-    const streamingBus = new StreamingBus();
-
-    // Build provider
-    let replProvider: Provider;
-    let providerName: string;
-    if (parsed.providerKind === "deepseek") {
-      const apiKey = parsed.apiKey ?? process.env.DEEPSEEK_API_KEY;
-      if (!apiKey) {
-        console.error(
-          "DeepSeek provider requires DEEPSEEK_API_KEY env var or --api-key flag.",
-        );
-        process.exit(1);
-      }
-      try {
-        const mod = await import("@helm/provider-deepseek");
-        const OpenAIC = mod.OpenAICompatibleProvider;
-        providerName = parsed.model ?? "deepseek-v4-flash";
-        replProvider = new OpenAIC({
-          apiKey,
-          model: providerName,
-          ...(parsed.baseUrl ? { baseURL: parsed.baseUrl } : {}),
-          streamingBus,
-        });
-      } catch (err) {
-        console.error(
-          `Failed to load @helm/provider-deepseek (${err instanceof Error ? err.message : String(err)}). Falling back to ScriptedProvider.`,
-        );
-        providerName = "scripted (fallback)";
-        replProvider = new ScriptedProvider([]);
-      }
-    } else {
-      providerName = "scripted";
-      replProvider = new ScriptedProvider([]);
-    }
-
-    return startRepl({
-      provider: replProvider,
-      providerName,
-      providerKind: parsed.providerKind,
-      model: parsed.model ?? providerName,
-      configPath,
-      toolsPath: parsed.toolsPath,
-      permsPath: parsed.permsPath,
-      workspaceRoot: parsed.workspaceRoot,
-      nonInteractive: parsed.nonInteractive,
-      riskThreshold: parsed.riskThreshold,
-      compaction: parsed.compaction,
-      compactionKeepTurns: parsed.compactionKeepTurns,
-      tokenBudgetMax: parsed.tokenBudgetMax,
-      maxTurns: parsed.maxTurns,
-      subagent: parsed.subagent,
-      subagentMaxDepth: parsed.subagentMaxDepth,
-      noBash: parsed.noBash,
-      themePreset: parsed.themePreset,
-      systemPrompt: parsed.systemPrompt,
-      promptFile: parsed.promptFile,
-      promptVars: parsed.promptVars,
-      outputStyle: parsed.outputStyle,
-      appendPrompt: parsed.appendPrompt,
-      noHooks: parsed.noHooks,
-      disableHook: parsed.disableHook,
-      bypassHookTrust: parsed.bypassHookTrust,
-      noTelemetry: parsed.noTelemetry,
-      telemetryVerbose: parsed.telemetryVerbose,
-      budgetSession: parsed.budgetSession,
-      budgetDaily: parsed.budgetDaily,
-      budgetMonthly: parsed.budgetMonthly,
-      budgetWarning: parsed.budgetWarning,
-      noBudget: parsed.noBudget,
-      noMemory: parsed.noMemory,
-      noAutoMemory: parsed.noAutoMemory,
-      noCheckpoint: parsed.noCheckpoint,
-      checkpointRetention: parsed.checkpointRetention,
-      checkpointDir: parsed.checkpointDir,
-      gitCheckpoint: parsed.gitCheckpoint,
-      mcpServers: parsed.mcpServers,
-      streamingBus,
-    });
   }
 
   // `helm plugin <add|list|remove>` → plugin manager
@@ -761,23 +1647,31 @@ async function main() {
     return;
   }
 
-  // `helm replay <journal.jsonl> [--stats] [--json] [--filter=<type>]`
+  // `helm replay <journal.jsonl> [--stats] [--timeline] [--json] [--filter=<type>] [--run-id=<id>]`
   if (rawArgs[0] === "replay") {
     const args = rawArgs.slice(1);
     let journalFile: string | undefined;
     let showStats = false;
+    let showTimeline = false;
     let asJson = false;
     let filterType: string | undefined;
+    let filterRunId: string | undefined;
     for (const arg of args) {
       if (arg === "--help" || arg === "-h") {
-        console.log("Usage: helm replay <journal.jsonl> [--stats] [--json] [--filter=<type>]");
+        console.log(
+          "Usage: helm replay <journal.jsonl> [--stats] [--timeline] [--json] [--filter=<type>] [--run-id=<id>]",
+        );
         return;
       } else if (arg === "--stats") {
         showStats = true;
+      } else if (arg === "--timeline") {
+        showTimeline = true;
       } else if (arg === "--json") {
         asJson = true;
       } else if (arg.startsWith("--filter=")) {
         filterType = arg.slice("--filter=".length);
+      } else if (arg.startsWith("--run-id=")) {
+        filterRunId = arg.slice("--run-id=".length);
       } else if (arg.startsWith("-")) {
         console.error(`Unknown flag for replay: ${arg}`);
         process.exit(1);
@@ -789,25 +1683,33 @@ async function main() {
       }
     }
     if (!journalFile) {
-      console.error("Usage: helm replay <journal.jsonl> [--stats] [--json] [--filter=<type>]");
+      console.error(
+        "Usage: helm replay <journal.jsonl> [--stats] [--timeline] [--json] [--filter=<type>] [--run-id=<id>]",
+      );
       process.exit(1);
     }
-    const { readJournal, computeStats } = await import("@helm/replay");
+    const { readJournal, computeStats, filterEvents, formatTimeline } = await import("@helm/replay");
     const { events, warnings } = readJournal(resolve(journalFile));
-    const filtered = filterType ? events.filter((e) => e.type === filterType) : events;
+    const filtered = filterEvents(events, {
+      types: filterType ? filterType.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
+      runId: filterRunId,
+    });
     const stats = computeStats(filtered);
     if (asJson) {
-      console.log(
-        JSON.stringify(
-          showStats ? { stats, warnings } : { events: filtered, stats, warnings },
-          null,
-          2,
-        ),
-      );
+      const jsonOut = showTimeline
+        ? { timeline: formatTimeline(filtered), stats, warnings }
+        : showStats
+          ? { stats, warnings }
+          : { events: filtered, stats, warnings };
+      console.log(JSON.stringify(jsonOut, null, 2));
       return;
     }
     for (const w of warnings) {
       console.error(`[warn] line ${w.line}: ${w.message}`);
+    }
+    if (showTimeline) {
+      console.log(formatTimeline(filtered));
+      return;
     }
     if (showStats) {
       console.log(`Events:   ${filtered.length}`);
@@ -838,17 +1740,25 @@ async function main() {
     return;
   }
 
-  // `helm eval <suite.json> [--json]`
+  // `helm eval <suite.json> [--json] [--concurrency=<n>]`
   if (rawArgs[0] === "eval") {
     const args = rawArgs.slice(1);
     let suiteFile: string | undefined;
     let asJson = false;
+    let concurrency: number | undefined;
     for (const arg of args) {
       if (arg === "--help" || arg === "-h") {
-        console.log("Usage: helm eval <suite.json> [--json]");
+        console.log("Usage: helm eval <suite.json> [--json] [--concurrency=<n>]");
         return;
       } else if (arg === "--json") {
         asJson = true;
+      } else if (arg.startsWith("--concurrency=")) {
+        const v = Number(arg.slice("--concurrency=".length));
+        if (!Number.isInteger(v) || v < 1) {
+          console.error(`Invalid --concurrency: ${arg}. Must be an integer >= 1.`);
+          process.exit(1);
+        }
+        concurrency = v;
       } else if (arg.startsWith("-")) {
         console.error(`Unknown flag for eval: ${arg}`);
         process.exit(1);
@@ -860,7 +1770,7 @@ async function main() {
       }
     }
     if (!suiteFile) {
-      console.error("Usage: helm eval <suite.json> [--json]");
+      console.error("Usage: helm eval <suite.json> [--json] [--concurrency=<n>]");
       process.exit(1);
     }
     const rawSuite = loadJson<unknown>(suiteFile);
@@ -875,7 +1785,7 @@ async function main() {
     }
     const { EvalRunner } = await import("@helm/eval");
     const runner = new EvalRunner();
-    const result = await runner.runSuite(cases);
+    const result = await runner.runSuite(cases, concurrency ? { concurrency } : undefined);
     if (asJson) {
       console.log(JSON.stringify(result, null, 2));
     } else {
@@ -885,6 +1795,116 @@ async function main() {
       process.exit(1);
     }
     return;
+  }
+
+  // `helm sessions ...`
+  if (rawArgs[0] === "sessions") {
+    runSessionsCommand(rawArgs.slice(1));
+    return;
+  }
+
+  // `helm doctor ...`
+  if (rawArgs[0] === "doctor") {
+    await runDoctorCommand(rawArgs.slice(1));
+    return;
+  }
+
+  // `helm init ...`
+  if (rawArgs[0] === "init") {
+    runInitCommand(rawArgs.slice(1));
+    return;
+  }
+
+  // `helm ask ...` / `helm -p ...` / `helm --print ...` → headless one-shot mode
+  const hasPrintFlag = rawArgs.some(
+    (a) => a === "-p" || a === "--print" || a.startsWith("--print=") || a.startsWith("-p="),
+  );
+  if (rawArgs[0] === "ask" || hasPrintFlag) {
+    const { settings } = loadSettings();
+    await runAskMode(rawArgs, settings);
+    return;
+  }
+
+  // Dispatch:
+  //   `helm` / `helm repl` / `helm -c` / `helm --flags` → REPL
+  //   `helm run ...` / `helm tools.json ...` → batch
+  const isRepl =
+    rawArgs.length === 0 ||
+    rawArgs[0] === "repl" ||
+    rawArgs[0] === "-c" ||
+    rawArgs[0]?.startsWith("--");
+
+  if (isRepl) {
+    const replArgs = rawArgs[0] === "repl" ? rawArgs.slice(1) : rawArgs;
+    const { settings: config, path: configPath } = loadSettings();
+    const parsed = parseReplArgs(replArgs, config);
+    const { startRepl } = await import("../src/repl.js");
+
+    // Create streaming bus (shared between provider and REPL)
+    const streamingBus = new StreamingBus();
+
+    const built = await buildProvider({
+      providerKind: parsed.providerKind,
+      model: parsed.model,
+      apiKey: parsed.apiKey,
+      baseUrl: parsed.baseUrl,
+      fallbackProvider: parsed.fallbackProvider,
+      fallbackModel: parsed.fallbackModel,
+      streamingBus,
+      allowModuleFallback: true,
+    });
+
+    return startRepl({
+      provider: built.provider,
+      providerName: built.providerName,
+      providerKind: parsed.providerKind,
+      model: built.model,
+      onSwitchModel: built.onSwitchModel,
+      configPath,
+      toolsPath: parsed.toolsPath,
+      permsPath: parsed.permsPath,
+      workspaceRoot: parsed.workspaceRoot,
+      sessionsDir: parsed.sessionsDir,
+      continueSession: parsed.continueSession,
+      resumeSessionId: parsed.resumeSessionId,
+      nonInteractive: parsed.nonInteractive,
+      riskThreshold: parsed.riskThreshold,
+      compaction: parsed.compaction,
+      compactionKeepTurns: parsed.compactionKeepTurns,
+      tokenBudgetMax: parsed.tokenBudgetMax,
+      maxTurns: parsed.maxTurns,
+      subagent: parsed.subagent,
+      subagentMaxDepth: parsed.subagentMaxDepth,
+      noBash: parsed.noBash,
+      noGit: parsed.noGit,
+      noWebFetch: parsed.noWebFetch,
+      noParallelTools: parsed.noParallelTools,
+      retries: parsed.retries,
+      themePreset: parsed.themePreset,
+      systemPrompt: parsed.systemPrompt,
+      promptFile: parsed.promptFile,
+      promptVars: parsed.promptVars,
+      outputStyle: parsed.outputStyle,
+      appendPrompt: parsed.appendPrompt,
+      noHooks: parsed.noHooks,
+      disableHook: parsed.disableHook,
+      bypassHookTrust: parsed.bypassHookTrust,
+      noTelemetry: parsed.noTelemetry,
+      telemetryVerbose: parsed.telemetryVerbose,
+      budgetSession: parsed.budgetSession,
+      budgetDaily: parsed.budgetDaily,
+      budgetMonthly: parsed.budgetMonthly,
+      budgetWarning: parsed.budgetWarning,
+      noBudget: parsed.noBudget,
+      noMemory: parsed.noMemory,
+      noAutoMemory: parsed.noAutoMemory,
+      noCheckpoint: parsed.noCheckpoint,
+      checkpointRetention: parsed.checkpointRetention,
+      checkpointDir: parsed.checkpointDir,
+      gitCheckpoint: parsed.gitCheckpoint,
+      mcpServers: parsed.mcpServers,
+      streamingBus,
+    });
   }
 
   // `helm run ...` → batch mode

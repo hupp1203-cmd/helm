@@ -587,4 +587,38 @@ describe("computeStats", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("filters events by type, runId, since, and until", async () => {
+    const { filterEvents } = await import("./index.js");
+    const events: RunEvent[] = [
+      { type: "run:start", runId: "root", timestamp: 100 },
+      { type: "tool:call", runId: "root", turnIndex: 0, toolName: "read", args: {}, timestamp: 200 },
+      { type: "tool:call", runId: "sub", turnIndex: 0, toolName: "grep", args: {}, timestamp: 300 },
+      { type: "run:end", runId: "root", exitCode: 0, timestamp: 400 },
+    ];
+    expect(filterEvents(events, { types: ["tool:call"], runId: "root" })).toHaveLength(1);
+    expect(filterEvents(events, { since: 200, until: 300 })).toHaveLength(2);
+  });
+
+  it("formats chronological timeline with subagent indentation and summary", async () => {
+    const { formatTimeline } = await import("./index.js");
+    const events: RunEvent[] = [
+      { type: "run:start", runId: "root", timestamp: 1000 },
+      { type: "turn:start", runId: "root", turnIndex: 0, timestamp: 1010 },
+      { type: "tool:call", runId: "root", turnIndex: 0, toolName: "read", toolCallId: "t1", args: { filePath: "a.ts" }, timestamp: 1020 },
+      { type: "tool:result", runId: "root", turnIndex: 0, toolName: "read", toolCallId: "t1", output: "ok", timestamp: 1055 },
+      { type: "subagent:spawn", runId: "root", childRunId: "sub-1", task: "inspect", timestamp: 1060 },
+      { type: "run:start", runId: "sub-1", parentRunId: "root", timestamp: 1065 },
+      { type: "run:end", runId: "sub-1", exitCode: 0, timestamp: 1100 },
+      { type: "usage:record", runId: "root", turnIndex: 0, inputTokens: 10, outputTokens: 20, costUsd: 0.002, timestamp: 1120 },
+      { type: "run:end", runId: "root", exitCode: 0, timestamp: 1150 },
+    ];
+    const timeline = formatTimeline(events);
+    expect(timeline).toContain("▶ run:start root");
+    expect(timeline).toContain("✓ read [35ms]: ok");
+    expect(timeline).toContain("  ▶ run:start sub-1 (parent=root)");
+    expect(timeline).toContain("Summary:");
+    expect(timeline).toContain("tokens 10/20");
+    expect(timeline).toContain("cost $0.002000");
+  });
 });
