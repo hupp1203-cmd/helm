@@ -239,4 +239,36 @@ describe("lookupPrice", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("includes Google Gemini pricing and OpenRouter google/gemini-* models with [1m] suffix normalization", () => {
+    expect(lookupPrice(DEFAULT_PRICES, "gemini", "gemini-2.5-pro")).toEqual({
+      input: 1.25,
+      cached: 0.3125,
+      output: 10.0,
+    });
+    expect(lookupPrice(DEFAULT_PRICES, "gemini", "gemini-2.5-pro[1m]")).toEqual({
+      input: 1.25,
+      cached: 0.3125,
+      output: 10.0,
+    });
+    expect(lookupPrice(DEFAULT_PRICES, "gemini", "gemini-2.5-flash[1m]")).toEqual({
+      input: 0.3,
+      cached: 0.075,
+      output: 2.5,
+    });
+    expect(lookupPrice(DEFAULT_PRICES, "gemini", "gemini-2.5-flash-lite").output).toBe(0.4);
+    expect(lookupPrice(DEFAULT_PRICES, "gemini", "gemini-2.0-flash").input).toBe(0.1);
+    expect(lookupPrice(DEFAULT_PRICES, "gemini", "gemini-3-pro").input).toBe(2.0);
+    expect(lookupPrice(DEFAULT_PRICES, "gemini", "gemini-3-flash").output).toBe(3.0);
+    expect(lookupPrice(DEFAULT_PRICES, "openrouter", "google/gemini-2.5-pro")).toEqual({
+      input: 1.25,
+      cached: 0.3125,
+      output: 10.0,
+    });
+    expect(lookupPrice(DEFAULT_PRICES, "openrouter", "google/gemini-2.5-flash")).toEqual({
+      input: 0.3,
+      cached: 0.075,
+      output: 2.5,
+    });
+  });
 });

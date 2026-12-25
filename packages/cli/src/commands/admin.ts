@@ -264,6 +264,10 @@ export async function runDoctorCommand(args: string[]): Promise<void> {
     anthropic: { env: "ANTHROPIC_API_KEY", configured: Boolean(process.env.ANTHROPIC_API_KEY) },
     openrouter: { env: "OPENROUTER_API_KEY", configured: Boolean(process.env.OPENROUTER_API_KEY) },
     groq: { env: "GROQ_API_KEY", configured: Boolean(process.env.GROQ_API_KEY) },
+    gemini: {
+      env: "GEMINI_API_KEY | GOOGLE_API_KEY",
+      configured: Boolean(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY),
+    },
     cloudbase: {
       env: "CLOUDBASE_API_KEY",
       baseUrlEnv: "CLOUDBASE_BASE_URL | CLOUDBASE_ENV_ID",
@@ -344,7 +348,7 @@ export async function runDoctorCommand(args: string[]): Promise<void> {
       probeProviderFlag ??
       (settings.provider && isPresetKind(settings.provider)
         ? settings.provider
-        : (["anthropic", "cloudbase-anthropic", "cloudbase", "deepseek", "openai", "openrouter", "groq", "custom"] as const).find(
+        : (["anthropic", "cloudbase-anthropic", "cloudbase", "deepseek", "openai", "gemini", "openrouter", "groq", "custom"] as const).find(
             (k) => providers[k].configured,
           ) ?? "ollama");
 
@@ -398,6 +402,7 @@ export async function runDoctorCommand(args: string[]): Promise<void> {
   console.log(`    ${providers.anthropic.configured ? "✓" : "○"} anthropic           (${providers.anthropic.env}: ${providers.anthropic.configured ? "set" : "unset"})`);
   console.log(`    ${providers.openrouter.configured ? "✓" : "○"} openrouter          (${providers.openrouter.env}: ${providers.openrouter.configured ? "set" : "unset"})`);
   console.log(`    ${providers.groq.configured ? "✓" : "○"} groq                (${providers.groq.env}: ${providers.groq.configured ? "set" : "unset"})`);
+  console.log(`    ${providers.gemini.configured ? "✓" : "○"} gemini              (${providers.gemini.env}: ${providers.gemini.configured ? "set" : "unset"})`);
   console.log(
     `    ${providers.cloudbase.configured ? "✓" : "○"} cloudbase           (CLOUDBASE_API_KEY: ${providers.cloudbase.hasApiKey ? "set" : "unset"}, CLOUDBASE_BASE_URL/CLOUDBASE_ENV_ID: ${providers.cloudbase.hasBaseUrl ? "set" : "unset"})`,
   );

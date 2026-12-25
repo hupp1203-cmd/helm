@@ -14,6 +14,7 @@ export type ReplProviderKind =
   | "openrouter"
   | "ollama"
   | "groq"
+  | "gemini"
   | "cloudbase"
   | "anthropic"
   | "cloudbase-anthropic"
@@ -24,6 +25,17 @@ export type PresetProviderKind = Exclude<ReplProviderKind, "scripted">;
 export type BudgetMode = "context-window" | "cumulative";
 
 export type ReasoningEffort = "low" | "medium" | "high";
+
+export interface ActiveProviderMeta {
+  provider: string;
+  model: string;
+}
+
+export interface FallbackNoticeInfo {
+  from: string;
+  to: string;
+  reason: string;
+}
 
 export interface McpServerFlag {
   name: string;
@@ -66,6 +78,10 @@ export interface ReplConfig {
   onSwitchModel?: (model: string) => void;
   /** Read normalized active model info from underlying primary provider (even when wrapped in FallbackProvider). */
   getModelInfo?: () => ModelInfo;
+  /** Read provider & model that served the most recent completion (tracks FallbackProvider active index). */
+  getActiveProviderMeta?: () => ActiveProviderMeta;
+  /** Register REPL listener for live FallbackProvider notices. */
+  setOnFallback?: (listener: (info: FallbackNoticeInfo) => void) => void;
   /** Enable Anthropic ephemeral prompt caching (--prompt-cache). */
   promptCaching?: boolean;
   /** Read current promptCaching flag from underlying provider. */

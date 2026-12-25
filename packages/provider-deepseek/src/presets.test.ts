@@ -10,19 +10,21 @@ import { AnthropicProvider } from "./anthropic-provider.js";
 import { OpenAICompatibleProvider } from "./openai-compatible-provider.js";
 
 describe("provider presets", () => {
-  it("lists all 9 supported presets with protocol metadata", () => {
+  it("lists all 10 supported presets with protocol metadata", () => {
     expect(VALID_PROVIDER_PRESETS).toEqual([
       "deepseek",
       "openai",
       "openrouter",
       "ollama",
       "groq",
+      "gemini",
       "cloudbase",
       "anthropic",
       "cloudbase-anthropic",
       "custom",
     ]);
     expect(isProviderPresetName("openrouter")).toBe(true);
+    expect(isProviderPresetName("gemini")).toBe(true);
     expect(isProviderPresetName("cloudbase")).toBe(true);
     expect(isProviderPresetName("anthropic")).toBe(true);
     expect(isProviderPresetName("cloudbase-anthropic")).toBe(true);
@@ -30,6 +32,7 @@ describe("provider presets", () => {
     expect(isProviderPresetName("unknown")).toBe(false);
     expect(PROVIDER_PRESETS.openrouter.defaultHeaders?.["X-Title"]).toBe("Helm");
     expect(PROVIDER_PRESETS.deepseek.protocol).toBe("openai");
+    expect(PROVIDER_PRESETS.gemini.protocol).toBe("openai");
     expect(PROVIDER_PRESETS.cloudbase.protocol).toBe("openai");
     expect(PROVIDER_PRESETS.anthropic.protocol).toBe("anthropic");
     expect(PROVIDER_PRESETS.anthropic.authStyle).toBe("x-api-key");
@@ -250,5 +253,53 @@ describe("provider presets", () => {
     expect(oai.getResponseFormat?.()).toEqual({ type: "json_object" });
     oai.setResponseFormat?.(undefined);
     expect(oai.getResponseFormat?.()).toBeUndefined();
+  });
+
+  it("supports the Google gemini preset with GEMINI_API_KEY / GOOGLE_API_KEY fallback, env overrides, and [1m] normalization", () => {
+    expect(isProviderPresetName("gemini")).toBe(true);
+    expect(PROVIDER_PRESETS.gemini).toMatchObject({
+      name: "gemini",
+      protocol: "openai",
+      baseURL: "https://generativelanguage.googleapis.com/v1beta/openai",
+      defaultModel: "gemini-2.5-flash",
+      apiKeyEnv: "GEMINI_API_KEY",
+      requiresApiKey: true,
+    });
+
+    // Missing key throws helpful error mentioning both env vars
+    expect(() => resolvePresetConfig("gemini", { env: {} })).toThrow(/GEMINI_API_KEY.*GOOGLE_API_KEY/);
+
+    // GOOGLE_API_KEY fallback + default baseURL/model
+    const viaGoogleKey = resolvePresetConfig("gemini", {
+      env: { GOOGLE_API_KEY: "AIza-google-fallback" },
+    });
+    expect(viaGoogleKey.apiKey).toBe("AIza-google-fallback");
+    expect(viaGoogleKey.baseURL).toBe("https://generativelanguage.googleapis.com/v1beta/openai");
+    expect(viaGoogleKey.model).toBe("gemini-2.5-flash");
+
+    // GEMINI_API_KEY overrides GOOGLE_API_KEY + GEMINI_BASE_URL / GEMINI_MODEL env overrides
+    const viaGeminiEnv = resolvePresetConfig("gemini", {
+      env: {
+        GEMINI_API_KEY: "AIza-primary",
+        GOOGLE_API_KEY: "AIza-fallback",
+        GEMINI_BASE_URL: "https://proxy.example.com/gemini/v1beta/openai",
+        GEMINI_MODEL: "gemini-2.5-pro[1m]",
+      },
+    });
+    expect(viaGeminiEnv.apiKey).toBe("AIza-primary");
+    expect(viaGeminiEnv.baseURL).toBe("https://proxy.example.com/gemini/v1beta/openai");
+    expect(viaGeminiEnv.model).toBe("gemini-2.5-pro");
+    expect(viaGeminiEnv.rawModel).toBe("gemini-2.5-pro[1m]");
+    expect(viaGeminiEnv.contextWindowHint).toBe(1_000_000);
+
+    // createProviderFromPreset constructs OpenAICompatibleProvider cleanly
+    const provider = createProviderFromPreset("gemini", {
+      env: { GEMINI_API_KEY: "AIza-live" },
+      model: "gemini-2.5-pro[1m]",
+    });
+    expect(provider).toBeInstanceOf(OpenAICompatibleProvider);
+    expect(provider.getModel()).toBe("gemini-2.5-pro");
+    expect(provider.getRawModel()).toBe("gemini-2.5-pro[1m]");
+    expect(provider.getContextWindowHint()).toBe(1_000_000);
   });
 });

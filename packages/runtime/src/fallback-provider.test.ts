@@ -108,4 +108,113 @@ describe("FallbackProvider", () => {
     const res = await fb2.send([{ role: "user", content: "hi" }]);
     expect(res.content).toBe("recovered");
   });
+
+  it("tracks getLastUsedIndex() and getLastUsedProvider() across primary and fallback successes", async () => {
+    let failPrimary = true;
+    const p1: Provider = {
+      async send() {
+        if (failPrimary) throw new Error("p1 unavailable");
+        return { role: "assistant", content: "from p1" };
+      },
+    };
+    const p2: Provider = {
+      async send() {
+        return { role: "assistant", content: "from p2" };
+      },
+    };
+
+    const fb = new FallbackProvider([p1, p2]);
+    // Initially points to primary
+    expect(fb.getLastUsedIndex()).toBe(0);
+    expect(fb.getLastUsedProvider()).toBe(p1);
+
+    // Fallback succeeds -> index becomes 1
+    const r1 = await fb.send([{ role: "user", content: "first" }]);
+    expect(r1.content).toBe("from p2");
+    expect(fb.getLastUsedIndex()).toBe(1);
+    expect(fb.getLastUsedProvider()).toBe(p2);
+
+    // Primary recovers -> index updates back to 0
+    failPrimary = false;
+    const r2 = await fb.send([{ role: "user", content: "second" }]);
+    expect(r2.content).toBe("from p1");
+    expect(fb.getLastUsedIndex()).toBe(0);
+    expect(fb.getLastUsedProvider()).toBe(p1);
+  });
+
+  it("respects shouldFallback predicate and rethrows non-fallback errors without calling backup", async () => {
+    const sendBackup = vi.fn(async () => ({ role: "assistant" as const, content: "backup" }));
+    const onFallback = vi.fn();
+    const authErr = Object.assign(new Error("invalid api key"), { code: "AUTH" });
+    const p1: Provider = {
+      async send() {
+        throw authErr;
+      },
+    };
+    const p2: Provider = { send: sendBackup };
+
+    const fb = new FallbackProvider([p1, p2], {
+      onFallback,
+      shouldFallback: (err, index) => {
+        expect(index).toBe(0);
+        return (err as { code?: string })?.code !== "AUTH";
+      },
+    });
+
+    await expect(fb.send([{ role: "user", content: "hi" }])).rejects.toBe(authErr);
+    expect(sendBackup).not.toHaveBeenCalled();
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(fb.getLastUsedIndex()).toBe(0);
+  });
+
+  it("forwards getRawModel, getContextWindowHint, promptCaching, responseFormat, and streamingBus", () => {
+    let cache1 = false;
+    let cache2 = false;
+    let fmt1: unknown = undefined;
+    let fmt2: unknown = undefined;
+    let bus1: unknown = undefined;
+    let bus2: unknown = undefined;
+
+    const p1 = {
+      getRawModel: () => "hy4-flash[1m]",
+      getContextWindowHint: () => 1_000_000,
+      getPromptCaching: () => cache1,
+      setPromptCaching: (v: boolean) => { cache1 = v; },
+      getResponseFormat: () => fmt1,
+      setResponseFormat: (f: unknown) => { fmt1 = f; },
+      setStreamingBus: (b: unknown) => { bus1 = b; },
+      async send() { return { role: "assistant" as const, content: "ok" }; },
+    };
+    const p2 = {
+      getRawModel: () => "backup-model",
+      getContextWindowHint: () => 128_000,
+      getPromptCaching: () => cache2,
+      setPromptCaching: (v: boolean) => { cache2 = v; },
+      getResponseFormat: () => fmt2,
+      setResponseFormat: (f: unknown) => { fmt2 = f; },
+      setStreamingBus: (b: unknown) => { bus2 = b; },
+      async send() { return { role: "assistant" as const, content: "ok" }; },
+    };
+
+    const fb = new FallbackProvider([p1, p2]);
+    expect(fb.getRawModel()).toBe("hy4-flash[1m]");
+    expect(fb.getContextWindowHint()).toBe(1_000_000);
+    expect(fb.getPromptCaching()).toBe(false);
+
+    fb.setPromptCaching(true);
+    expect(fb.getPromptCaching()).toBe(true);
+    expect(cache1).toBe(true);
+    expect(cache2).toBe(true);
+
+    const schemaFmt = { type: "json_object" };
+    fb.setResponseFormat(schemaFmt);
+    expect(fb.getResponseFormat()).toEqual(schemaFmt);
+    expect(fmt1).toEqual(schemaFmt);
+    expect(fmt2).toEqual(schemaFmt);
+
+    const mockBus = { emit: vi.fn() };
+    fb.setStreamingBus(mockBus);
+    expect(bus1).toBe(mockBus);
+    expect(bus2).toBe(mockBus);
+  });
 });

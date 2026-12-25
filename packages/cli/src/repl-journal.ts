@@ -111,6 +111,7 @@ export function createStreamAndJournalController(opts: {
   // avoiding double-printing the final assistant reply (which renderAssistantCard renders once).
   let pendingNonStreamedText: string | null = null;
   let callSeq = 0;
+  const activeSubagents = new Set<string>();
   const toolLineBuffers = new Map<string, string>();
   const pendingCalls = new Map<
     string,
@@ -180,6 +181,16 @@ export function createStreamAndJournalController(opts: {
 
   const unsubscribeStreaming = streamingBus?.on((event) => {
     if (isTurnAborted()) return;
+    // Isolate shared provider streamingBus while any child subagent is running so
+    // child LLM deltas never leak to parent stdout or corrupt parent turn state.
+    if (
+      activeSubagents.size > 0 &&
+      (event.type === "text_delta" ||
+        event.type === "thinking_delta" ||
+        event.type === "turn_start")
+    ) {
+      return;
+    }
     if (event.type === "turn_start") {
       if (event.turnIndex > 0) {
         handleInnerTurnStart(event.turnIndex);
@@ -384,6 +395,7 @@ export function createStreamAndJournalController(opts: {
   return {
     resetForNewTurn: () => {
       lastInnerTurnRestarted = 0;
+      activeSubagents.clear();
       resetInnerTurnStreamState();
     },
     flushLineBreak,
@@ -394,14 +406,27 @@ export function createStreamAndJournalController(opts: {
     clearPendingCalls: () => {
       pendingCalls.clear();
       toolLineBuffers.clear();
+      activeSubagents.clear();
     },
     handleSubagentEvent: (event: RunEvent) => {
+      const e = event as Record<string, unknown>;
+      if (e.type === "subagent:spawn") {
+        flushLineBreak();
+        if (typeof e.childRunId === "string" && e.childRunId) {
+          activeSubagents.add(e.childRunId);
+        }
+      } else if (e.type === "subagent:complete") {
+        if (typeof e.runId === "string" && e.runId) {
+          activeSubagents.delete(e.runId);
+        }
+      }
       const line = formatSubagentEvent(event, rootRunId);
       if (line) {
         status.emit(line);
       }
     },
     dispose: () => {
+      activeSubagents.clear();
       unsubscribeStreaming?.();
     },
   };

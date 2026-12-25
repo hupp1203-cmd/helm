@@ -117,6 +117,9 @@ export async function startRepl(config: ReplConfig): Promise<void> {
       },
     });
     let streamJournalRef: ReturnType<typeof createStreamAndJournalController> | null = null;
+    config.setOnFallback?.((info) => {
+      status.emit(theme.warning(`⚠ Provider fallback: ${info.from} → ${info.to} (${info.reason})`));
+    });
 
     const bootstrapped = bootstrapPermissionsAndTools({
       config,
@@ -125,17 +128,24 @@ export async function startRepl(config: ReplConfig): Promise<void> {
       workspaceRoot,
       onSubagentEvent: (ev) => { streamJournalRef?.handleSubagentEvent(ev); },
       resolveSubagentUsageMeta: (usage) => {
-        const deltaCost = usageTracker.recordTokens({
-          input_tokens: usage.inputTokens,
-          cached_tokens: usage.cachedTokens ?? 0,
-          cache_creation_tokens: usage.cacheCreationTokens ?? 0,
-          output_tokens: usage.outputTokens,
-          reasoning_tokens: usage.reasoningTokens ?? 0,
-        });
-        status.state.cost = usageTracker.getSessionCost().total_cost;
-        return {
+        const activeMeta = config.getActiveProviderMeta?.() ?? {
           provider: providerKind,
           model: modelName,
+        };
+        const deltaCost = usageTracker.recordTokens(
+          {
+            input_tokens: usage.inputTokens,
+            cached_tokens: usage.cachedTokens ?? 0,
+            cache_creation_tokens: usage.cacheCreationTokens ?? 0,
+            output_tokens: usage.outputTokens,
+            reasoning_tokens: usage.reasoningTokens ?? 0,
+          },
+          activeMeta,
+        );
+        status.state.cost = usageTracker.getSessionCost().total_cost;
+        return {
+          provider: activeMeta.provider,
+          model: activeMeta.model,
           costUsd: deltaCost.total_cost,
         };
       },

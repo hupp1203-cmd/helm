@@ -1467,4 +1467,101 @@ describe("SubagentStats, timeline metrics, report tables, and comparison row", (
     const cmpMd = formatComparisonMarkdown(cmp);
     expect(cmpMd).toContain("| Subagents | 0 | 2 | +2 | N/A |");
   });
+
+  it("prefers derived childUsage.costUsd when subagent:complete carries a zero costUsd placeholder", () => {
+    const events: RunEvent[] = [
+      { type: "run:start", runId: "root", timestamp: 1000 },
+      { type: "subagent:spawn", runId: "root", childRunId: "sub-zero", task: "check", timestamp: 1100 },
+      { type: "run:start", runId: "sub-zero", parentRunId: "root", timestamp: 1105 },
+      {
+        type: "usage:record",
+        runId: "sub-zero",
+        turnIndex: 0,
+        inputTokens: 1000,
+        outputTokens: 200,
+        costUsd: 0.0042,
+        timestamp: 1200,
+      },
+      {
+        type: "subagent:complete",
+        runId: "sub-zero",
+        parentRunId: "root",
+        exitCode: 0,
+        summary: "done",
+        turns: 1,
+        durationMs: 150,
+        costUsd: 0, // Zero placeholder must NOT mask derived childUsage.costUsd
+        timestamp: 1250,
+      },
+      { type: "run:end", runId: "root", exitCode: 0, timestamp: 1300 },
+    ];
+
+    const stats = computeStats(events);
+    expect(stats.totalCostUsd).toBe(0.0042);
+    expect(stats.subagentStats?.runs[0]?.costUsd).toBe(0.0042);
+    expect(stats.subagentStats?.totalCostUsd).toBe(0.0042);
+  });
+
+  it("supports TimelineFilterOptions (toolName, errorsOnly, runId) on formatTimeline", async () => {
+    const { formatTimeline } = await import("./index.js");
+    const events: RunEvent[] = [
+      { type: "run:start", runId: "root", timestamp: 1000 },
+      { type: "turn:start", runId: "root", turnIndex: 0, timestamp: 1010 },
+      { type: "tool:call", runId: "root", turnIndex: 0, toolName: "read", toolCallId: "t1", args: { path: "a.ts" }, timestamp: 1020 },
+      { type: "tool:result", runId: "root", turnIndex: 0, toolName: "read", toolCallId: "t1", output: "ok", timestamp: 1050 },
+      { type: "tool:call", runId: "root", turnIndex: 0, toolName: "bash", toolCallId: "t2", args: { command: "false" }, timestamp: 1060 },
+      { type: "tool:result", runId: "root", turnIndex: 0, toolName: "bash", toolCallId: "t2", output: "Error: exit 1", timestamp: 1120 },
+      { type: "permission:denied", runId: "root", turnIndex: 0, toolName: "write", reason: "plan mode", timestamp: 1130 },
+      { type: "error", runId: "root", message: "rate limited", errorType: "provider", errorCategory: "rate_limit", timestamp: 1140 },
+      { type: "retry", runId: "root", turnIndex: 0, phase: "attempt", attemptNumber: 2, maxAttempts: 3, errorMessage: "rate limited", delayMs: 50, timestamp: 1150 },
+      { type: "subagent:spawn", runId: "root", childRunId: "sub-a", task: "helper", timestamp: 1200 },
+      { type: "run:start", runId: "sub-a", parentRunId: "root", timestamp: 1205 },
+      { type: "tool:call", runId: "sub-a", turnIndex: 0, toolName: "read", toolCallId: "s1", args: { path: "b.ts" }, timestamp: 1210 },
+      { type: "tool:result", runId: "sub-a", turnIndex: 0, toolName: "read", toolCallId: "s1", output: "b-ok", timestamp: 1240 },
+      { type: "run:end", runId: "sub-a", exitCode: 0, timestamp: 1260 },
+      { type: "subagent:complete", runId: "sub-a", parentRunId: "root", exitCode: 0, summary: "ok", timestamp: 1265 },
+      { type: "subagent:spawn", runId: "root", childRunId: "sub-fail", task: "broken", timestamp: 1300 },
+      { type: "subagent:complete", runId: "sub-fail", parentRunId: "root", exitCode: 1, summary: "boom", timestamp: 1350 },
+      { type: "run:end", runId: "root", exitCode: 1, timestamp: 1400 },
+    ];
+
+    // 1. toolName filter: keeps matching tool calls/results + structural run/subagent frames
+    const readOnly = formatTimeline(events, { toolName: "read" });
+    expect(readOnly).toContain("▶ run:start root");
+    expect(readOnly).toContain("⚙ read(");
+    expect(readOnly).toContain("✓ read [30ms]");
+    expect(readOnly).toContain("🤖 spawn subagent sub-a");
+    expect(readOnly).toContain("🏁 subagent sub-a done");
+    expect(readOnly).toContain("■ run:end root exit=1");
+    expect(readOnly).not.toContain("⚙ bash(");
+    expect(readOnly).not.toContain("rate limited");
+    expect(readOnly).not.toContain("── turn 0 ──");
+
+    // 2. errorsOnly filter: keeps error/retry/perm denied/failed tool:result (with duration!)/failed subagent:complete + run:start/run:end
+    const errsOnly = formatTimeline(events, { errorsOnly: true });
+    expect(errsOnly).toContain("▶ run:start root");
+    expect(errsOnly).toContain("✗ bash [60ms]: Error: exit 1");
+    expect(errsOnly).toContain("⊘ perm denied write: plan mode");
+    expect(errsOnly).toContain("✗ error (rate_limit): rate limited");
+    expect(errsOnly).toContain("↻ retry attempt (2/3)");
+    expect(errsOnly).toContain("🏁 subagent sub-fail done exit=1");
+    expect(errsOnly).toContain("■ run:end root exit=1");
+    expect(errsOnly).not.toContain("⚙ read(");
+    expect(errsOnly).not.toContain("✓ read");
+    expect(errsOnly).not.toContain("🏁 subagent sub-a done exit=0");
+
+    // 3. runId filter: keeps events belonging to sub-a plus its subagent:spawn frame
+    const subOnly = formatTimeline(events, { runId: "sub-a" });
+    expect(subOnly).toContain("🤖 spawn subagent sub-a");
+    expect(subOnly).toContain("▶ run:start sub-a (parent=root)");
+    expect(subOnly).toContain("⚙ read(");
+    expect(subOnly).toContain("✓ read [30ms]: b-ok");
+    expect(subOnly).toContain("🏁 subagent sub-a done exit=0");
+    expect(subOnly).not.toContain("▶ run:start root");
+    expect(subOnly).not.toContain("⚙ bash(");
+    expect(subOnly).not.toContain("sub-fail");
+
+    // 4. Non-matching runId returns clean message
+    expect(formatTimeline(events, { runId: "does-not-exist" })).toBe("No matching events.");
+  });
 });

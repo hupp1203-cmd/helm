@@ -83,6 +83,9 @@ async function main(): Promise<void> {
     const { startRepl } = await import("../src/repl.js");
 
     const streamingBus = new StreamingBus();
+    let replFallbackListener:
+      | ((info: { from: string; to: string; reason: string }) => void)
+      | undefined;
     const built = await buildProvider({
       providerKind: parsed.providerKind,
       model: parsed.model,
@@ -94,6 +97,13 @@ async function main(): Promise<void> {
       stream: parsed.stream,
       fallbackProvider: parsed.fallbackProvider,
       fallbackModel: parsed.fallbackModel,
+      onFallback: (info) => {
+        if (replFallbackListener) {
+          replFallbackListener(info);
+        } else {
+          console.error(`⚠ Provider fallback: ${info.from} → ${info.to} (${info.reason})`);
+        }
+      },
       streamingBus,
       allowModuleFallback: true,
     });
@@ -116,6 +126,8 @@ async function main(): Promise<void> {
       onSetMaxTokens: built.onSetMaxTokens,
       onSwitchModel: built.onSwitchModel,
       getModelInfo: built.getModelInfo,
+      getActiveProviderMeta: built.getActiveProviderMeta,
+      setOnFallback: (listener) => { replFallbackListener = listener; },
       budgetMode: parsed.budgetMode,
       showThinking: parsed.showThinking,
       noToolStream: parsed.noToolStream,

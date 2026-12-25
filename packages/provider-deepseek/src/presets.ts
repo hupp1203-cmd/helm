@@ -33,6 +33,7 @@ export type ProviderPresetName =
   | "openrouter"
   | "ollama"
   | "groq"
+  | "gemini"
   | "cloudbase"
   | "anthropic"
   | "cloudbase-anthropic"
@@ -94,6 +95,14 @@ export const PROVIDER_PRESETS: Record<ProviderPresetName, ProviderPreset> = {
     apiKeyEnv: "GROQ_API_KEY",
     requiresApiKey: true,
   },
+  gemini: {
+    name: "gemini",
+    protocol: "openai",
+    baseURL: "https://generativelanguage.googleapis.com/v1beta/openai",
+    defaultModel: "gemini-2.5-flash",
+    apiKeyEnv: "GEMINI_API_KEY",
+    requiresApiKey: true,
+  },
   cloudbase: {
     name: "cloudbase",
     protocol: "openai",
@@ -136,6 +145,7 @@ export const VALID_PROVIDER_PRESETS: readonly ProviderPresetName[] = [
   "openrouter",
   "ollama",
   "groq",
+  "gemini",
   "cloudbase",
   "anthropic",
   "cloudbase-anthropic",
@@ -183,13 +193,21 @@ export function resolvePresetConfig(
       env.HELM_API_KEY?.trim() ||
       env.OPENAI_API_KEY?.trim() ||
       undefined;
+  } else if (presetName === "gemini") {
+    rawKey =
+      overrides.apiKey?.trim() ||
+      env.GEMINI_API_KEY?.trim() ||
+      env.GOOGLE_API_KEY?.trim() ||
+      undefined;
   } else {
     rawKey = overrides.apiKey?.trim() || env[preset.apiKeyEnv]?.trim() || undefined;
   }
 
   if (preset.requiresApiKey && !rawKey) {
+    const keyHint =
+      presetName === "gemini" ? "GEMINI_API_KEY (or GOOGLE_API_KEY)" : preset.apiKeyEnv;
     throw new Error(
-      `Provider "${preset.name}" requires ${preset.apiKeyEnv} env var or --api-key flag.`,
+      `Provider "${preset.name}" requires ${keyHint} env var or --api-key flag.`,
     );
   }
   const apiKey = rawKey || (presetName === "custom" ? "custom" : "ollama");
@@ -217,11 +235,16 @@ export function resolvePresetConfig(
         'Provider "custom" requires a base URL. Pass --base-url, or set HELM_BASE_URL or OPENAI_BASE_URL.',
       );
     }
+  } else if (presetName === "gemini") {
+    baseURL = overrides.baseURL?.trim() || env.GEMINI_BASE_URL?.trim() || preset.baseURL;
   } else {
     baseURL = overrides.baseURL?.trim() || preset.baseURL;
   }
 
-  const rawModelInput = overrides.model?.trim() || preset.defaultModel;
+  const rawModelInput =
+    overrides.model?.trim() ||
+    (presetName === "gemini" ? env.GEMINI_MODEL?.trim() : undefined) ||
+    preset.defaultModel;
   const normalized = normalizeModelId(rawModelInput);
   const model = normalized.apiModel || preset.defaultModel;
 

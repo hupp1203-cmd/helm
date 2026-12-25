@@ -96,9 +96,11 @@ export async function runReplayCommand(args: string[]): Promise<void> {
   let outputPath: string | undefined;
   let filterType: string | undefined;
   let filterRunId: string | undefined;
+  let filterTool: string | undefined;
+  let errorsOnly = false;
 
   const usage =
-    "Usage: helm replay <journal.jsonl> [--stats] [--timeline] [--json] [--export=md|html] [--output=<path>] [--filter=<type>] [--run-id=<id>]\n" +
+    "Usage: helm replay <journal.jsonl> [--stats] [--timeline] [--json] [--export=md|html] [--output=<path>] [--filter=<type>] [--filter-tool=<name>] [--errors-only] [--run-id=<id>]\n" +
     "       helm replay compare <baseline.jsonl> <candidate.jsonl> [--json] [--output=<path>]";
 
   for (const arg of args) {
@@ -111,6 +113,15 @@ export async function runReplayCommand(args: string[]): Promise<void> {
       showTimeline = true;
     } else if (arg === "--json") {
       asJson = true;
+    } else if (arg === "--errors-only") {
+      errorsOnly = true;
+    } else if (arg.startsWith("--filter-tool=")) {
+      const t = arg.slice("--filter-tool=".length).trim();
+      if (!t) {
+        console.error("Invalid --filter-tool: tool name cannot be empty.");
+        process.exit(1);
+      }
+      filterTool = t;
     } else if (arg.startsWith("--export=")) {
       const fmt = arg.slice("--export=".length).trim().toLowerCase();
       if (fmt !== "md" && fmt !== "html") {
@@ -155,10 +166,24 @@ export async function runReplayCommand(args: string[]): Promise<void> {
   } = await import("@helm/replay");
 
   const { events, warnings } = readJournal(resolve(journalFile));
+  const parsedTypes = filterType
+    ? filterType.split(",").map((s) => s.trim()).filter(Boolean)
+    : undefined;
   const filtered = filterEvents(events, {
-    types: filterType ? filterType.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
+    types: parsedTypes,
     runId: filterRunId,
   });
+
+  const timelineOpts =
+    filterTool || errorsOnly || filterRunId
+      ? {
+          ...(filterTool ? { toolName: filterTool } : {}),
+          ...(errorsOnly ? { errorsOnly: true } : {}),
+          ...(filterRunId ? { runId: filterRunId } : {}),
+        }
+      : undefined;
+  const timelineSource = parsedTypes ? filterEvents(events, { types: parsedTypes }) : events;
+  const effectiveTimeline = showTimeline || Boolean(filterTool) || errorsOnly;
 
   if (exportFormat) {
     for (const w of warnings) {
@@ -179,8 +204,8 @@ export async function runReplayCommand(args: string[]): Promise<void> {
 
   const stats = computeStats(filtered);
   if (asJson) {
-    const jsonOut = showTimeline
-      ? { timeline: formatTimeline(filtered), stats, warnings }
+    const jsonOut = effectiveTimeline
+      ? { timeline: formatTimeline(timelineSource, timelineOpts), stats, warnings }
       : showStats
         ? { stats, warnings }
         : { events: filtered, stats, warnings };
@@ -198,8 +223,8 @@ export async function runReplayCommand(args: string[]): Promise<void> {
     console.error(`[warn] line ${w.line}: ${w.message}`);
   }
 
-  if (showTimeline) {
-    const tl = formatTimeline(filtered);
+  if (effectiveTimeline) {
+    const tl = formatTimeline(timelineSource, timelineOpts);
     if (outputPath) {
       writeOutputFile(outputPath, tl);
       console.error(`Wrote timeline to ${resolve(outputPath)}`);

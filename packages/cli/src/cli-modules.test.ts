@@ -778,4 +778,82 @@ describe("CLI modular unit tests", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("mutes child text_delta, thinking_delta, and turn_start on shared streamingBus while a subagent is active and flushes line break on spawn", async () => {
+    expect(VALID_PROVIDER_KINDS).toContain("gemini");
+    expect(VALID_PRESET_KINDS).toContain("gemini");
+
+    const dir = mkdtempSync(join(tmpdir(), "helm-sub-mute-"));
+    const journal = new JsonlJournal(join(dir, "j.jsonl"));
+    await journal.open();
+    const stdoutWrites: string[] = [];
+    const writeSpy = vi
+      .spyOn(process.stdout, "write")
+      .mockImplementation(((chunk: string | Uint8Array) => {
+        stdoutWrites.push(String(chunk));
+        return true;
+      }) as typeof process.stdout.write);
+
+    try {
+      const emitted: string[] = [];
+      const status = createStatusController();
+      vi.spyOn(status, "emit").mockImplementation((line) => emitted.push(line));
+      const bus = new StreamingBus();
+      const ctrl = createStreamAndJournalController({
+        journal,
+        streamingBus: bus,
+        status,
+        rootRunId: "root-1",
+        getTurnCount: () => 1,
+        getShowThinking: () => true,
+        isTurnAborted: () => false,
+        isJournalClosed: () => false,
+      });
+
+      // Parent streams partial narration (no trailing newline)
+      bus.emit({ type: "text_delta", text: "Delegating task..." });
+      expect(ctrl.getStreamedTextThisTurn()).toBe(true);
+
+      // Subagent spawns -> flushes newline before spawn card & activates mute
+      ctrl.handleSubagentEvent({
+        type: "subagent:spawn",
+        runId: "root-1",
+        childRunId: "root-1-s1",
+        task: "Read secret token",
+        timestamp: Date.now(),
+      });
+      expect(stdoutWrites.join("")).toBe("Delegating task...\n");
+
+      // While subagent is active, child deltas are completely muted
+      const writesBeforeChild = stdoutWrites.length;
+      bus.emit({ type: "turn_start", turnIndex: 1 });
+      bus.emit({ type: "thinking_delta", text: "child internal thoughts" });
+      bus.emit({ type: "text_delta", text: "CHILD_RAW_OUTPUT_SHOULD_NOT_LEAK" });
+      expect(stdoutWrites.length).toBe(writesBeforeChild);
+      expect(status.state.thinkingChars).toBe(0);
+      expect(ctrl.getStreamedTextThisTurn()).toBe(true);
+
+      // Subagent completes -> unmutes for parent's next streamed turn
+      ctrl.handleSubagentEvent({
+        type: "subagent:complete",
+        runId: "root-1-s1",
+        parentRunId: "root-1",
+        exitCode: 0,
+        summary: "done",
+        turns: 1,
+        durationMs: 250,
+        costUsd: 0.0001,
+        timestamp: Date.now(),
+      });
+      bus.emit({ type: "text_delta", text: "Parent final reply" });
+      expect(stdoutWrites.join("")).toContain("Parent final reply");
+      expect(stdoutWrites.join("")).not.toContain("CHILD_RAW_OUTPUT_SHOULD_NOT_LEAK");
+      expect(stdoutWrites.join("")).not.toContain("child internal thoughts");
+      ctrl.dispose();
+    } finally {
+      writeSpy.mockRestore();
+      await journal.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

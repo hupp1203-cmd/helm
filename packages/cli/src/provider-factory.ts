@@ -8,6 +8,8 @@ import {
 import type { ConfigurableProvider, ResponseFormatOption } from "@helm/provider-deepseek";
 import { loadScriptMessages } from "./cli-config.js";
 import type {
+  ActiveProviderMeta,
+  FallbackNoticeInfo,
   ModelInfo,
   PresetProviderKind,
   ReasoningEffort,
@@ -26,6 +28,7 @@ export interface BuildProviderOptions {
   stream?: boolean;
   fallbackProvider?: PresetProviderKind;
   fallbackModel?: string;
+  onFallback?: (info: FallbackNoticeInfo) => void;
   scriptPath?: string;
   streamingBus?: StreamingBus;
   allowModuleFallback?: boolean;
@@ -42,6 +45,7 @@ export interface BuiltProvider {
   promptCaching?: boolean;
   onSwitchModel?: (model: string) => void;
   getModelInfo?: () => ModelInfo;
+  getActiveProviderMeta?: () => ActiveProviderMeta;
   getMaxTokens?: () => number | undefined;
   onSetMaxTokens?: (maxTokens: number) => void;
   getPromptCaching?: () => boolean | undefined;
@@ -51,13 +55,15 @@ export async function buildProvider(opts: BuildProviderOptions): Promise<BuiltPr
   if (opts.providerKind === "scripted") {
     const messages = opts.scriptPath ? loadScriptMessages(opts.scriptPath) : [];
     const scripted = new ScriptedProvider(messages);
+    const scriptedModel = opts.model ?? "scripted";
     return {
       provider: scripted,
       providerName: "scripted",
-      model: opts.model ?? "scripted",
-      rawModel: opts.model ?? "scripted",
+      model: scriptedModel,
+      rawModel: scriptedModel,
       maxTokens: opts.maxTokens,
       baseUrl: opts.baseUrl,
+      getActiveProviderMeta: () => ({ provider: "scripted", model: scriptedModel }),
     };
   }
 
@@ -110,7 +116,8 @@ export async function buildProvider(opts: BuildProviderOptions): Promise<BuiltPr
   const getPromptCaching = (): boolean | undefined => primary.getPromptCaching?.();
 
   if (opts.fallbackProvider) {
-    const fallback: ConfigurableProvider = mod.createProviderFromPreset(opts.fallbackProvider, {
+    const fallbackKind = opts.fallbackProvider;
+    const fallback: ConfigurableProvider = mod.createProviderFromPreset(fallbackKind, {
       model: opts.fallbackModel,
       maxTokens: opts.maxTokens,
       streamingBus: opts.streamingBus,
@@ -119,10 +126,24 @@ export async function buildProvider(opts: BuildProviderOptions): Promise<BuiltPr
       ...(opts.stream !== undefined ? { stream: opts.stream } : {}),
       ...(opts.reasoningEffort !== undefined ? { reasoningEffort: opts.reasoningEffort } : {}),
     });
-    const wrapped = new FallbackProvider([primary, fallback]);
+    const wrapped = new FallbackProvider([primary, fallback], {
+      onFallback: ({ error }) => {
+        opts.onFallback?.({
+          from: `${opts.providerKind}/${primary.getModel()}`,
+          to: `${fallbackKind}/${fallback.getModel()}`,
+          reason: error.message,
+        });
+      },
+    });
+    const getActiveProviderMeta = (): ActiveProviderMeta => {
+      if (wrapped.getLastUsedIndex() === 1) {
+        return { provider: fallbackKind, model: fallback.getModel() };
+      }
+      return { provider: opts.providerKind, model: primary.getModel() };
+    };
     return {
       provider: wrapped,
-      providerName: `${activeModel} (fallback: ${opts.fallbackProvider}/${fallback.getModel()})`,
+      providerName: `${activeModel} (fallback: ${fallbackKind}/${fallback.getModel()})`,
       model: activeModel,
       rawModel: primary.getRawModel(),
       contextWindowHint: primary.getContextWindowHint() ?? resolvedPrimary.contextWindowHint,
@@ -131,6 +152,7 @@ export async function buildProvider(opts: BuildProviderOptions): Promise<BuiltPr
       promptCaching: getPromptCaching(),
       onSwitchModel: (nextModel: string) => primary.setModel(nextModel),
       getModelInfo,
+      getActiveProviderMeta,
       getMaxTokens: () => primary.getMaxTokens(),
       onSetMaxTokens: (n: number) => {
         primary.setMaxTokens(n);
@@ -151,6 +173,7 @@ export async function buildProvider(opts: BuildProviderOptions): Promise<BuiltPr
     promptCaching: getPromptCaching(),
     onSwitchModel: (nextModel: string) => primary.setModel(nextModel),
     getModelInfo,
+    getActiveProviderMeta: () => ({ provider: opts.providerKind, model: primary.getModel() }),
     getMaxTokens: () => primary.getMaxTokens(),
     onSetMaxTokens: (n: number) => primary.setMaxTokens(n),
     getPromptCaching,

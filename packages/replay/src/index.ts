@@ -589,10 +589,13 @@ function computeSubagentStats(
       ce?.outputTokens !== undefined && Number.isFinite(ce.outputTokens)
         ? ce.outputTokens
         : childUsage?.outputTokens ?? 0;
+    const completeCost =
+      ce?.costUsd !== undefined && Number.isFinite(ce.costUsd) ? ce.costUsd : undefined;
+    const derivedCost = childUsage?.costUsd ?? 0;
     const costUsd = roundTotalCost(
-      ce?.costUsd !== undefined && Number.isFinite(ce.costUsd)
-        ? ce.costUsd
-        : childUsage?.costUsd ?? 0,
+      completeCost !== undefined && (completeCost > 0 || derivedCost <= 0)
+        ? completeCost
+        : derivedCost,
     );
     const timedOut = Boolean(ce?.timedOut);
     const budgetExceeded = Boolean(ce?.budgetExceeded);
@@ -907,6 +910,15 @@ type TimelineKind =
   | "error"
   | "usage";
 
+export interface TimelineFilterOptions {
+  /** Retain matching tool:call/tool:result events plus structural run/subagent frames. */
+  toolName?: string;
+  /** Retain errors, retries, permission denials, failed tool results, and failed run/subagent completions plus structural run frames. */
+  errorsOnly?: boolean;
+  /** Retain events belonging to this runId (or subagent:spawn whose childRunId matches). */
+  runId?: string;
+}
+
 interface TimelineEntry {
   rel: string;
   indent: string;
@@ -914,7 +926,63 @@ interface TimelineEntry {
   kind: TimelineKind;
 }
 
-function buildTimelineEntries(events: RunEvent[]): TimelineEntry[] {
+function matchesTimelineRunId(ev: RunEvent, runId: string): boolean {
+  if ("runId" in ev && ev.runId === runId) return true;
+  if (ev.type === "subagent:spawn" && ev.childRunId === runId) return true;
+  return false;
+}
+
+function matchesTimelineFilter(ev: RunEvent, options?: TimelineFilterOptions): boolean {
+  if (!options) return true;
+  const { toolName, errorsOnly, runId } = options;
+
+  if (runId !== undefined && !matchesTimelineRunId(ev, runId)) {
+    return false;
+  }
+
+  if (errorsOnly) {
+    if (ev.type === "run:start" || ev.type === "run:end" || ev.type === "run:cancelled") {
+      return true;
+    }
+    if (ev.type === "error" || ev.type === "retry") {
+      return true;
+    }
+    if (ev.type === "permission:denied") {
+      return toolName === undefined || ev.toolName === toolName;
+    }
+    if (ev.type === "tool:result") {
+      const outputStr = typeof ev.output === "string" ? ev.output : String(ev.output ?? "");
+      if (!outputStr.startsWith("Error:")) return false;
+      return toolName === undefined || ev.toolName === toolName;
+    }
+    if (ev.type === "subagent:complete") {
+      return ev.exitCode !== 0 || Boolean(ev.timedOut) || Boolean(ev.budgetExceeded);
+    }
+    return false;
+  }
+
+  if (toolName !== undefined) {
+    if (
+      ev.type === "run:start" ||
+      ev.type === "run:end" ||
+      ev.type === "subagent:spawn" ||
+      ev.type === "subagent:complete"
+    ) {
+      return true;
+    }
+    if (ev.type === "tool:call" || ev.type === "tool:result") {
+      return ev.toolName === toolName;
+    }
+    return false;
+  }
+
+  return true;
+}
+
+function buildTimelineEntries(
+  events: RunEvent[],
+  options?: TimelineFilterOptions,
+): TimelineEntry[] {
   if (events.length === 0) return [];
 
   const usageAnalysis = analyzeUsageEvents(events);
@@ -948,6 +1016,21 @@ function buildTimelineEntries(events: RunEvent[]): TimelineEntry[] {
     } else if (ev.type === "run:start" && ev.parentRunId) {
       parentByRun.set(ev.runId, ev.parentRunId);
       depthByRun.delete(ev.runId);
+    }
+
+    // Track tool start timestamps even when tool:call itself is filtered out
+    // (e.g. errorsOnly: true) so failed tool:result still reports accurate duration.
+    if (ev.type === "tool:call") {
+      const key = `${ev.runId}:${ev.toolCallId ?? ev.toolName}`;
+      toolStartTs.set(key, ev.timestamp);
+    }
+
+    if (!matchesTimelineFilter(ev, options)) {
+      if (ev.type === "tool:result") {
+        const key = `${ev.runId}:${ev.toolCallId ?? ev.toolName}`;
+        toolStartTs.delete(key);
+      }
+      continue;
     }
 
     const evRunId = "runId" in ev ? ev.runId : undefined;
@@ -988,8 +1071,6 @@ function buildTimelineEntries(events: RunEvent[]): TimelineEntry[] {
         });
         break;
       case "tool:call": {
-        const key = `${ev.runId}:${ev.toolCallId ?? ev.toolName}`;
-        toolStartTs.set(key, ev.timestamp);
         const args = truncateInline(JSON.stringify(ev.args ?? {}), 56);
         entries.push({
           rel,
@@ -1155,15 +1236,22 @@ function formatSummaryLine(events: RunEvent[], stats: RunSummary): string {
   return `Summary: ${summaryParts.join(" · ")}`;
 }
 
-/** Render a chronological execution tree with subagent nesting, tool timing, and summary footer. */
-export function formatTimeline(events: RunEvent[]): string {
+/** Render a chronological execution tree with subagent nesting, tool timing, optional filtering, and summary footer. */
+export function formatTimeline(
+  events: RunEvent[],
+  options?: TimelineFilterOptions,
+): string {
   if (events.length === 0) return "No events.";
 
-  const entries = buildTimelineEntries(events);
+  const entries = buildTimelineEntries(events, options);
+  if (entries.length === 0) return "No matching events.";
   const lines = entries.map((e) => `${e.rel} ${e.indent}${e.text}`);
-  const stats = computeStats(events);
-  lines.push(formatSummaryLine(events, stats));
-
+  const statsEvents =
+    options?.runId !== undefined
+      ? events.filter((ev) => matchesTimelineRunId(ev, options.runId!))
+      : events;
+  const stats = computeStats(statsEvents);
+  lines.push(formatSummaryLine(statsEvents, stats));
   return lines.join("\n");
 }
 

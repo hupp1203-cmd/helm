@@ -168,4 +168,33 @@ describe("probeProvider", () => {
     expect(configRes.errorCategory).toBe("config");
     expect(configRes.error).toContain("ANTHROPIC_API_KEY");
   });
+
+  it("probes Google gemini preset via OpenAI-compatible endpoint with GOOGLE_API_KEY fallback and [1m] normalization", async () => {
+    const calls: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      calls.push({
+        url: String(input),
+        headers: (init?.headers ?? {}) as Record<string, string>,
+        body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+      });
+      return new Response(JSON.stringify({ id: "cmpl_gem", choices: [] }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const res = await probeProvider({
+      provider: "gemini",
+      env: { GOOGLE_API_KEY: "AIza-secret-probe" },
+      model: "gemini-2.5-pro[1m]",
+      fetchFn,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.provider).toBe("gemini");
+    expect(res.protocol).toBe("openai");
+    expect(res.model).toBe("gemini-2.5-pro");
+    expect(res.requestedModel).toBe("gemini-2.5-pro[1m]");
+    expect(res.baseUrl).toBe("https://generativelanguage.googleapis.com/v1beta/openai");
+    expect(JSON.stringify(res)).not.toContain("AIza-secret-probe");
+    expect(calls[0]?.url).toBe("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions");
+    expect(calls[0]?.headers["Authorization"]).toBe("Bearer AIza-secret-probe");
+    expect(calls[0]?.body.model).toBe("gemini-2.5-pro");
+  });
 });

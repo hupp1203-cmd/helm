@@ -1,3 +1,4 @@
+import * as dns from "node:dns/promises";
 import * as net from "node:net";
 import type { Tool } from "@helm/core";
 import { RiskLevel } from "@helm/core";
@@ -24,13 +25,15 @@ function isPrivateIPv4(ip: string): boolean {
 }
 
 function isPrivateIPv6(ip: string): boolean {
-  const lower = ip.toLowerCase();
+  const lower = ip.toLowerCase().split("%")[0]!;
   if (lower === "::1" || lower === "::") return true;
+  if (/^(?:0+:){7}0*[01]$/.test(lower)) return true; // expanded :: or ::1
   if (lower.startsWith("fc") || lower.startsWith("fd")) return true; // fc00::/7
   if (/^fe[89ab]/.test(lower)) return true; // fe80::/10
   if (lower.startsWith("ff")) return true; // ff00::/8 multicast
-  if (lower.startsWith("::ffff:")) {
-    const rest = lower.slice(7);
+  const v4Mapped = lower.match(/^(?:::|(?:0+:){5})ffff:(.+)$/);
+  if (v4Mapped) {
+    const rest = v4Mapped[1]!;
     if (net.isIPv4(rest)) return isPrivateIPv4(rest);
     const hexMatch = rest.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
     if (hexMatch) {
@@ -42,6 +45,28 @@ function isPrivateIPv6(ip: string): boolean {
     return true;
   }
   return false;
+}
+
+function extractNormalizedHost(parsed: URL): string {
+  const rawHost = parsed.hostname.toLowerCase();
+  const unwrapped =
+    rawHost.startsWith("[") && rawHost.endsWith("]")
+      ? rawHost.slice(1, -1)
+      : rawHost;
+  // Strip trailing DNS root dots (e.g. "localhost." -> "localhost") to prevent FQDN bypasses
+  return unwrapped.replace(/\.+$/, "");
+}
+
+function isBlockedIpAddress(rawIp: string): string | null {
+  const ip = rawIp.trim().split("%")[0]!.toLowerCase();
+  const version = net.isIP(ip);
+  if (version === 4) {
+    return isPrivateIPv4(ip) ? `Private or loopback IPv4 address "${ip}" is blocked` : null;
+  }
+  if (version === 6) {
+    return isPrivateIPv6(ip) ? `Private or loopback IPv6 address "${ip}" is blocked` : null;
+  }
+  return `Unrecognized IP address "${rawIp}" is blocked`;
 }
 
 /**
@@ -60,12 +85,7 @@ export function isBlockedUrl(urlStr: string): string | null {
     return `Unsupported protocol "${parsed.protocol}" (only http: and https: are allowed)`;
   }
 
-  const rawHost = parsed.hostname.toLowerCase();
-  const unwrapped = rawHost.startsWith("[") && rawHost.endsWith("]")
-    ? rawHost.slice(1, -1)
-    : rawHost;
-  // Strip trailing DNS root dots (e.g. "localhost." -> "localhost") to prevent FQDN bypasses
-  const host = unwrapped.replace(/\.+$/, "");
+  const host = extractNormalizedHost(parsed);
 
   if (!host) return "URL hostname is empty";
   if (host === "localhost" || host.endsWith(".localhost")) {
@@ -125,6 +145,20 @@ export interface WebFetchToolOptions {
   fetcher?: typeof fetch;
   maxBytes?: number;
   timeoutMs?: number;
+  /**
+   * Resolve DNS before every HTTP request and redirect hop to block hostnames
+   * resolving to private/loopback/link-local/reserved IPs.
+   * Defaults to `opts.fetcher === undefined` (enabled in production; offline for
+   * custom mock fetchers unless `resolveDns: true` or `dnsLookup` is provided).
+   */
+  resolveDns?: boolean;
+  /** Injectable DNS resolver returning all resolved IPv4/IPv6 addresses for a hostname. */
+  dnsLookup?: (hostname: string) => Promise<string[]>;
+}
+
+async function defaultDnsLookup(hostname: string): Promise<string[]> {
+  const records = await dns.lookup(hostname, { all: true });
+  return records.map((r) => r.address);
 }
 
 async function readBodyCapped(
@@ -174,6 +208,40 @@ export function createWebFetchTool(opts: WebFetchToolOptions = {}): Tool {
   const fetcher = opts.fetcher ?? globalThis.fetch;
   const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
   const defaultTimeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const shouldResolveDns =
+    opts.resolveDns ?? (opts.dnsLookup !== undefined || opts.fetcher === undefined);
+  const lookupFn = opts.dnsLookup ?? defaultDnsLookup;
+
+  const checkUrlWithDns = async (urlStr: string): Promise<string | null> => {
+    const staticBlock = isBlockedUrl(urlStr);
+    if (staticBlock) return staticBlock;
+    if (!shouldResolveDns) return null;
+
+    const host = extractNormalizedHost(new URL(urlStr));
+    if (net.isIP(host) !== 0) {
+      return null;
+    }
+
+    let addresses: string[];
+    try {
+      addresses = await lookupFn(host);
+    } catch (err) {
+      return `DNS lookup failed for "${host}": ${err instanceof Error ? err.message : String(err)}`;
+    }
+
+    if (!Array.isArray(addresses) || addresses.length === 0) {
+      return `DNS lookup returned no addresses for "${host}"`;
+    }
+
+    for (const addr of addresses) {
+      const ipBlock = isBlockedIpAddress(addr);
+      if (ipBlock) {
+        return `Hostname "${host}" resolved to blocked address (${ipBlock})`;
+      }
+    }
+
+    return null;
+  };
 
   return {
     name: "web_fetch",
@@ -202,7 +270,7 @@ export function createWebFetchTool(opts: WebFetchToolOptions = {}): Tool {
       }
 
       let currentUrl = initialUrl;
-      const initialBlock = isBlockedUrl(currentUrl);
+      const initialBlock = await checkUrlWithDns(currentUrl);
       if (initialBlock) return `Error: blocked URL — ${initialBlock}`;
 
       const timeoutSignal = AbortSignal.timeout(timeoutMs);
@@ -222,24 +290,33 @@ export function createWebFetchTool(opts: WebFetchToolOptions = {}): Tool {
 
           if (response.status >= 300 && response.status < 400) {
             const location = response.headers.get("location");
+            // Always cancel 3xx body so sockets never leak on redirect or error exits
+            await response.body?.cancel().catch(() => {});
             if (!location) {
               return `Error: redirect response (${response.status}) missing Location header`;
             }
             if (hop === MAX_REDIRECTS) {
               return `Error: exceeded maximum redirects (${MAX_REDIRECTS})`;
             }
-            const nextUrl = new URL(location, currentUrl).toString();
-            const redirectBlock = isBlockedUrl(nextUrl);
+            let nextUrl: string;
+            try {
+              nextUrl = new URL(location, currentUrl).toString();
+            } catch {
+              return `Error: invalid redirect Location "${location}"`;
+            }
+            const redirectBlock = await checkUrlWithDns(nextUrl);
             if (redirectBlock) {
               return `Error: blocked redirect URL — ${redirectBlock}`;
             }
-            await response.body?.cancel().catch(() => {});
             currentUrl = nextUrl;
             continue;
           }
 
           const finalUrl = response.url || currentUrl;
-          const finalBlock = isBlockedUrl(finalUrl);
+          const finalBlock =
+            finalUrl !== currentUrl
+              ? await checkUrlWithDns(finalUrl)
+              : isBlockedUrl(finalUrl);
           if (finalBlock) {
             await response.body?.cancel().catch(() => {});
             return `Error: blocked final URL — ${finalBlock}`;

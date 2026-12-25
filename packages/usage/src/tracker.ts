@@ -2,7 +2,7 @@
 
 import type { TokenUsage, CostBreakdown, BudgetConfig, BudgetCheckResult, UsageRecord, PriceTable, ModelPrice } from "./types.js";
 import { calculateCost } from "./cost.js";
-import { lookupPrice, loadPriceTable } from "./prices.js";
+import { lookupPrice, loadPriceTable, normalizeModelName } from "./prices.js";
 import { checkBudget, loadBudgetConfig } from "./budget.js";
 import { UsageStorage } from "./storage.js";
 
@@ -114,9 +114,14 @@ export class UsageTracker {
 
   /**
    * Record token usage from an API response using incremental cost calculation.
+   * Optional `override` prices this turn using a different provider/model
+   * (e.g., a fallback provider turn) without mutating the primary session model.
    * Returns the incremental CostBreakdown for this turn (zero-cost if disabled).
    */
-  recordTokens(tokens: TokenUsage): CostBreakdown {
+  recordTokens(
+    tokens: TokenUsage,
+    override?: { provider?: string; model?: string },
+  ): CostBreakdown {
     if (!this.enabled) {
       return {
         input_cost: 0,
@@ -138,7 +143,14 @@ export class UsageTracker {
     this.sessionTokens.output_tokens += tokens.output_tokens;
     this.sessionTokens.reasoning_tokens += tokens.reasoning_tokens;
 
-    const price = this.getPrice();
+    const effectiveProvider = override?.provider?.trim() || this.provider;
+    const effectiveModel = override?.model?.trim()
+      ? normalizeModelName(override.model)
+      : this.model;
+    const price =
+      effectiveProvider === this.provider && effectiveModel === this.model
+        ? this.getPrice()
+        : lookupPrice(this.priceTable, effectiveProvider, effectiveModel);
     const deltaCost = calculateCost(tokens, price);
     this.sessionCost.input_cost = roundCost(this.sessionCost.input_cost + deltaCost.input_cost);
     this.sessionCost.cached_cost = roundCost(this.sessionCost.cached_cost + deltaCost.cached_cost);

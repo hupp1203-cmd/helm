@@ -335,10 +335,12 @@ export async function runAskMode(rawArgs: string[], base: HelmSettings): Promise
   }
 
   const streamingBus = new StreamingBus();
+  const activeSubagents = new Set<string>();
   let wroteThinking = false;
   let unsubscribeThinking: (() => void) | undefined;
   if (showThinking && outputFormat === "text") {
     unsubscribeThinking = streamingBus.on((ev) => {
+      if (activeSubagents.size > 0) return;
       if (ev.type === "thinking_delta") {
         wroteThinking = true;
         process.stderr.write(ev.text);
@@ -386,6 +388,9 @@ export async function runAskMode(rawArgs: string[], base: HelmSettings): Promise
     stream,
     fallbackProvider,
     fallbackModel,
+    onFallback: (info) => {
+      console.error(`⚠ Provider fallback: ${info.from} → ${info.to} (${info.reason})`);
+    },
     scriptPath,
     streamingBus,
     allowModuleFallback: false,
@@ -507,16 +512,23 @@ export async function runAskMode(rawArgs: string[], base: HelmSettings): Promise
     totalCachedTokens += usage.cachedTokens ?? 0;
     totalCacheCreationTokens += usage.cacheCreationTokens ?? 0;
     totalReasoningTokens += usage.reasoningTokens ?? 0;
-    const deltaCost = usageTracker.recordTokens({
-      input_tokens: usage.inputTokens,
-      cached_tokens: usage.cachedTokens ?? 0,
-      cache_creation_tokens: usage.cacheCreationTokens ?? 0,
-      output_tokens: usage.outputTokens,
-      reasoning_tokens: usage.reasoningTokens ?? 0,
-    });
-    return {
+    const activeMeta = built.getActiveProviderMeta?.() ?? {
       provider: providerKind,
       model: built.model,
+    };
+    const deltaCost = usageTracker.recordTokens(
+      {
+        input_tokens: usage.inputTokens,
+        cached_tokens: usage.cachedTokens ?? 0,
+        cache_creation_tokens: usage.cacheCreationTokens ?? 0,
+        output_tokens: usage.outputTokens,
+        reasoning_tokens: usage.reasoningTokens ?? 0,
+      },
+      activeMeta,
+    );
+    return {
+      provider: activeMeta.provider,
+      model: activeMeta.model,
       costUsd: deltaCost.total_cost,
     };
   };
@@ -532,6 +544,13 @@ export async function runAskMode(rawArgs: string[], base: HelmSettings): Promise
       signal: sigintController.signal,
       ...(subagentTimeoutMs !== undefined ? { timeoutMs: subagentTimeoutMs } : {}),
       ...(subagentMaxCostUsd !== undefined ? { maxCostUsd: subagentMaxCostUsd } : {}),
+      onEvent: (event) => {
+        if (event.type === "subagent:spawn" && event.childRunId) {
+          activeSubagents.add(event.childRunId);
+        } else if (event.type === "subagent:complete" && event.runId) {
+          activeSubagents.delete(event.runId);
+        }
+      },
       agentLoopOptions: { resolveUsageMeta },
     });
     toolRuntime.register(createSubagentTool(subagentRuntime, runId, 0));
@@ -713,13 +732,17 @@ export async function runAskMode(rawArgs: string[], base: HelmSettings): Promise
 
   const costUsd = usageTracker.getSessionCost().total_cost;
   const totalTurns = priorTurns + runTurns;
+  const finalMeta = built.getActiveProviderMeta?.() ?? {
+    provider: providerKind,
+    model: built.model,
+  };
 
   sessionStore.save({
     id: sessionId,
     title: rawPrompt.replace(/\s+/g, " ").trim().slice(0, 60) || sessionId,
     workspaceRoot,
-    provider: providerKind,
-    model: built.model,
+    provider: finalMeta.provider,
+    model: finalMeta.model,
     createdAt,
     updatedAt: new Date().toISOString(),
     turnCount: totalTurns,
@@ -729,8 +752,8 @@ export async function runAskMode(rawArgs: string[], base: HelmSettings): Promise
 
   const payload = {
     sessionId,
-    provider: providerKind,
-    model: built.model,
+    provider: finalMeta.provider,
+    model: finalMeta.model,
     response,
     ...(responseFormat !== undefined
       ? {

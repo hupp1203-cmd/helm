@@ -25,6 +25,7 @@ export const VALID_PROVIDER_KINDS: readonly ReplProviderKind[] = [
   "openrouter",
   "ollama",
   "groq",
+  "gemini",
   "cloudbase",
   "anthropic",
   "cloudbase-anthropic",
@@ -37,6 +38,7 @@ export const VALID_PRESET_KINDS: readonly PresetProviderKind[] = [
   "openrouter",
   "ollama",
   "groq",
+  "gemini",
   "cloudbase",
   "anthropic",
   "cloudbase-anthropic",
@@ -462,7 +464,7 @@ Usage:
   helm init [--force] [--workspace=<dir>]               Scaffold .helm/settings.json and memory template
   helm run <tools.json> <script.jsonl> <perms.json> [runId] [flags]
   helm plugin <add <pkg> | list | remove <name>>        Manage installed plugins
-  helm replay <journal.jsonl> [--stats] [--timeline] [--json] [--export=md|html] [--output=<path>] [--filter=<type>] [--run-id=<id>]
+  helm replay <journal.jsonl> [--stats] [--timeline] [--json] [--export=md|html] [--output=<path>] [--filter=<type>] [--filter-tool=<name>] [--errors-only] [--run-id=<id>]
   helm replay compare <baseline.jsonl> <candidate.jsonl> [--json] [--output=<path>]
   helm eval <suite.json> [--json] [--markdown] [--output=<path>] [--concurrency=<n>] [--retries=<n>] [--provider=...]
 
@@ -471,8 +473,8 @@ Global flags:
   -v, --version                                         Show version number
 
 Provider flags (REPL, ask & eval):
-  --provider=<scripted|deepseek|openai|openrouter|ollama|groq|cloudbase|anthropic|cloudbase-anthropic|custom>
-  --fallback-provider=<deepseek|openai|openrouter|ollama|groq|cloudbase|anthropic|cloudbase-anthropic|custom>
+  --provider=<scripted|deepseek|openai|openrouter|ollama|groq|gemini|cloudbase|anthropic|cloudbase-anthropic|custom>
+  --fallback-provider=<deepseek|openai|openrouter|ollama|groq|gemini|cloudbase|anthropic|cloudbase-anthropic|custom>
   --fallback-model=<name>                               Model override for fallback provider
   --model=<name>                                        Model identifier (supports [1m]/[200k] suffix)
   --api-key=<key>                                       API key (overrides provider env var)

@@ -404,4 +404,52 @@ describe("UsageTracker", () => {
     // Current session stays intact
     expect(tracker.getWeeklyStats().sessions).toBe(1);
   });
+
+  it("prices fallback turns via recordTokens(tokens, override) without mutating primary provider/model", () => {
+    const tracker = new UsageTracker("deepseek", "deepseek-chat", {
+      storageDir: tempDir,
+    });
+
+    // Turn 1: primary deepseek-chat (in $0.14/M, out $0.28/M)
+    const t1 = tracker.recordTokens({
+      input_tokens: 1_000_000,
+      cached_tokens: 0,
+      output_tokens: 0,
+      reasoning_tokens: 0,
+    });
+    expect(t1.total_cost).toBeCloseTo(0.14, 6);
+
+    // Turn 2: fallback to gemini/gemini-2.5-pro[1m] (in $1.25/M, out $10.0/M)
+    const t2 = tracker.recordTokens(
+      {
+        input_tokens: 1_000_000,
+        cached_tokens: 0,
+        output_tokens: 100_000,
+        reasoning_tokens: 0,
+      },
+      { provider: "gemini", model: "gemini-2.5-pro[1m]" },
+    );
+    expect(t2.input_cost).toBeCloseTo(1.25, 6);
+    expect(t2.output_cost).toBeCloseTo(1.0, 6);
+    expect(t2.total_cost).toBeCloseTo(2.25, 6);
+
+    // Primary provider & model must remain untouched
+    expect(tracker.getProvider()).toBe("deepseek");
+    expect(tracker.getModel()).toBe("deepseek-chat");
+
+    // Turn 3: back to primary deepseek-chat (no override)
+    const t3 = tracker.recordTokens({
+      input_tokens: 1_000_000,
+      cached_tokens: 0,
+      output_tokens: 0,
+      reasoning_tokens: 0,
+    });
+    expect(t3.total_cost).toBeCloseTo(0.14, 6);
+
+    // Session totals sum all 3 turns cleanly and persist to daily storage
+    expect(tracker.getTurnCount()).toBe(3);
+    expect(tracker.getSessionCost().total_cost).toBeCloseTo(2.53, 6);
+    tracker.saveSession();
+    expect(tracker.getDailyStats().total_cost).toBeCloseTo(2.53, 6);
+  });
 });

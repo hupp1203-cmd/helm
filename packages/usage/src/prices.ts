@@ -60,6 +60,16 @@ export const DEFAULT_PRICES: PriceTable = {
     "openai/gpt-4o": { input: 2.5, cached: 1.25, output: 10.0 },
     "openai/o3": { input: 2.0, cached: 0.5, output: 8.0 },
     "openai/o4-mini": { input: 1.1, cached: 0.275, output: 4.4 },
+    "google/gemini-2.5-pro": { input: 1.25, cached: 0.3125, output: 10.0 },
+    "google/gemini-2.5-flash": { input: 0.3, cached: 0.075, output: 2.5 },
+  },
+  gemini: {
+    "gemini-2.5-pro": { input: 1.25, cached: 0.3125, output: 10.0 },
+    "gemini-2.5-flash": { input: 0.3, cached: 0.075, output: 2.5 },
+    "gemini-2.5-flash-lite": { input: 0.1, cached: 0.025, output: 0.4 },
+    "gemini-2.0-flash": { input: 0.1, cached: 0.025, output: 0.4 },
+    "gemini-3-pro": { input: 2.0, cached: 0.5, output: 12.0 },
+    "gemini-3-flash": { input: 0.5, cached: 0.125, output: 3.0 },
   },
   groq: {
     "llama-3.3-70b-versatile": { input: 0.59, cached: 0.59, output: 0.79 },

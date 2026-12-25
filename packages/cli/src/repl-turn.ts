@@ -241,17 +241,24 @@ export async function executeAgentTurn(
         parallelReadOnlyTools: !ctx.config.noParallelTools,
         ...(retryPolicy ? { retryPolicy } : {}),
         resolveUsageMeta: (usage) => {
-          const deltaCost = ctx.usageTracker.recordTokens({
-            input_tokens: usage.inputTokens,
-            cached_tokens: usage.cachedTokens ?? 0,
-            cache_creation_tokens: usage.cacheCreationTokens ?? 0,
-            output_tokens: usage.outputTokens,
-            reasoning_tokens: usage.reasoningTokens ?? 0,
-          });
-          ctx.status.state.cost = ctx.usageTracker.getSessionCost().total_cost;
-          return {
+          const activeMeta = ctx.config.getActiveProviderMeta?.() ?? {
             provider: ctx.providerKind,
             model: ctx.getModelName(),
+          };
+          const deltaCost = ctx.usageTracker.recordTokens(
+            {
+              input_tokens: usage.inputTokens,
+              cached_tokens: usage.cachedTokens ?? 0,
+              cache_creation_tokens: usage.cacheCreationTokens ?? 0,
+              output_tokens: usage.outputTokens,
+              reasoning_tokens: usage.reasoningTokens ?? 0,
+            },
+            activeMeta,
+          );
+          ctx.status.state.cost = ctx.usageTracker.getSessionCost().total_cost;
+          return {
+            provider: activeMeta.provider,
+            model: activeMeta.model,
             costUsd: deltaCost.total_cost,
           };
         },

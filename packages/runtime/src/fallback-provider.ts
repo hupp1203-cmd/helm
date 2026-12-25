@@ -2,6 +2,12 @@ import type { Message, Provider } from "@helm/core";
 
 export interface FallbackProviderOptions {
   onFallback?: (info: { fromIndex: number; toIndex: number; error: Error }) => void;
+  /**
+   * Optional predicate controlling whether an error from `providers[index]`
+   * should trigger fallback to the next provider.
+   * Defaults to falling back on all non-abort errors.
+   */
+  shouldFallback?: (err: unknown, index: number) => boolean;
 }
 
 function isAbortError(err: unknown, signal?: AbortSignal): boolean {
@@ -15,18 +21,27 @@ function isAbortError(err: unknown, signal?: AbortSignal): boolean {
 interface ConfigurableProvider extends Provider {
   getModel?(): string;
   setModel?(model: string): void;
+  getRawModel?(): string;
+  getContextWindowHint?(): number | undefined;
   getMaxTokens?(): number;
   setMaxTokens?(maxTokens: number): void;
+  getPromptCaching?(): boolean;
+  setPromptCaching?(enabled: boolean): void;
+  getResponseFormat?(): unknown;
+  setResponseFormat?(format: unknown): void;
+  setStreamingBus?(bus: unknown): void;
 }
 
 /**
  * Wraps an ordered list of Providers and falls back to the next provider on
- * non-abort errors. AbortError is rethrown immediately so cancellation works
- * deterministically.
+ * non-abort errors (optionally gated by `shouldFallback`). AbortError is
+ * rethrown immediately so cancellation works deterministically.
  */
 export class FallbackProvider implements Provider {
   private readonly providers: Provider[];
   private readonly onFallback?: FallbackProviderOptions["onFallback"];
+  private readonly shouldFallback?: FallbackProviderOptions["shouldFallback"];
+  private lastUsedIndex = 0;
 
   constructor(providers: Provider[], options: FallbackProviderOptions = {}) {
     if (providers.length === 0) {
@@ -34,6 +49,15 @@ export class FallbackProvider implements Provider {
     }
     this.providers = [...providers];
     this.onFallback = options.onFallback;
+    this.shouldFallback = options.shouldFallback;
+  }
+
+  getLastUsedIndex(): number {
+    return this.lastUsedIndex;
+  }
+
+  getLastUsedProvider(): Provider {
+    return this.providers[this.lastUsedIndex]!;
   }
 
   setTools(tools: Parameters<NonNullable<Provider["setTools"]>>[0]): void {
@@ -50,6 +74,14 @@ export class FallbackProvider implements Provider {
     (this.providers[0] as ConfigurableProvider).setModel?.(model);
   }
 
+  getRawModel(): string | undefined {
+    return (this.providers[0] as ConfigurableProvider).getRawModel?.();
+  }
+
+  getContextWindowHint(): number | undefined {
+    return (this.providers[0] as ConfigurableProvider).getContextWindowHint?.();
+  }
+
   getMaxTokens(): number | undefined {
     return (this.providers[0] as ConfigurableProvider).getMaxTokens?.();
   }
@@ -57,6 +89,32 @@ export class FallbackProvider implements Provider {
   setMaxTokens(maxTokens: number): void {
     for (const p of this.providers) {
       (p as ConfigurableProvider).setMaxTokens?.(maxTokens);
+    }
+  }
+
+  getPromptCaching(): boolean | undefined {
+    return (this.providers[0] as ConfigurableProvider).getPromptCaching?.();
+  }
+
+  setPromptCaching(enabled: boolean): void {
+    for (const p of this.providers) {
+      (p as ConfigurableProvider).setPromptCaching?.(enabled);
+    }
+  }
+
+  getResponseFormat(): unknown {
+    return (this.providers[0] as ConfigurableProvider).getResponseFormat?.();
+  }
+
+  setResponseFormat(format: unknown): void {
+    for (const p of this.providers) {
+      (p as ConfigurableProvider).setResponseFormat?.(format);
+    }
+  }
+
+  setStreamingBus(bus: unknown): void {
+    for (const p of this.providers) {
+      (p as ConfigurableProvider).setStreamingBus?.(bus);
     }
   }
 
@@ -70,7 +128,9 @@ export class FallbackProvider implements Provider {
     for (let i = 0; i < this.providers.length; i++) {
       const provider = this.providers[i]!;
       try {
-        return await provider.send(messages, signal);
+        const result = await provider.send(messages, signal);
+        this.lastUsedIndex = i;
+        return result;
       } catch (err) {
         if (isAbortError(err, signal)) {
           throw err;
@@ -78,6 +138,9 @@ export class FallbackProvider implements Provider {
         const error = err instanceof Error ? err : new Error(String(err));
         lastError = error;
         if (i + 1 < this.providers.length) {
+          if (this.shouldFallback && !this.shouldFallback(err, i)) {
+            throw err;
+          }
           try {
             this.onFallback?.({ fromIndex: i, toIndex: i + 1, error });
           } catch {
