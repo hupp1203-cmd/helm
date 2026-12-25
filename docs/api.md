@@ -54,15 +54,23 @@ interface Provider {
 
 Assistant `Message` entries support optional `toolCalls`, `reasoningContent`, `thinkingSignature?: string`, `usage`, and `finishReason?: string`.
 
-### `Tool`
+### `Tool` & `ToolExecutionContext`
 
 ```typescript
+interface ToolExecutionContext {
+  onOutput?: (chunk: { stream: "stdout" | "stderr"; text: string }) => void;
+}
+
 interface Tool {
   name: string;
   description: string;
   parameters: Record<string, unknown>;
   riskLevel?: RiskLevel;
-  execute(args: Record<string, unknown>, signal?: AbortSignal): Promise<string>;
+  execute(
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+    context?: ToolExecutionContext,
+  ): Promise<string>;
 }
 ```
 
@@ -86,13 +94,15 @@ class TokenBudget {
 ### `StreamingBus`
 
 ```typescript
+// StreamingEvent includes:
+//   { type: "tool_output_delta"; toolCallId: string; toolName: string; stream: "stdout" | "stderr"; text: string }
 class StreamingBus {
   on(handler: StreamingEventHandler): () => void;
   off(handler: StreamingEventHandler): void;
   clear(): void;
   emit(event: StreamingEvent): void;
   resetStats(): void;
-  get stats(): Readonly<StreamingStats>; // includes textChars & thinkingChars (synced with textTokens/thinkingTokens)
+  get stats(): Readonly<StreamingStats>; // includes textChars, thinkingChars, toolOutputChars, toolOutputDeltaCount
   get listenerCount(): number;
 }
 ```
@@ -105,7 +115,7 @@ class StreamingBus {
 
 ## `@helm/runtime`
 
-Agent loop, tool execution, permissions, compaction, subagents, file tools, bash & background task manager.
+Agent loop, tool execution, permissions, compaction, subagents, file tools, bash & background task manager, and git tools.
 
 ### `AgentLoop`
 
@@ -123,7 +133,7 @@ class AgentLoop {
 }
 ```
 
-`AgentLoopOptions` supports `maxTurns`, `signal`, `maxDurationMs`, `retryPolicy` (`DEFAULT_RETRY_POLICY`), `tokenBudget`, `budgetMode?: "cumulative" | "context-window"` (default `"cumulative"`), `contextBuilder`, `compaction`, `maxCompactionsPerRun` (default `1`), `parentRunId`, `hookRuntime`, `streamingBus`, `parallelReadOnlyTools`, `maxToolOutputChars` (default `64_000`), `planMode?: boolean` (blocks tools with `riskLevel !== RiskLevel.LOW` and journals `permission:denied` with `reason: "plan mode"`), `resolveUsageMeta` (emits one authoritative per-turn `usage:record`), `onProviderResponse`, `onToolStart`, and `onToolComplete`. `AgentLoopResult` includes `truncated?: boolean`; `MessageRecord` includes `thinkingSignature?: string` and `finishReason?: string`.
+`AgentLoopOptions` supports `maxTurns`, `signal`, `maxDurationMs`, `retryPolicy` (`DEFAULT_RETRY_POLICY`), `tokenBudget`, `budgetMode?: "cumulative" | "context-window"` (default `"cumulative"`), `contextBuilder`, `compaction`, `maxCompactionsPerRun` (default `1`), `parentRunId`, `hookRuntime`, `streamingBus` (also forwards live `tool_output_delta` chunks via `onOutput` in sequential and parallel tool calls), `parallelReadOnlyTools`, `maxToolOutputChars` (default `64_000`), `planMode?: boolean` (blocks tools with `riskLevel !== RiskLevel.LOW` and journals `permission:denied` with `reason: "plan mode"`), `resolveUsageMeta` (emits one authoritative per-turn `usage:record`), `onProviderResponse`, `onToolStart`, and `onToolComplete`. `AgentLoopResult` includes `truncated?: boolean`; `MessageRecord` includes `thinkingSignature?: string` and `finishReason?: string`.
 
 ### `ToolRuntime`
 
@@ -149,7 +159,12 @@ class ToolRuntime {
   list(): Tool[];
   getToolNames(): string[];
   checkPermission(toolName: string, args: Record<string, unknown>): PermissionDecision | null;
-  execute(name: string, args: Record<string, unknown>, signal?: AbortSignal, opts?: { skipPermissionCheck?: boolean; timeoutMs?: number }): Promise<string>;
+  execute(
+    name: string,
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+    opts?: { skipPermissionCheck?: boolean; timeoutMs?: number; onOutput?: ToolExecutionContext["onOutput"] },
+  ): Promise<string>;
 }
 ```
 
@@ -168,16 +183,17 @@ class PermissionRuntime {
 
 - `CharTokenCounter` implements `TokenCounter`.
 - `ContextBuilder.build({ systemPrompt, messages, toolDefs })` returns `{ systemPrompt, messages, toolDefs, estimatedTokens }`.
-- `Compaction` takes `CompactionOptions` (`strategy`, `provider?`, `tokenCounter`, `keepRecentTurns?`, `systemPrompt?`) and exposes `compact(messages, tools, signal?)` (preserves tool call/result pairing and restores provider tool definitions).
+- `pruneToolOutputs(messages: Message[], opts?: { keepRecentTurns?: number; maxToolOutputChars?: number }): { messages: Message[]; prunedCount: number; charsSaved: number }` replaces oversized stale `tool` outputs outside recent turns with concise head+tail previews while preserving `toolCallId` pairing.
+- `Compaction` takes `CompactionOptions` (`strategy`, `provider?`, `tokenCounter`, `keepRecentTurns?`, `systemPrompt?`, `pruneStaleToolOutputs?: boolean`, `pruneThresholdChars?: number`) and exposes `compact(messages, tools, signal?)` (optional zero-LLM stale tool-output pruning fast path, preserves tool call/result pairing, restores provider tool definitions; `CompactionResult` includes optional `prunedToolOutputs` & `pruneCharsSaved`).
 
 ### Built-in Tools, `BackgroundTaskManager` & `WorkspaceGuard`
 
 - `registerFileTools(toolRuntime, workspaceRoot)` registers 9 sandboxed tools (`read` w/ `withLineNumbers`, `write`, `edit` w/ `replaceAll` & fuzzy closest-match hint, `multi_edit`, atomic multi-file `apply_patch`, `delete_file`, `ls`, DP `glob` + `.gitignore`, `grep` w/ `contextLines`/`filesOnly`/`.gitignore`) and returns `WorkspaceGuard` (`FILE_TOOL_RISK_LEVELS`).
 - File tool helpers: `parseUnifiedDiff(patchText): ParsedFilePatch[]`, `createApplyPatchTool(opts)`, `expandBraces(pattern, maxExpansions?)`, `matchGlob(pattern, target)`, `GitignoreMatcher`, `loadRootGitignore(workspaceRoot)`.
 - `BackgroundTaskManager(opts?)`: `start(command, { cwd, env, maxOutputBytes? })`, `get(id)`, `list()`, `runningCount()`, `getOutput(id, { tailLines?, waitMs?, signal? })`, `kill(id)`, `killAll()`.
-- `registerBashTool(toolRuntime, workspaceRoot, bgManager?)` registers `bash` (`BASH_TOOL_RISK_LEVEL`; returns `timedOut: boolean`, hardened force-settle kill, optional `background: true`).
+- `registerBashTool(toolRuntime, workspaceRoot, bgManager?)` registers `bash` (`BASH_TOOL_RISK_LEVEL`; streams live stdout/stderr chunks via `ToolExecutionContext.onOutput`, returns `timedOut: boolean`, hardened force-settle kill, optional `background: true`).
 - `registerBackgroundTools(toolRuntime, bgManager)` registers `bash_output` (`RiskLevel.LOW`) and `bash_kill` (`RiskLevel.HIGH`) (`createBashOutputTool`, `createBashKillTool`, `BACKGROUND_TOOL_RISK_LEVELS`).
-- `registerGitTools(toolRuntime, workspaceRoot, guard?)` registers `git_status`, `git_diff`, `git_log` (`GIT_TOOL_RISK_LEVELS`).
+- `registerGitTools(toolRuntime, workspaceRoot, guard?)` registers 6 tools: read-only `git_status`, `git_diff`, `git_log` (`RiskLevel.LOW`) plus write tools `git_branch` (`MEDIUM`), `git_stage` (`MEDIUM`), and `git_commit` (`HIGH`) (`createGitBranchTool`, `createGitStageTool`, `createGitCommitTool`, `validateBranchName`, `isSensitivePath`, `GIT_TOOL_RISK_LEVELS`).
 - `registerTaskTools(toolRuntime, store?)` registers `todo_write`, `todo_read` and returns `TaskStore` (`TASK_TOOL_RISK_LEVELS`).
 - `registerWebFetchTool(toolRuntime, opts?)` registers `web_fetch` with SSRF blocking (`isBlockedUrl`), redirect checks, size capping, and `htmlToText` (`WEB_FETCH_TOOL_RISK_LEVEL`).
 - `WorkspaceGuard.validate(filePath)` resolves canonical parent paths via `realpathSync` and blocks null bytes, escapes, symlink escapes, dangling symlinks, and symlink loops.
@@ -191,12 +207,16 @@ class PermissionRuntime {
 
 ## `@helm/provider-deepseek`
 
-- `ConfigurableProvider extends Provider`: common provider interface (`getModel`, `setModel`, `getRawModel`, `getContextWindowHint`, `getMaxTokens`, `setMaxTokens`, `setStreamingBus`).
-- `AnthropicProvider implements ConfigurableProvider` (`AnthropicProviderOptions`: `apiKey`, `model?` default `"claude-sonnet-4"`, `baseURL?` default `"https://api.anthropic.com"`, `maxTokens?` default `16384`, `temperature?`, `timeout?`, `defaultHeaders?`, `anthropicVersion?`, `authStyle?: "x-api-key" | "bearer" | "auto"`, `promptCaching?`, `thinkingBudgetTokens?`, `onText?`, `streamingBus?`, `fetchFn?`) — zero-dependency native Anthropic Messages API provider.
+- `ConfigurableProvider extends Provider`: common provider interface (`getModel`, `setModel`, `getRawModel`, `getContextWindowHint`, `getMaxTokens`, `setMaxTokens`, `setStreamingBus`, plus optional `getResponseFormat?`, `setResponseFormat?`, `getPromptCaching?`, `setPromptCaching?`).
+- Structured output & zero-dep JSON Schema validation (`src/json-schema.ts`):
+  - `ResponseFormatOption = { type: "json_object" } | { type: "json_schema"; name: string; schema: Record<string, unknown>; strict?: boolean }`.
+  - `validateJsonSchema(data, schema, path?): JsonSchemaValidationResult` (`{ valid: boolean; errors: string[] }`).
+  - `extractJsonFromText(text): ExtractJsonResult` (`{ ok: true; value: unknown; raw: string } | { ok: false; error: string }`).
+- `AnthropicProvider implements ConfigurableProvider` (`AnthropicProviderOptions`: `apiKey`, `model?` default `"claude-sonnet-4"`, `baseURL?` default `"https://api.anthropic.com"`, `maxTokens?` default `16384`, `temperature?`, `timeout?`, `defaultHeaders?`, `anthropicVersion?`, `authStyle?: "x-api-key" | "bearer" | "auto"`, `promptCaching?` + `getPromptCaching()`/`setPromptCaching()`, `responseFormat?` + `getResponseFormat()`/`setResponseFormat()`, `thinkingBudgetTokens?`, `onText?`, `streamingBus?`, `fetchFn?`) — zero-dependency native Anthropic Messages API provider.
 - Helpers: `helmToAnthropicMessages(messages, options?)`, `normalizeAnthropicURL(baseURL)`.
-- `OpenAICompatibleProvider implements ConfigurableProvider` (`apiKey`, `model?`, `baseURL?`, `defaultHeaders?`, `maxTokens?` default `16384`, `temperature?`, `maxRetries?`, `timeout?`, `includeUsage?` with HTTP 400 `stream_options` fallback, `stream?` default `true`, `reasoningEffort?: "low" | "medium" | "high"`, `onText?`, `streamingBus?`).
+- `OpenAICompatibleProvider implements ConfigurableProvider` (`apiKey`, `model?`, `baseURL?`, `defaultHeaders?`, `maxTokens?` default `16384`, `temperature?`, `maxRetries?`, `timeout?`, `includeUsage?` with HTTP 400 `stream_options` fallback, `stream?` default `true`, `reasoningEffort?: "low" | "medium" | "high"`, `responseFormat?: ResponseFormatOption` with HTTP 400 `json_schema` → `json_object` fallback + `getResponseFormat()`/`setResponseFormat()`, `onText?`, `streamingBus?`).
 - `normalizeModelId(model: string): NormalizedModelId` strips trailing `[1m]`/`[200k]`/`[128k]`/`[512k]`/`[2m]` suffixes for API calls and parses `contextWindowHint`.
-- Multi-provider presets (9 total): `PROVIDER_PRESETS`, `VALID_PROVIDER_PRESETS`, `isProviderPresetName`, `resolvePresetConfig`, `createProviderFromPreset(...) -> ConfigurableProvider` (`deepseek`, `openai`, `openrouter`, `ollama`, `groq`, `cloudbase`, `anthropic`, `cloudbase-anthropic`, `custom`).
+- Multi-provider presets (9 total): `PROVIDER_PRESETS`, `VALID_PROVIDER_PRESETS`, `isProviderPresetName`, `resolvePresetConfig`, `createProviderFromPreset(...) -> ConfigurableProvider` (`deepseek`, `openai`, `openrouter`, `ollama`, `groq`, `cloudbase`, `anthropic`, `cloudbase-anthropic`, `custom`; forwards `promptCaching` and `responseFormat`).
 - `OpenAITokenCounter` (zero-arg constructor implementing `TokenCounter`).
 
 ---
@@ -220,7 +240,7 @@ class PermissionRuntime {
 ## `@helm/skill`
 
 - `SkillRegistry(opts)`: `register(skill): boolean` (`false` on collision, first wins), `unregister(name): boolean`, `get(name)`, `has(name)`, `list()`, `execute(name, input, ctx)`.
-- `createBuiltinSkills(deps)` & `createCostSkill(deps)` (`/cost`): `BuiltinDeps` supports `extraCommands`, `trustHook`, `untrustHook`, `getUsageStatus`, `getCostBreakdown?: () => string`, `getTokenUsage?: () => TokenUsageSnapshot | undefined`, `getStreamingBus`.
+- `createBuiltinSkills(deps)`, `createCostSkill(deps)` (`/cost`), and `createHistorySkill(deps)` (`/history [n]`, default last 20 prompts, numbered): `BuiltinDeps` supports `extraCommands`, `trustHook`, `untrustHook`, `getUsageStatus`, `getCostBreakdown?: () => string`, `getPromptHistory?: (limit?: number) => string[]`, `getTokenUsage?: () => TokenUsageSnapshot | undefined`, `getStreamingBus`.
 - `loadUserSkills(extraDirs?)`, `loadSkillFile(filePath)` (`.ts`, `.js`, `.mjs`, and `.md` prompt skills), `parseSkillFrontmatter(raw): ParsedSkillFrontmatter`, `parseSkillInput(raw)`.
 
 ---
@@ -255,9 +275,10 @@ class PermissionRuntime {
 
 - `UsageTracker(provider: string, model: string, options?: UsageTrackerOptions)`:
   - `getModel()`, `getProvider()`, `setModel(model, provider?)` (incremental cost accumulation preserves prior turns on model switch).
-  - `recordTokens(tokens): CostBreakdown` (supports optional `cache_creation_tokens?: number` and `cache_write_cost?: number`; returns incremental per-turn cost; zero-cost if disabled), `getTurnCount()`, `getCacheHitRate()` (`0..1`), `getSessionTokens()`, `getSessionCost()`, `getSessionDurationMs()`, `checkBudget()`, `saveSession()`, `formatSessionStatus()`, `formatCostBreakdown()` (per-component USD breakdown, cache hit %, and estimated cache savings), `formatDailyStatus()`, `getDailyStats()`, `getMonthlyStats()`.
-- `ModelPrice` supports optional `cacheWrite?: number` (defaults to `input * 1.25` when `cache_creation_tokens > 0`).
-- `UsageStorage(storageDir?)`, `calculateCost(...)`, `normalizeModelName(model)`, `lookupPrice(...)` (incl. `cloudbase-anthropic`, `cloudbase` `hy4-flash`/`hy4.1-flash`/`hy4`/`hy3`, `anthropic` `claude-sonnet-4-5`/`claude-opus-4-1`/`claude-haiku-4-5`, `openrouter`, `openai` `o3`/`o4-mini`, `groq`, zero-cost `ollama` & `scripted`, `[1m]`/`[200k]` suffix stripping, and cross-provider lookup), `loadPriceTable(...)`, `checkBudget(...)`, `loadBudgetConfig(...)`.
+  - `recordTokens(tokens): CostBreakdown` (supports optional `cache_creation_tokens?: number` and `cache_write_cost?: number`; returns incremental per-turn cost; zero-cost if disabled), `getTurnCount()`, `getCacheHitRate()` (`0..1`), `getSessionTokens()`, `getSessionCost()`, `getSessionDurationMs()`, `checkBudget()`, `saveSession()`, `formatSessionStatus()`, `formatCostBreakdown()` (per-component USD breakdown, cache hit %, and estimated cache savings), `formatDailyStatus()`, `getDailyStats()`, `getWeeklyStats(): PeriodStats`, `getMonthlyStats()`, `pruneUsage(days: number): number`.
+- `ModelPrice` supports optional `cacheWrite?: number` (defaults to `input * 1.25` when `cache_creation_tokens > 0`); `PeriodStats` aliases `UsageStats`.
+- `UsageStorage(storageDir?)`: `record()`, `loadDay()`, `loadToday()`, `aggregate()`, `getDailyStats()`, `getWeeklyStats(): PeriodStats` (rolling 7 UTC days), `getMonthlyStats()`, `pruneOlderThan(days: number): number` (atomic temp+rename rewrite and empty-file cleanup).
+- `calculateCost(...)`, `normalizeModelName(model)`, `lookupPrice(...)` (incl. `cloudbase-anthropic`, `cloudbase` `hy4-flash`/`hy4.1-flash`/`hy4`/`hy3`, `anthropic` `claude-sonnet-4-5`/`claude-opus-4-1`/`claude-haiku-4-5`, `openrouter`, `openai` `o3`/`o4-mini`, `groq`, zero-cost `ollama` & `scripted`, `[1m]`/`[200k]` suffix stripping, and cross-provider lookup), `loadPriceTable(...)`, `checkBudget(...)`, `loadBudgetConfig(...)`.
 
 ---
 
@@ -281,12 +302,12 @@ class PermissionRuntime {
 
 ## `@helm/eval`
 
-- `EvalRunner`: `runCase(evalCase: EvalCase, suiteSignal?)`, `runSuite(cases: EvalCase[], opts?: EvalSuiteOptions)` (`concurrency`, `signal`, `stopOnFirstFailure`; preserves input order without sparse holes).
-- `EvalCase` accepts either an optional custom/live `provider?: Provider` or `script?: ScriptedResponse[]` (falls back to `ScriptedProvider(script)` when `provider` is omitted), plus `maxTurns`, `maxDurationMs`, `signal`, `permissionPolicy`, `permissionRuntime`, and `resolveUsageMeta`.
+- `EvalRunner`: `runCase(evalCase: EvalCase, suiteSignal?, suiteProvider?)`, `runSuite(cases: EvalCase[], opts?: EvalSuiteOptions)` (`concurrency`, `signal`, `stopOnFirstFailure`, `defaultProvider?: Provider`, `providerFactory?: (evalCase: EvalCase) => Provider`; preserves input order without sparse holes).
+- `EvalCase` accepts either an optional custom/live `provider?: Provider` or `script?: ScriptedResponse[]` (precedence: `evalCase.provider` > `providerFactory` > `defaultProvider` > `ScriptedProvider(script)`), plus `maxTurns`, `maxDurationMs`, `signal`, `permissionPolicy`, `permissionRuntime`, and `resolveUsageMeta`.
 - `EvalCaseResult` populates optional `turns`, `durationMs`, and `costUsd`.
 - `formatEvalMarkdown(result: EvalSuiteResult): string` renders a Markdown pass/fail table with per-case assertions, turns, duration, cost, and failed assertion details.
 - `evaluateAssertion(assertion, events, capturedMessages)`.
-- Assertion types: `event:exists`, `event:order`, `tool:called`, `tool:count`, `tool:sequence`, `tool:denied`, `turns:max`, `tokens:max`, `cost:max`, `no:truncation`, `final:answer` (`contains`, `matches`, `regex`, journal fallback), `error:category`, `no:error`.
+- Assertion types: `event:exists`, `event:order`, `tool:called`, `tool:count`, `tool:sequence`, `tool:denied`, `turns:max`, `tokens:max`, `cost:max`, `no:truncation`, `final:answer` (`contains`, `matches`, `regex`, journal fallback), `json:valid` (bare + fenced JSON), `json:has-keys` (`expected`/`keys: string[]`), `error:category`, `no:error`.
 
 ---
 
@@ -297,6 +318,7 @@ class PermissionRuntime {
 - `filterEvents(events, { types?, runId?, since?, until? })`.
 - `computeStats(events): RunSummary` (includes `subagentCount`, `totalInputTokens`, `totalOutputTokens`, `totalCachedTokens`, `totalReasoningTokens`, `totalCostUsd`, with legacy duplicate `usage:record` deduplication & cumulative cost normalization).
 - `computeToolMetrics(events): Record<string, ToolLatencyStats>` (`{ count, errorCount, avgMs, p50Ms, p95Ms, maxMs }`, pairing `tool:call` → `tool:result` via `${runId}:${toolCallId ?? toolName}`).
+- `compareRuns(baselineEvents, candidateEvents): RunComparison` & `formatComparisonMarkdown(comparison, labels?)` — A/B comparison across turns, duration, exit code, errors, retries, tokens, cache hit rate, cost, and per-tool counts/errors/avg latencies (safe zero-baseline `pctChange: null`).
 - `formatTimeline(events)` (subagent-indented chronological tree with paired tool durations, deduplicated usage lines showing cached/reasoning tokens, `(truncated)` markers, and summary footer).
 - `formatMarkdownReport(events): string` (Run Summary table, per-tool latency & error table, dynamically fenced execution timeline).
 - `formatHtmlReport(events): string` (self-contained zero-external-dependency HTML5 report with embedded CSS, KPI cards, token/cache/cost breakdown, per-tool latency table, color-coded timeline, strictly HTML-escaped against XSS).
@@ -306,7 +328,7 @@ class PermissionRuntime {
 
 ## `@helm/cli`
 
-- Executable binary (`dist/bin/run.js`, thin dispatcher in `bin/run.ts`): `helm [repl]`, `helm ask` / `-p` / `--print`, `helm sessions [list|show|delete|export]`, `helm doctor`, `helm init`, `helm run`, `helm plugin add|list|remove`, `helm replay [--stats] [--timeline] [--export=md|html] [--output=<path>] [--filter] [--run-id]`, `helm eval [--json] [--markdown] [--output=<path>] [--concurrency]`, `--help`, `--version`.
-- Modular CLI architecture: `src/cli-config.ts`, `src/provider-factory.ts`, `src/repl-args.ts`, `src/commands/{ask,batch,inspect,admin}.ts`, `src/repl.ts` + `src/repl-{types,ui,menu,journal,commands,turn}.ts`.
-- Helpers: `SessionStore` (`src/session-store.ts`), `computeUnifiedDiff` / `renderUnifiedDiff` (`src/diff.ts`), `expandFileMentions` (`src/mentions.ts`), `scaffoldWorkspace` (`src/init.ts`), `InputFrame` / `displayWidth` / `stripAnsi` / `measureInputLayout` (`src/input-frame.ts`), `formatToolSummary` / `argsPreview` (`src/transcript.ts`), `modelAbbr` (`src/status-bar.ts`).
+- Executable binary (`dist/bin/run.js`, thin dispatcher in `bin/run.ts`): `helm [repl]`, `helm ask` / `-p` / `--print` (`--response-format=json`, `--schema=<path>`, `--prompt-cache`), `helm sessions [list|show|search <q>|prune [--keep] [--older-than]|delete|export]`, `helm doctor`, `helm init`, `helm run`, `helm plugin add|list|remove`, `helm replay [--stats] [--timeline] [--export=md|html] [--output] [--filter] [--run-id]` & `helm replay compare <base> <cand> [--json] [--output]`, `helm eval [--provider=...] [--prompt-cache] [--json] [--markdown] [--output] [--concurrency]`, `--help`, `--version`.
+- Modular CLI architecture: `src/cli-config.ts`, `src/provider-factory.ts`, `src/repl-args.ts`, `src/commands/{ask,batch,inspect,admin}.ts`, `src/repl.ts` + `src/repl-{types,ui,menu,journal,commands,turn,approval,input,setup}.ts`.
+- Helpers: `SessionStore` w/ `search()` & `prune()` (`src/session-store.ts`), `computeUnifiedDiff` / `renderUnifiedDiff` (`src/diff.ts`), `expandFileMentions` (`src/mentions.ts`), `scaffoldWorkspace` (`src/init.ts`), `InputFrame` / `displayWidth` / `stripAnsi` / `measureInputLayout` (`src/input-frame.ts`), `formatToolSummary` / `argsPreview` (`src/transcript.ts`), `modelAbbr` (`src/status-bar.ts`).
 - Exports `startRepl(config: ReplConfig)`, `ReplConfig`, `ReplProviderKind`, `McpServerFlag` from `src/repl.ts`.

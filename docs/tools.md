@@ -5,12 +5,20 @@ Tools are the primary way agents inspect and modify the workspace.
 ## Interface
 
 ```typescript
+interface ToolExecutionContext {
+  onOutput?: (chunk: { stream: "stdout" | "stderr"; text: string }) => void;
+}
+
 interface Tool {
   name: string;
   description: string;
   parameters: Record<string, unknown>;
   riskLevel?: RiskLevel;
-  execute(args: Record<string, unknown>, signal?: AbortSignal): Promise<string>;
+  execute(
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+    context?: ToolExecutionContext,
+  ): Promise<string>;
 }
 ```
 
@@ -32,7 +40,7 @@ interface Tool {
 
 ## Built-in Bash & Background Shell Tools
 
-`registerBashTool(toolRuntime, workspaceRoot, bgManager?)` registers the `bash` tool (enabled by default in the REPL and `ask`; disable with `--no-bash`). Commands are validated by `BashSafety`, return JSON including `timedOut: boolean`, and harden timeout/abort cleanup via detached process-group `SIGTERM → SIGKILL`, stream destruction, and force-settle against stdio-inheriting grandchildren.
+`registerBashTool(toolRuntime, workspaceRoot, bgManager?)` registers the `bash` tool (enabled by default in the REPL and `ask`; disable with `--no-bash`). Commands are validated by `BashSafety`, stream decoded `stdout`/`stderr` chunks in real time via `ToolExecutionContext.onOutput` (emitting `tool_output_delta` on `StreamingBus`, up to the 256KB output cap; disable TTY preview with `--no-tool-stream`), return JSON including `timedOut: boolean`, and harden timeout/abort cleanup via detached process-group `SIGTERM → SIGKILL`, stream destruction, and force-settle against stdio-inheriting grandchildren.
 
 When a `BackgroundTaskManager` is supplied and `registerBackgroundTools(toolRuntime, bgManager)` is called:
 
@@ -48,15 +56,18 @@ When a `BackgroundTaskManager` is supplied and `registerBackgroundTools(toolRunt
 - **Safe `chmod` validation** — permits non-destructive modes such as `+x`, `u+x`, `a+x`, `755`, `644`, and `600` on in-workspace targets, while strictly blocking world-writable modes (`777`, `666`, `o+w`, `a+w`, `+w`, `o=u`), SUID/SGID/sticky bits (`u+s`, `g+s`, `4xxx`/`2xxx`/`6xxx`/`1xxx`), `--reference`, and outside-workspace paths or symlinks.
 - **Strictly blocked** — `sudo`, `rm -rf`, `curl | sh`, `python3`, `node -e`, `tsx -e`/`--eval`/`-p`/`--print`, and shell-escape patterns remain blocked.
 
-## Built-in Git Tools (3 Tools)
+## Built-in Git Tools (6 Tools)
 
-`registerGitTools(toolRuntime, workspaceRoot, guard?)` registers 3 read-only tools backed by `execFile("git", ...)` (disable with `--no-git`), including safe handling of unborn-HEAD / commitless repositories:
+`registerGitTools(toolRuntime, workspaceRoot, guard?)` registers 6 tools backed by `execFile("git", ...)` (no shell; disable with `--no-git`), including safe handling of unborn-HEAD / commitless repositories:
 
 | Tool | Risk | Description |
 |------|------|-------------|
 | `git_status` | `LOW` | Branch (strips unborn `No commits yet on ...` prefix), ahead/behind counts, staged, unstaged, and untracked files |
 | `git_diff` | `LOW` | Working tree or staged diff (optional `WorkspaceGuard`-validated `filePath`, 64KB cap) |
 | `git_log` | `LOW` | Recent commit history (up to 50 commits, optional `filePath`; returns `{ commits: [] }` on commitless repos) |
+| `git_branch` | `MEDIUM` | List, create, or checkout branches (`{ action?: "list" \| "create" \| "checkout", name?, startPoint? }`); enforces strict `validateBranchName()` (no leading `-`, `..`, spaces, control chars, `~^:?*[\`, or `.lock`; never `-D`/`-f`) |
+| `git_stage` | `MEDIUM` | Stage workspace-validated paths (`{ paths?, all?, allowSensitive? }`); blocks sensitive files via `isSensitivePath()` (`.env`/`.env.*` except `.env.example`/`.env.sample`, `*.pem`, `*.key`, `id_rsa`, `id_ed25519`, `credentials.json`, `*secret*`) unless `allowSensitive: true` |
+| `git_commit` | `HIGH` | Commit staged changes (`{ message, allowSensitive? }`); rejects empty messages, inspects `git diff --cached --name-only` against `isSensitivePath()`, and never passes `--no-verify` |
 
 ## Built-in Task Tools (2 Tools)
 
@@ -73,7 +84,7 @@ When a `BackgroundTaskManager` is supplied and `registerBackgroundTools(toolRunt
 
 ## Tool Timeouts & Output Capping
 
-- **Per-tool timeout guard**: `ToolRuntime` accepts `defaultTimeoutMs` via constructor options or `setDefaultTimeout(ms)` (and per-call `execute(..., { timeoutMs })`, exposed via CLI `--tool-timeout=<ms>`). Hung tools abort cleanly via a linked `AbortController` and return `Error: tool "<name>" timed out after Nms` without leaking timers or listeners.
+- **Per-tool timeout guard**: `ToolRuntime` accepts `defaultTimeoutMs` via constructor options or `setDefaultTimeout(ms)` (and per-call `execute(..., { timeoutMs, onOutput })`, exposed via CLI `--tool-timeout=<ms>`). Hung tools abort cleanly via a linked `AbortController` and return `Error: tool "<name>" timed out after Nms` without leaking timers or listeners.
 - **Tool output capping**: `AgentLoopOptions.maxToolOutputChars` (default `64_000`; pass `Infinity` to disable) truncates oversized tool outputs with a clear footer before committing them to the journal and conversation history, while preserving the full `rawOutput` for `post:tool` hooks.
 
 ## Custom Tools
@@ -116,7 +127,7 @@ enum RiskLevel {
 
 ## Permission, Plan Mode & Interactive Approval
 
-`PermissionRuntime` is deny-first. In interactive TTY sessions without an explicit `--non-interactive` policy, `ToolRuntime.setApprovalHandler(...)` prompts the user (`[y/N/a(lways)]`) before running mutating or external tools (`write`, `edit`, `multi_edit`, `apply_patch`, `delete_file`, `bash`, `bash_kill`, `web_fetch`, MCP, or plugin tools). Read-only built-in tools (`read`, `ls`, `glob`, `grep`, `git_status`, `git_diff`, `git_log`, `todo_read`, `todo_write`, `bash_output`) are auto-allowed when no `--perms` file is supplied.
+`PermissionRuntime` is deny-first. In interactive TTY sessions without an explicit `--non-interactive` policy, `ToolRuntime.setApprovalHandler(...)` displays a colorized pre-approval unified diff preview for `write`, `edit`, `multi_edit`, and `apply_patch` and prompts the user (`[y/N/a(lways)/d(iff)]`, where `d` prints the full diff and re-prompts) before running mutating or external tools (`write`, `edit`, `multi_edit`, `apply_patch`, `delete_file`, `bash`, `bash_kill`, `git_branch`, `git_stage`, `git_commit`, `web_fetch`, MCP, or plugin tools). Read-only built-in tools (`read`, `ls`, `glob`, `grep`, `git_status`, `git_diff`, `git_log`, `todo_read`, `todo_write`, `bash_output`) are auto-allowed when no `--perms` file is supplied.
 
 When `AgentLoopOptions.planMode` is `true` (toggled live in the REPL via `/plan on|off` or `agentLoop.setPlanMode(true)`), `AgentLoop` blocks every tool with `riskLevel !== RiskLevel.LOW` before execution, returns `Error: blocked by plan mode — read-only tools only while plan mode is active`, and journals `permission:denied` with `reason: "plan mode"`.
 

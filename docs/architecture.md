@@ -11,10 +11,12 @@ Helm is a TypeScript-first Agent Harness — the infrastructure layer between yo
 │  │ Input    │  │ Output   │  │ Status   │  │ Slash    │   │
 │  │ Frame    │  │ Cards    │  │ Bar      │  │ Commands │   │
 │  └──────────┘  └──────────┘  └──────────┘  └──────────┘   │
-│  Commands: commands/{ask,batch,inspect,admin}.ts + repl-*   │
-│  Subcommands: repl, ask/-p, sessions, doctor, init, run,    │
-│               plugin, replay (--export=md|html), eval       │
-│  Helpers: SessionStore, diff, @file mentions, !shell, /bg   │
+│  Modules: commands/{ask,batch,inspect,admin}.ts + repl-*    │
+│           (approval, input, setup, journal, commands, turn) │
+│  Subcommands: repl, ask (--schema), sessions (search/prune),│
+│               doctor, init, run, plugin, replay (compare),  │
+│               eval (--provider)                             │
+│  Helpers: SessionStore, diff, @path/subcmd Tab, \ multiline │
 └─────────────────────────────────────────────────────────────┘
                               │
                               ▼
@@ -22,7 +24,7 @@ Helm is a TypeScript-first Agent Harness — the infrastructure layer between yo
 │                       AgentLoop                             │
 │  OpenAI / Anthropic / Fallback → Messages → Tools → Journal │
 │     ↑                            │          │               │
-│     └───── Retry ────────────────┘ Compaction/PlanMode/Hooks│
+│     └───── Retry ────────────────┘ Prune/Compact/Plan/Hooks │
 └─────────────────────────────────────────────────────────────┘
                               │
         ┌─────────────────────┼─────────────────────┐
@@ -30,11 +32,12 @@ Helm is a TypeScript-first Agent Harness — the infrastructure layer between yo
 ┌──────────────────┐  ┌──────────────────┐  ┌──────────────────┐
 │ ToolRuntime      │  │ PermissionRuntime│  │ HookRuntime      │
 │ • timeout guard  │  │ • deny-first     │  │ • 8 events       │
-│ • 9 file tools   │  │ • risk policy    │  │ • TrustRegistry  │
-│   (+apply_patch) │  │ • /plan mode     │  │ • JSON stdin/out │
-│ • bash + bg mgr  │  │ • TTY approval   │  └──────────────────┘
-│ • 3 git tools    │  │   [y/N/a]        │
-│ • 2 task tools   │  └──────────────────┘
+│ • onOutput stream│  │ • risk policy    │  │ • TrustRegistry  │
+│ • 9 file tools   │  │ • /plan mode     │  │ • JSON stdin/out │
+│   (+apply_patch) │  │ • TTY diff prompt│  └──────────────────┘
+│ • bash + bg mgr  │  │   [y/N/a/d]      │
+│ • 6 git tools    │  └──────────────────┘
+│ • 2 task tools   │
 │ • web_fetch      │
 │ • subagent       │
 │ • MCP & plugins  │
@@ -43,13 +46,13 @@ Helm is a TypeScript-first Agent Harness — the infrastructure layer between yo
 
 ## Data Flow
 
-1. **User Input** → Modular REPL (`repl-commands.ts`, `repl-turn.ts`, `repl-menu.ts`, `repl-ui.ts`) handles slash commands (including `/plan`, `/bg`, `/cost`, `/retry`), `!command` shell escapes, or `@file[:start-end]`/`@dir/` mention expansion, snapshots pre-turn history for `/retry`, runs `user:prompt` hooks, creates a prompt checkpoint, and invokes `AgentLoop.run()`.
-2. **Context & Compaction** → `ContextBuilder` estimates tokens against `TokenBudget` (`budgetMode: "context-window"` updates current context size via `setUsed()` and compacts at `warnThreshold`, or `"cumulative"` tracks total tokens); `Compaction` compresses history while preserving tool call/result pairing.
-3. **Provider Call** → `Provider.send()` (`OpenAICompatibleProvider` with `stream_options` fallback / `stream: false` / `reasoningEffort`, zero-dep native `AnthropicProvider` with prompt caching & `thinkingSignature` round-trips, or `FallbackProvider`) calls the LLM with retries & `StreamingBus` text/thinking deltas; `AgentLoop` handles `finishReason === "length"` truncation, invokes `resolveUsageMeta` to emit one authoritative per-turn `usage:record` (forwarding `cache_creation_tokens` and incremental `costUsd` via `UsageTracker`), and runs `onProviderResponse` for telemetry & budget checks.
-4. **Plan Mode, Permission Check & Approval** → When `planMode` is active, `AgentLoop` blocks any tool with `riskLevel !== RiskLevel.LOW` and journals `permission:denied` (`reason: "plan mode"`). Otherwise `ToolRuntime.checkPermission()` enforces deny-first rules and `PermissionPolicy`, invoking the interactive TTY `ApprovalHandler` (`[y/N/a]`) when no explicit policy applies.
-5. **Hooks & Telemetry** → `pre:tool` and `post:tool` hooks run around tool execution (with clean `rawOutput` passed to `post:tool` and `maxToolOutputChars` capping committed output); `onToolStart` / `onToolComplete` track W3C trace spans, `WorkspaceGuard`-validated pre-edit checkpoint snapshots (`write`, `edit`, `multi_edit`, multi-file `apply_patch`, `delete_file`), colorized unified diff previews, and matching memory rules.
-6. **Tool Execution** → `ToolRuntime` executes sandboxed file/git/task tools, `bash` (with `BashSafety`, `timedOut` reporting, and `BackgroundTaskManager` for detached `background: true`, `bash_output`, `bash_kill`), `web_fetch`, subagents, MCP tools, or plugin tools under `AbortSignal` and optional per-tool timeouts (`defaultTimeoutMs` / `--tool-timeout`, with optional concurrent execution of `LOW`-risk tools).
-7. **Journal, Sessions & Replay** → all 32 `RunEvent` types are appended to `JsonlJournal` (with durable `flush()` / `datasync()`) for inspection via `@helm/replay` (`helm replay --timeline`, per-tool latency metrics, and `--export=md|html` reports); conversations persist via `SessionStore` for `--continue` / `--resume` / `helm sessions`.
+1. **User Input** → Modular REPL (`repl-input.ts`, `repl-commands.ts`, `repl-turn.ts`, `repl-menu.ts`, `repl-ui.ts`) handles smart Tab completion (`@path` + slash subcommands), trailing `\` multi-line input, slash commands (`/plan`, `/bg`, `/undo`, `/retry`, `/cost`, `/history`), `!command` shell escapes, or `@file[:start-end]`/`@dir/` mention expansion, snapshots pre-turn history for `/retry`, runs `user:prompt` hooks, creates a prompt checkpoint, and invokes `AgentLoop.run()`.
+2. **Context, Pruning & Compaction** → `ContextBuilder` estimates tokens against `TokenBudget` (`budgetMode: "context-window"` updates current context size via `setUsed()` and compacts at `warnThreshold`, or `"cumulative"` tracks total tokens); `Compaction` runs fast zero-LLM stale tool-output pruning (`pruneToolOutputs`) before summarize/truncate while preserving tool call/result pairing.
+3. **Provider Call** → `Provider.send()` (`OpenAICompatibleProvider` with `stream_options` & `json_schema` 400 fallbacks / `stream: false` / `reasoningEffort` / `responseFormat`, zero-dep native `AnthropicProvider` with `promptCaching` / `responseFormat` / `thinkingSignature` round-trips, or `FallbackProvider`) calls the LLM with retries & `StreamingBus` text/thinking deltas; `AgentLoop` handles `finishReason === "length"` truncation, invokes `resolveUsageMeta` to emit one authoritative per-turn `usage:record` (forwarding `cache_creation_tokens` and incremental `costUsd` via `UsageTracker`), and runs `onProviderResponse` for telemetry & budget checks.
+4. **Plan Mode, Permission Check & Diff Approval** → When `planMode` is active, `AgentLoop` blocks any tool with `riskLevel !== RiskLevel.LOW` and journals `permission:denied` (`reason: "plan mode"`). Otherwise `ToolRuntime.checkPermission()` enforces deny-first rules and `PermissionPolicy`, invoking `repl-approval.ts`'s interactive TTY `ApprovalHandler` with pre-approval colorized unified diff previews (`[y/N/a(lways)/d(iff)]`) when no explicit policy applies.
+5. **Hooks & Telemetry** → `pre:tool` and `post:tool` hooks run around tool execution (with clean `rawOutput` passed to `post:tool` and `maxToolOutputChars` capping committed output); `onToolStart` / `onToolComplete` track W3C trace spans, `WorkspaceGuard`-validated pre-edit checkpoint snapshots (`write`, `edit`, `multi_edit`, multi-file `apply_patch`, `delete_file` — restorable via `/undo` or `/rewind`), colorized unified diff previews, and matching memory rules.
+6. **Tool Execution & Live Streaming** → `ToolRuntime` executes sandboxed file/task tools, 6 git tools (`git_status`/`git_diff`/`git_log` + safe write tools `git_branch`/`git_stage`/`git_commit` with sensitive-file protection), `bash` (with `BashSafety`, real-time `ToolExecutionContext.onOutput` → `tool_output_delta` streaming on `StreamingBus`, `timedOut` reporting, and `BackgroundTaskManager` for detached `background: true`, `bash_output`, `bash_kill`), `web_fetch`, subagents, MCP tools, or plugin tools under `AbortSignal` and optional per-tool timeouts (`defaultTimeoutMs` / `--tool-timeout`, with optional concurrent execution of `LOW`-risk tools).
+7. **Journal, Sessions & Replay** → all 32 `RunEvent` types are appended to `JsonlJournal` (with durable `flush()` / `datasync()`) for inspection via `@helm/replay` (`helm replay --timeline`, per-tool latency metrics, `--export=md|html`, and `helm replay compare`); conversations persist via `SessionStore` (`--continue`, `--resume`, `helm sessions search/prune`).
 8. **Auto-Memory** → post-turn triggers write deduplicated learned facts to `.helm/memory/auto.md` when enabled.
 
 ## 15-Package Dependency Graph

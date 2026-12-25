@@ -27,8 +27,49 @@ interface ConfigurableProvider extends Provider {
   getMaxTokens(): number;
   setMaxTokens(maxTokens: number): void;
   setStreamingBus(bus: StreamingBus | undefined): void;
+  getResponseFormat?(): ResponseFormatOption | undefined;
+  setResponseFormat?(format: ResponseFormatOption | undefined): void;
+  getPromptCaching?(): boolean;
+  setPromptCaching?(enabled: boolean): void;
 }
 ```
+
+### Structured Output & JSON Schema Validation (`@helm/provider-deepseek`)
+
+Both `OpenAICompatibleProvider` and `AnthropicProvider` support structured JSON output via `ResponseFormatOption` (forwarded through `createProviderFromPreset`):
+
+```typescript
+import {
+  extractJsonFromText,
+  validateJsonSchema,
+  type ResponseFormatOption,
+} from '@helm/provider-deepseek';
+
+const format: ResponseFormatOption = {
+  type: 'json_schema',
+  name: 'repo_summary',
+  strict: true,
+  schema: {
+    type: 'object',
+    required: ['language', 'features'],
+    properties: {
+      language: { type: 'string' },
+      features: { type: 'array', items: { type: 'string' }, minItems: 2 },
+    },
+    additionalProperties: false,
+  },
+};
+
+const extracted = extractJsonFromText(response.content); // handles bare JSON, ```json fences, or embedded {...}
+if (extracted.ok) {
+  const check = validateJsonSchema(extracted.value, format.schema);
+  // -> { valid: boolean, errors: string[] }
+}
+```
+
+- `OpenAICompatibleProvider` forwards `response_format` in both streaming and non-streaming requests and automatically falls back from `json_schema` → `json_object` on HTTP 400 (coexisting cleanly with the `stream_options` 400 fallback).
+- `AnthropicProvider` injects concise strict JSON/schema instructions into the top-level `system` block while preserving `cache_control: { type: "ephemeral" }` when `promptCaching` is enabled.
+- `validateJsonSchema` is zero-dependency and validates `type` (including union arrays and `integer`), `required`, `properties`, `additionalProperties`, `items`, `enum`, `const`, `minLength`/`maxLength`, `minimum`/`maximum`/`exclusiveMinimum`/`exclusiveMaximum`, `minItems`/`maxItems`, `anyOf`/`oneOf`, with a depth cap against cyclic schemas.
 
 ## Built-in Providers
 
@@ -68,7 +109,8 @@ const anthropic = new AnthropicProvider({
   maxTokens: 16384,
   anthropicVersion: '2023-06-01',
   authStyle: 'auto',                    // 'x-api-key' | 'bearer' | 'auto' (auto -> bearer on tcloudbasegateway.com)
-  promptCaching: true,                  // adds ephemeral cache_control on system block & last tool
+  promptCaching: true,                  // adds ephemeral cache_control on system block & last tool (live getPromptCaching/setPromptCaching)
+  responseFormat: { type: 'json_object' }, // optional ResponseFormatOption (live getResponseFormat/setResponseFormat)
   thinkingBudgetTokens: 4096,           // optional extended thinking budget
   streamingBus,
 });
@@ -76,13 +118,14 @@ const anthropic = new AnthropicProvider({
 // Or via preset:
 const cbAnthropic = createProviderFromPreset('cloudbase-anthropic', {
   model: 'hy4-flash[1m]',
+  promptCaching: true,
   streamingBus,
 });
 ```
 
 Key capabilities:
 - **URL & Auth normalization**: `normalizeAnthropicURL(baseURL)` handles `api.anthropic.com`, `/v1`, `/messages`, and CloudBase `/v1/ai/cloudbase` → `/v1/ai/cloudbase/v1/messages`. `authStyle: "auto"` sends `Authorization: Bearer` for `tcloudbasegateway.com` hosts and `x-api-key` otherwise.
-- **Role alternation & thinking round-trips**: `helmToAnthropicMessages()` extracts system messages, merges consecutive `tool` results into `user` `tool_result` blocks, preserves `{ type: "thinking", thinking, signature }` when both `reasoningContent` and `thinkingSignature` are present, and optionally applies `cache_control: { type: "ephemeral" }`.
+- **Role alternation & thinking round-trips**: `helmToAnthropicMessages()` extracts system messages, merges consecutive `tool` results into `user` `tool_result` blocks, preserves `{ type: "thinking", thinking, signature }` when both `reasoningContent` and `thinkingSignature` are present, and optionally applies `cache_control: { type: "ephemeral" }` (toggleable via `getPromptCaching()` / `setPromptCaching(enabled)`).
 - **Normalized usage & stop reasons**: normalizes `usage.inputTokens` to total input (`input_tokens + cache_read_input_tokens + cache_creation_input_tokens`) while populating `cachedTokens`, `cacheCreationTokens`, and `reasoningTokens` (`output_tokens_details.thinking_tokens`); maps `stop_reason` (`max_tokens` → `"length"`, `end_turn`/`stop_sequence` → `"stop"`, `tool_use` → `"tool_calls"`).
 - **SSE streaming & errors**: emits `text_delta`, `thinking_delta`, and `tool_call_delta` on `StreamingBus`, flags invalid tool JSON with `__parseError`, classifies HTTP/SSE errors into `HelmError`, and rethrows `AbortError` cleanly.
 
@@ -105,6 +148,7 @@ const provider = new OpenAICompatibleProvider({
   maxTokens: 16384,                    // default: 16384
   stream: true,                        // default: true; set false for non-streaming requests
   reasoningEffort: 'medium',           // optional: 'low' | 'medium' | 'high'
+  responseFormat: { type: 'json_object' }, // optional ResponseFormatOption (auto-falls back json_schema -> json_object on 400)
   defaultHeaders: { 'X-Title': 'Helm' },
   includeUsage: true,                  // default: true (auto-falls back on HTTP 400 stream_options error)
   maxRetries: 0,                       // let AgentLoop retryPolicy own retries
@@ -140,7 +184,7 @@ Key capabilities:
 - Default output limit `maxTokens: 16384` with live `getMaxTokens()` / `setMaxTokens(n)` (validates positive finite integer).
 - `normalizeModelId(model)` strips trailing context-window annotations like `[1m]`, `[200k]`, `[128k]`, `[512k]`, `[2m]` (case-insensitive) when sending requests (`apiModel`), while exposing `getRawModel()` and `getContextWindowHint()` (used by the CLI to auto-size `tokenBudget` when not explicitly configured).
 - Requests SSE token usage via `stream_options.include_usage` (default `true`) with automatic HTTP 400 `stream_options` fallback (disables `includeUsage` and retries once without `stream_options`) and handles final usage-only chunks without `choices`.
-- Supports non-streaming `stream: false` (still emitting assembled text/thinking/tool deltas to `onText`/`streamingBus`) and `reasoningEffort: "low" | "medium" | "high"` (`reasoning_effort`).
+- Supports structured output `responseFormat` (`json_object` / `json_schema` with automatic HTTP 400 fallback to `json_object`), non-streaming `stream: false` (still emitting assembled text/thinking/tool deltas to `onText`/`streamingBus`), and `reasoningEffort: "low" | "medium" | "high"` (`reasoning_effort`).
 - Returns `finishReason` on the assembled assistant `Message` so `AgentLoop` can detect and handle `finishReason === "length"` truncation.
 - Preserves `reasoningContent` across multi-turn tool-call round-trips and falls back to `delta.reasoning` when `delta.reasoning_content` is absent (for OpenRouter/proxy compatibility).
 - Sorts streamed tool call deltas by index, synthesizes deterministic `call_${index}` IDs when an endpoint omits `tool_call.id`, flags malformed JSON via `__parseError`, and preserves HTTP status codes on fallback `"unknown"` errors.
@@ -170,9 +214,12 @@ See [examples/basic/provider.ts](../examples/basic/provider.ts) for a complete r
 # Default scripted provider (no API key required)
 pnpm repl
 
-# Native Anthropic Messages API presets
-ANTHROPIC_API_KEY=sk-ant-... pnpm repl --provider=anthropic --model=claude-sonnet-4-5
-CLOUDBASE_API_KEY=... pnpm repl --provider=cloudbase-anthropic --model=hy4-flash[1m]
+# Native Anthropic Messages API presets (with prompt caching)
+ANTHROPIC_API_KEY=sk-ant-... pnpm repl --provider=anthropic --model=claude-sonnet-4-5 --prompt-cache
+CLOUDBASE_API_KEY=... pnpm repl --provider=cloudbase-anthropic --model=hy4-flash[1m] --prompt-cache
+
+# Structured JSON / JSON Schema output in headless ask mode
+helm ask "Describe TypeScript as JSON" --provider=cloudbase --schema=./schema.json --json
 
 # OpenAI-compatible provider presets
 pnpm repl:deepseek --api-key=YOUR_KEY
