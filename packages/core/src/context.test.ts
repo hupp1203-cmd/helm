@@ -81,4 +81,36 @@ describe("TokenBudget", () => {
     expect(() => budget.consume(NaN)).toThrow("non-negative finite");
     expect(() => budget.consume(Infinity)).toThrow("non-negative finite");
   });
+
+  it("setUsed sets absolute token usage and updates remaining/warning/exhausted", () => {
+    const budget = new TokenBudget(1000, 0.8);
+    budget.consume(900);
+    expect(budget.isWarning()).toBe(true);
+
+    // Compaction shrinks context window
+    budget.setUsed(400);
+    expect(budget.usedTokens).toBe(400);
+    expect(budget.remainingTokens).toBe(600);
+    expect(budget.isWarning()).toBe(false);
+    expect(budget.isExhausted()).toBe(false);
+
+    // Growing to exhaustion
+    budget.setUsed(1200);
+    expect(budget.usedTokens).toBe(1200);
+    expect(budget.remainingTokens).toBe(0);
+    expect(budget.isExhausted()).toBe(true);
+
+    // Zero is valid
+    budget.setUsed(0);
+    expect(budget.usedTokens).toBe(0);
+    expect(budget.remainingTokens).toBe(1000);
+  });
+
+  it("throws on negative or non-finite setUsed()", () => {
+    const budget = new TokenBudget(100);
+    expect(() => budget.setUsed(-1)).toThrow("non-negative finite");
+    expect(() => budget.setUsed(NaN)).toThrow("non-negative finite");
+    expect(() => budget.setUsed(Infinity)).toThrow("non-negative finite");
+    expect(() => budget.setUsed(-Infinity)).toThrow("non-negative finite");
+  });
 });

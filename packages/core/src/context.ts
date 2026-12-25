@@ -63,6 +63,13 @@ export class TokenBudget {
     this._usedTokens += tokens;
   }
 
+  setUsed(tokens: number): void {
+    if (!Number.isFinite(tokens) || tokens < 0) {
+      throw new Error("tokens must be a non-negative finite number");
+    }
+    this._usedTokens = tokens;
+  }
+
   reset(): void {
     this._usedTokens = 0;
   }

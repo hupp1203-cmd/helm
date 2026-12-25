@@ -146,4 +146,109 @@ describe("TelemetryManager", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("makes endSession() idempotent and ignores endSession() when no session is active", async () => {
+    const { mkdtempSync, readFileSync, rmSync, existsSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const { tmpdir } = await import("node:os");
+    const dir = mkdtempSync(join(tmpdir(), "helm-tm-idempotent-"));
+    try {
+      const tm = new TelemetryManager(makeConfig({ fileExportDir: dir, metricsExporter: "file", logsExporter: "file" }));
+      // Calling endSession before startSession must be a no-op
+      tm.endSession();
+      expect(existsSync(join(dir, "usage.jsonl"))).toBe(false);
+
+      tm.startSession("sess-once", "model-a", "prov-a");
+      tm.recordApiRequest(50, 100, 20, "model-a");
+      tm.endSession();
+      tm.endSession(); // second call must not write duplicate usage entry
+
+      const lines = readFileSync(join(dir, "usage.jsonl"), "utf-8").trim().split("\n");
+      expect(lines).toHaveLength(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("finalizes unclosed spans on shutdown and makes shutdown idempotent", async () => {
+    const { mkdtempSync, readFileSync, rmSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const { tmpdir } = await import("node:os");
+    const dir = mkdtempSync(join(tmpdir(), "helm-tm-spans-"));
+    try {
+      const tm = new TelemetryManager(makeConfig({ fileExportDir: dir, tracesExporter: "file" }));
+      tm.traces.startSpan("unclosed-op");
+      expect(tm.traces.getActiveSpanCount()).toBe(1);
+
+      tm.shutdown();
+      tm.shutdown(); // idempotent
+
+      expect(tm.traces.getActiveSpanCount()).toBe(0);
+      const today = new Date().toISOString().slice(0, 10);
+      const lines = readFileSync(join(dir, `traces-${today}.jsonl`), "utf-8").trim().split("\n");
+      expect(lines).toHaveLength(1);
+      const span = JSON.parse(lines[0]!) as Record<string, unknown>;
+      expect(span.name).toBe("unclosed-op");
+      expect(span.status).toBe("error");
+      expect(span.errorMessage).toContain("shutdown");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("sanitizes NaN/Infinity/negative inputs so sessionStats and usage.jsonl stay valid", async () => {
+    const { mkdtempSync, readFileSync, rmSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const { tmpdir } = await import("node:os");
+    const dir = mkdtempSync(join(tmpdir(), "helm-tm-sanitize-"));
+    try {
+      const tm = new TelemetryManager(makeConfig({ fileExportDir: dir, metricsExporter: "file" }));
+      tm.startSession("sess-nan");
+      tm.recordApiRequest(100, 50, 25, "m");
+      tm.recordApiRequest(Number.NaN, Number.NaN, -10, "m");
+      tm.recordApiRequest(Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, "m");
+      tm.recordToolCall("bash", -5, false);
+      tm.recordHookExecute("pre:tool", Number.NaN);
+      tm.endSession();
+
+      const usage = JSON.parse(readFileSync(join(dir, "usage.jsonl"), "utf-8").trim()) as Record<string, unknown>;
+      expect(usage.token_input).toBe(50);
+      expect(usage.token_output).toBe(25);
+      expect(usage.api_requests).toBe(3);
+      expect(usage.tool_calls).toBe(1);
+      expect(usage.hook_executions).toBe(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("isolates export errors between signals and protects config from post-construction mutation", async () => {
+    const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const { tmpdir } = await import("node:os");
+    const dir = mkdtempSync(join(tmpdir(), "helm-tm-err-"));
+    try {
+      const blocker = join(dir, "blocker-file");
+      writeFileSync(blocker, "not a directory");
+
+      const cfg = makeConfig({
+        enabled: true,
+        fileExportDir: blocker,
+        metricsExporter: "file",
+        logsExporter: "console",
+      });
+      const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+      const tm = new TelemetryManager(cfg);
+      cfg.enabled = false; // mutating original object must not affect manager
+      expect(tm.config.enabled).toBe(true);
+
+      tm.startSession("isolated");
+      expect(() => tm.flush()).not.toThrow();
+      expect(spy).toHaveBeenCalled();
+      spy.mockRestore();
+      tm.shutdown();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

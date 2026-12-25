@@ -1,9 +1,17 @@
 import {
   OpenAICompatibleProvider,
+  normalizeModelId,
   type OpenAICompatibleProviderOptions,
 } from "./openai-compatible-provider.js";
 
-export type ProviderPresetName = "deepseek" | "openai" | "openrouter" | "ollama" | "groq";
+export type ProviderPresetName =
+  | "deepseek"
+  | "openai"
+  | "openrouter"
+  | "ollama"
+  | "groq"
+  | "cloudbase"
+  | "custom";
 
 export interface ProviderPreset {
   name: ProviderPresetName;
@@ -54,6 +62,20 @@ export const PROVIDER_PRESETS: Record<ProviderPresetName, ProviderPreset> = {
     apiKeyEnv: "GROQ_API_KEY",
     requiresApiKey: true,
   },
+  cloudbase: {
+    name: "cloudbase",
+    baseURL: "",
+    defaultModel: "hy4-flash",
+    apiKeyEnv: "CLOUDBASE_API_KEY",
+    requiresApiKey: true,
+  },
+  custom: {
+    name: "custom",
+    baseURL: "",
+    defaultModel: "gpt-4.1-mini",
+    apiKeyEnv: "HELM_API_KEY",
+    requiresApiKey: false,
+  },
 };
 
 export const VALID_PROVIDER_PRESETS: readonly ProviderPresetName[] = [
@@ -62,6 +84,8 @@ export const VALID_PROVIDER_PRESETS: readonly ProviderPresetName[] = [
   "openrouter",
   "ollama",
   "groq",
+  "cloudbase",
+  "custom",
 ];
 
 export function isProviderPresetName(value: string): value is ProviderPresetName {
@@ -72,6 +96,7 @@ export interface PresetOverrides {
   apiKey?: string;
   model?: string;
   baseURL?: string;
+  maxTokens?: number;
   defaultHeaders?: Record<string, string>;
   env?: Record<string, string | undefined>;
 }
@@ -80,6 +105,9 @@ export interface ResolvedPresetConfig {
   preset: ProviderPreset;
   apiKey: string;
   model: string;
+  rawModel?: string;
+  contextWindowHint?: number;
+  maxTokens?: number;
   baseURL: string;
   defaultHeaders?: Record<string, string>;
 }
@@ -93,15 +121,66 @@ export function resolvePresetConfig(
     throw new Error(`Unknown provider preset: "${String(presetName)}"`);
   }
   const env = overrides.env ?? process.env;
-  const rawKey = overrides.apiKey ?? env[preset.apiKeyEnv];
+
+  let rawKey: string | undefined;
+  if (presetName === "custom") {
+    rawKey =
+      overrides.apiKey?.trim() ||
+      env.HELM_API_KEY?.trim() ||
+      env.OPENAI_API_KEY?.trim() ||
+      undefined;
+  } else {
+    rawKey = overrides.apiKey?.trim() || env[preset.apiKeyEnv]?.trim() || undefined;
+  }
+
   if (preset.requiresApiKey && !rawKey) {
     throw new Error(
       `Provider "${preset.name}" requires ${preset.apiKeyEnv} env var or --api-key flag.`,
     );
   }
-  const apiKey = rawKey || "ollama";
-  const model = overrides.model?.trim() || preset.defaultModel;
-  const baseURL = overrides.baseURL?.trim() || preset.baseURL;
+  const apiKey = rawKey || (presetName === "custom" ? "custom" : "ollama");
+
+  let baseURL: string;
+  if (presetName === "cloudbase") {
+    const envId = env.CLOUDBASE_ENV_ID?.trim();
+    baseURL =
+      overrides.baseURL?.trim() ||
+      env.CLOUDBASE_BASE_URL?.trim() ||
+      (envId ? `https://${envId}.api.tcloudbasegateway.com/v1/ai/cloudbase` : "");
+    if (!baseURL) {
+      throw new Error(
+        'Provider "cloudbase" requires a base URL. Pass --base-url, or set CLOUDBASE_BASE_URL or CLOUDBASE_ENV_ID.',
+      );
+    }
+  } else if (presetName === "custom") {
+    baseURL =
+      overrides.baseURL?.trim() ||
+      env.HELM_BASE_URL?.trim() ||
+      env.OPENAI_BASE_URL?.trim() ||
+      "";
+    if (!baseURL) {
+      throw new Error(
+        'Provider "custom" requires a base URL. Pass --base-url, or set HELM_BASE_URL or OPENAI_BASE_URL.',
+      );
+    }
+  } else {
+    baseURL = overrides.baseURL?.trim() || preset.baseURL;
+  }
+
+  const rawModelInput = overrides.model?.trim() || preset.defaultModel;
+  const normalized = normalizeModelId(rawModelInput);
+  const model = normalized.apiModel || preset.defaultModel;
+
+  if (overrides.maxTokens !== undefined) {
+    if (
+      !Number.isFinite(overrides.maxTokens) ||
+      !Number.isInteger(overrides.maxTokens) ||
+      overrides.maxTokens <= 0
+    ) {
+      throw new Error("maxTokens must be a positive finite integer");
+    }
+  }
+
   const defaultHeaders =
     preset.defaultHeaders || overrides.defaultHeaders
       ? { ...(preset.defaultHeaders ?? {}), ...(overrides.defaultHeaders ?? {}) }
@@ -111,6 +190,11 @@ export function resolvePresetConfig(
     preset,
     apiKey,
     model,
+    rawModel: normalized.rawModel,
+    ...(normalized.contextWindowHint !== undefined
+      ? { contextWindowHint: normalized.contextWindowHint }
+      : {}),
+    ...(overrides.maxTokens !== undefined ? { maxTokens: overrides.maxTokens } : {}),
     baseURL,
     ...(defaultHeaders ? { defaultHeaders } : {}),
   };
@@ -118,21 +202,23 @@ export function resolvePresetConfig(
 
 export function createProviderFromPreset(
   presetName: ProviderPresetName,
-  opts: PresetOverrides & Omit<OpenAICompatibleProviderOptions, "apiKey" | "model" | "baseURL" | "defaultHeaders"> = {},
+  opts: PresetOverrides & Omit<OpenAICompatibleProviderOptions, "apiKey" | "model" | "baseURL" | "defaultHeaders" | "maxTokens"> = {},
 ): OpenAICompatibleProvider {
-  const { apiKey, model, baseURL, defaultHeaders, env, ...rest } = opts;
+  const { apiKey, model, baseURL, maxTokens, defaultHeaders, env, ...rest } = opts;
   const resolved = resolvePresetConfig(presetName, {
     apiKey,
     model,
     baseURL,
+    maxTokens,
     defaultHeaders,
     env,
   });
   return new OpenAICompatibleProvider({
     ...rest,
     apiKey: resolved.apiKey,
-    model: resolved.model,
+    model: resolved.rawModel ?? resolved.model,
     baseURL: resolved.baseURL,
+    ...(resolved.maxTokens !== undefined ? { maxTokens: resolved.maxTokens } : {}),
     ...(resolved.defaultHeaders ? { defaultHeaders: resolved.defaultHeaders } : {}),
   });
 }

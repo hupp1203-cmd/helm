@@ -479,6 +479,9 @@ export function createEditTool(opts: FileToolOptions): Tool {
         if (!stat.isFile()) {
           return `Error: "${rawPath}" is not a file`;
         }
+        if (stat.size > MAX_READ_BYTES) {
+          return `Error: "${rawPath}" is too large (${stat.size} bytes, max ${MAX_READ_BYTES} bytes)`;
+        }
         if (isBinary(resolved)) {
           return `Error: "${rawPath}" appears to be a binary file and cannot be edited`;
         }
@@ -743,12 +746,12 @@ export function createGrepTool(opts: FileToolOptions): Tool {
           const relPath = path.relative(opts.guard.root, filePath);
 
           for (let i = 0; i < lines.length; i++) {
-            if (matches.length >= maxResults) {
-              truncated = true;
-              return;
-            }
             const line = lines[i]!;
             if (matcher.test(line)) {
+              if (matches.length >= maxResults) {
+                truncated = true;
+                return;
+              }
               const entry: GrepMatch = {
                 file: relPath,
                 line: i + 1,

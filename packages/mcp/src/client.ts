@@ -4,7 +4,15 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import type { McpServerConfig, McpHttpServerConfig, McpToolDef, McpToolContent, McpToolResult } from "./types.js";
+import { ErrorCode } from "@modelcontextprotocol/sdk/types.js";
+import type {
+  McpServerConfig,
+  McpHttpServerConfig,
+  McpToolDef,
+  McpToolContent,
+  McpToolResult,
+  McpRpcError,
+} from "./types.js";
 import { McpError } from "./types.js";
 
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -21,9 +29,87 @@ function expandRecord(rec?: Record<string, string>): Record<string, string> | un
   if (!rec) return undefined;
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(rec)) {
-    out[k] = expandEnvVars(v);
+    out[k] = expandEnvVars(typeof v === "string" ? v : String(v));
   }
   return out;
+}
+
+function safeJsonStringify(value: unknown): string {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function extractJsonRpcError(err: unknown): McpRpcError | null {
+  if (err === null || typeof err !== "object") return null;
+  const candidate = err as { code?: unknown; message?: unknown; data?: unknown };
+  if (typeof candidate.code !== "number" || !Number.isFinite(candidate.code)) {
+    return null;
+  }
+  const rawMessage =
+    typeof candidate.message === "string" ? candidate.message : String(candidate.message ?? "");
+  // Strip redundant SDK prefix(es) `MCP error <code>: ` if present so structured message is clean
+  const cleanMessage = rawMessage.replace(/^(?:MCP error -?\d+:\s*)+/, "");
+  return {
+    code: candidate.code,
+    message: cleanMessage || rawMessage || `JSON-RPC error ${candidate.code}`,
+    ...(candidate.data !== undefined ? { data: candidate.data } : {}),
+  };
+}
+
+function formatRpcErrorText(rpc: McpRpcError): string {
+  const base =
+    rpc.code !== undefined
+      ? `MCP error ${rpc.code}: ${rpc.message}`
+      : rpc.message;
+  const withData =
+    rpc.data !== undefined
+      ? `${base} (data: ${safeJsonStringify(rpc.data)})`
+      : base;
+  return withData.startsWith("Error:") ? withData : `Error: ${withData}`;
+}
+
+function destroyTransportStderr(transport: Transport | null): void {
+  if (!transport) return;
+  const stderr = (transport as { stderr?: { destroy?: () => void } | null }).stderr;
+  try {
+    stderr?.destroy?.();
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
+const closedTransports = new WeakSet<Transport>();
+
+async function closeClientAndTransport(
+  sdkClient: Client | null,
+  transport: Transport | null,
+): Promise<void> {
+  if (transport && closedTransports.has(transport)) {
+    return;
+  }
+  if (transport) {
+    closedTransports.add(transport);
+  }
+  const closedViaClient = Boolean(sdkClient && transport && sdkClient.transport === transport);
+  let clientCloseFailed = false;
+  if (sdkClient) {
+    try {
+      await sdkClient.close();
+    } catch {
+      clientCloseFailed = true;
+    }
+  }
+  if (transport && (!closedViaClient || clientCloseFailed)) {
+    try {
+      await transport.close();
+    } catch {
+      // Best-effort cleanup
+    }
+  }
+  destroyTransportStderr(transport);
 }
 
 /**
@@ -45,27 +131,54 @@ export class McpClient {
   readonly serverName: string;
   readonly timeoutMs: number;
   private connectPromise: Promise<void> | null = null;
+  private connectAbortController: AbortController | null = null;
+  private pendingRequests = new Set<AbortController>();
+  private connectGen = 0;
   private disconnected = false;
 
   constructor(config: McpServerConfig | McpHttpServerConfig) {
     this.serverName = config.name;
-    this.timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.timeoutMs =
+      config.timeoutMs !== undefined &&
+      Number.isFinite(config.timeoutMs) &&
+      config.timeoutMs > 0
+        ? config.timeoutMs
+        : DEFAULT_TIMEOUT_MS;
     this._transportType = config.transport ?? "stdio";
 
-    this.client = new Client(
+    this.client = this.createSdkClient();
+  }
+
+  private createSdkClient(transport?: Transport): Client {
+    const sdkClient = new Client(
       { name: "helm", version: "0.0.0" },
       { capabilities: {} },
     );
-    this.attachClientHandlers();
-  }
-
-  private attachClientHandlers(): void {
-    this.client.onclose = () => {
-      this._available = false;
+    sdkClient.onclose = () => {
+      if (this.client === sdkClient) {
+        this._available = false;
+        if (transport && this.transport === transport) {
+          this.transport = null;
+        }
+        this.abortPendingRequests(
+          new McpError("connection closed", this.serverName, undefined, ErrorCode.ConnectionClosed),
+        );
+      }
     };
-    this.client.onerror = () => {
+    sdkClient.onerror = () => {
       // Keep graceful degradation — errors surface via callTool results
     };
+    return sdkClient;
+  }
+
+  private abortPendingRequests(reason: Error): void {
+    const controllers = Array.from(this.pendingRequests);
+    this.pendingRequests.clear();
+    for (const ac of controllers) {
+      if (!ac.signal.aborted) {
+        ac.abort(reason);
+      }
+    }
   }
 
   /** True if the server is connected and responsive. */
@@ -104,34 +217,40 @@ export class McpClient {
         this.serverName,
       );
     }
-    if (this.connectPromise) return this.connectPromise;
-    if (this.transport) {
-      await this.disconnect();
-    }
 
     const stdioConfig = config as McpServerConfig;
-    const transport = new StdioClientTransport({
-      command: stdioConfig.command,
-      args: stdioConfig.args ?? [],
-      env: expandRecord(stdioConfig.env as Record<string, string> | undefined),
-      stderr: "pipe",
-    });
-
-    this.connectPromise = this._connect(transport);
-    try {
-      await this.connectPromise;
-    } finally {
-      this.connectPromise = null;
+    if (typeof stdioConfig.command !== "string" || stdioConfig.command.trim() === "") {
+      throw new McpError(
+        "stdio MCP server command must not be empty",
+        this.serverName,
+      );
     }
+
+    return this._startConnect("stdio", () => {
+      const transport = new StdioClientTransport({
+        command: stdioConfig.command,
+        args: stdioConfig.args ?? [],
+        env: expandRecord(stdioConfig.env as Record<string, string> | undefined),
+        stderr: "pipe",
+      });
+      // Drain stderr to prevent child process deadlocks on full pipe buffers
+      // and suppress unhandled stream errors.
+      const stderr = transport.stderr as (NodeJS.EventEmitter & { resume?: () => void }) | null;
+      stderr?.on("error", () => {});
+      stderr?.resume?.();
+      return transport;
+    });
   }
 
   /**
    * Connect to an MCP server over HTTP (SSE or Streamable HTTP).
    */
   async connectHttp(config: McpHttpServerConfig): Promise<void> {
-    if (this.connectPromise) return this.connectPromise;
-    if (this.transport) {
-      await this.disconnect();
+    if (config.transport !== "sse" && config.transport !== "streamableHttp") {
+      throw new McpError(
+        `unsupported HTTP MCP transport: "${String(config.transport)}"`,
+        this.serverName,
+      );
     }
 
     let url: URL;
@@ -156,17 +275,11 @@ export class McpClient {
       ? { headers: expandedHeaders }
       : undefined;
 
-    const transport =
+    return this._startConnect(config.transport, () =>
       config.transport === "sse"
         ? new SSEClientTransport(url, { requestInit })
-        : new StreamableHTTPClientTransport(url, { requestInit });
-
-    this.connectPromise = this._connect(transport);
-    try {
-      await this.connectPromise;
-    } finally {
-      this.connectPromise = null;
-    }
+        : new StreamableHTTPClientTransport(url, { requestInit }),
+    );
   }
 
   /**
@@ -174,85 +287,182 @@ export class McpClient {
    * InMemoryTransport; production code should use connect().
    */
   async connectTransport(transport: Transport): Promise<void> {
-    if (this.connectPromise) return this.connectPromise;
-    if (this.transport) {
-      await this.disconnect();
-    }
-    this.connectPromise = this._connect(transport);
-    try {
-      await this.connectPromise;
-    } finally {
-      this.connectPromise = null;
-    }
+    return this._startConnect(undefined, () => transport);
   }
 
-  private async _connect(transport: Transport): Promise<void> {
+  private _startConnect(
+    transportType: "stdio" | "sse" | "streamableHttp" | undefined,
+    createTransport: () => Transport,
+  ): Promise<void> {
+    // Coalesce concurrent connect() calls while an active connection attempt is in flight
+    if (this.connectPromise && !this.disconnected) {
+      return this.connectPromise;
+    }
+
+    const prevConnect = this.connectPromise;
+    const gen = ++this.connectGen;
     this.disconnected = false;
-    this.transport = transport;
 
-    const timeout = this.timeoutMs;
-    const timeoutErr = new McpError(
-      `connection timed out after ${timeout}ms`,
-      this.serverName,
-    );
-
-    try {
-      await withTimeout(
-        this.client.connect(transport),
-        timeout,
-        timeoutErr,
-      );
-
-      if (this.disconnected) {
-        try { await this.client.close(); } catch { /* best-effort */ }
-        this.transport = null;
-        this._available = false;
+    const run = (async () => {
+      if (prevConnect) {
+        await prevConnect.catch(() => {});
+      }
+      if (this.disconnected || this.connectGen !== gen) {
         return;
       }
 
-      const caps = this.client.getServerCapabilities();
+      if (this.transport) {
+        await this._closeActiveConnection();
+      }
+      if (this.disconnected || this.connectGen !== gen) {
+        return;
+      }
+
+      if (transportType !== undefined) {
+        this._transportType = transportType;
+      }
+
+      let transport: Transport;
+      try {
+        transport = createTransport();
+      } catch (err) {
+        this._available = false;
+        this.transport = null;
+        if (err instanceof McpError) throw err;
+        throw new McpError(
+          err instanceof Error ? err.message : String(err),
+          this.serverName,
+          err,
+        );
+      }
+
+      await this._connect(transport, gen);
+    })();
+
+    this.connectPromise = run;
+    return run.finally(() => {
+      if (this.connectPromise === run) {
+        this.connectPromise = null;
+      }
+    });
+  }
+
+  private async _closeActiveConnection(): Promise<void> {
+    const oldClient = this.client;
+    const oldTransport = this.transport;
+    this._available = false;
+    this._tools = [];
+    this._instructions = undefined;
+    this.transport = null;
+
+    this.abortPendingRequests(
+      new McpError("connection closed", this.serverName, undefined, ErrorCode.ConnectionClosed),
+    );
+
+    if (oldTransport) {
+      await closeClientAndTransport(oldClient, oldTransport);
+    }
+  }
+
+  private async _connect(transport: Transport, gen: number): Promise<void> {
+    const sdkClient = this.createSdkClient(transport);
+    this.client = sdkClient;
+    this.transport = transport;
+
+    const timeout = this.timeoutMs;
+    const connectAc = new AbortController();
+    this.connectAbortController = connectAc;
+
+    const timeoutErr = new McpError(
+      `connection timed out after ${timeout}ms`,
+      this.serverName,
+      undefined,
+      ErrorCode.RequestTimeout,
+    );
+
+    try {
+      await withTimeoutAndAbort(
+        sdkClient.connect(transport, { timeout, signal: connectAc.signal }),
+        timeout,
+        timeoutErr,
+        connectAc.signal,
+        () => connectAc.abort(timeoutErr),
+      );
+
+      if (this.disconnected || this.connectGen !== gen) {
+        await closeClientAndTransport(sdkClient, transport);
+        if (this.transport === transport) this.transport = null;
+        if (this.client === sdkClient) this._available = false;
+        return;
+      }
+
+      const caps = sdkClient.getServerCapabilities();
       const discovered: McpToolDef[] = [];
+      const seenTools = new Set<string>();
+      const seenCursors = new Set<string>();
+
       if (!caps || caps.tools) {
         let cursor: string | undefined;
         for (let page = 0; page < MAX_TOOL_PAGES; page++) {
-          const resp = await withTimeout(
-            this.client.listTools(cursor ? { cursor } : undefined),
+          const listTimeoutErr = new McpError(
+            "tools/list timed out",
+            this.serverName,
+            undefined,
+            ErrorCode.RequestTimeout,
+          );
+          const resp = await withTimeoutAndAbort(
+            sdkClient.listTools(cursor ? { cursor } : undefined, {
+              timeout,
+              signal: connectAc.signal,
+            }),
             timeout,
-            new McpError("tools/list timed out", this.serverName),
+            listTimeoutErr,
+            connectAc.signal,
+            () => connectAc.abort(listTimeoutErr),
           );
           for (const t of resp.tools ?? []) {
+            if (!t || typeof t.name !== "string" || seenTools.has(t.name)) continue;
+            seenTools.add(t.name);
             discovered.push({
               name: t.name,
               description: t.description,
               inputSchema: (t.inputSchema ?? { type: "object", properties: {} }) as McpToolDef["inputSchema"],
             });
           }
-          if (!resp.nextCursor) break;
+          if (!resp.nextCursor || seenCursors.has(resp.nextCursor)) break;
+          seenCursors.add(resp.nextCursor);
           cursor = resp.nextCursor;
         }
       }
 
-      if (this.disconnected) {
-        try { await this.client.close(); } catch { /* best-effort */ }
-        this.transport = null;
-        this._available = false;
+      if (this.disconnected || this.connectGen !== gen) {
+        await closeClientAndTransport(sdkClient, transport);
+        if (this.transport === transport) this.transport = null;
+        if (this.client === sdkClient) this._available = false;
         return;
       }
 
       this._tools = discovered;
-      this._instructions = this.client.getInstructions() ?? undefined;
+      this._instructions = sdkClient.getInstructions() ?? undefined;
       this._available = true;
     } catch (err) {
-      try { await this.client.close(); } catch { /* best-effort */ }
-      try { await transport.close(); } catch { /* best-effort */ }
-      this.transport = null;
-      this._available = false;
+      await closeClientAndTransport(sdkClient, transport);
+      if (this.transport === transport) this.transport = null;
+      if (this.client === sdkClient) this._available = false;
+
+      if (this.disconnected || this.connectGen !== gen) {
+        return;
+      }
       if (err instanceof McpError) throw err;
       throw new McpError(
         err instanceof Error ? err.message : String(err),
         this.serverName,
         err,
       );
+    } finally {
+      if (this.connectAbortController === connectAc) {
+        this.connectAbortController = null;
+      }
     }
   }
 
@@ -285,26 +495,122 @@ export class McpClient {
       };
     }
 
-    try {
-      const result = await withTimeoutAndAbort(
-        this.client.callTool({ name, arguments: args }),
-        this.timeoutMs,
-        new McpError(
-          `tools/call "${name}" timed out after ${this.timeoutMs}ms`,
-          this.serverName,
-        ),
-        signal,
+    // Bridge caller's AbortSignal via a per-call AbortController so the SDK's
+    // internal `signal.addEventListener("abort", ...)` never leaks listeners onto
+    // a long-lived caller AbortSignal, while still sending `notifications/cancelled`.
+    const requestAc = new AbortController();
+    this.pendingRequests.add(requestAc);
+
+    let abortedByCaller = false;
+    let timedOut = false;
+
+    const onCallerAbort = () => {
+      abortedByCaller = true;
+      requestAc.abort(signal?.reason ?? new Error("aborted"));
+    };
+    signal?.addEventListener("abort", onCallerAbort, { once: true });
+
+    const timeoutErr = new McpError(
+      `tools/call "${name}" timed out after ${this.timeoutMs}ms`,
+      this.serverName,
+      undefined,
+      ErrorCode.RequestTimeout,
+    );
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        requestAc.abort(timeoutErr);
+        reject(timeoutErr);
+      }, this.timeoutMs);
+      timer.unref?.();
+    });
+    timeoutPromise.catch(() => {});
+
+    const abortPromise = new Promise<never>((_, reject) => {
+      requestAc.signal.addEventListener(
+        "abort",
+        () => reject(requestAc.signal.reason ?? new Error("aborted")),
+        { once: true },
       );
+    });
+    abortPromise.catch(() => {});
+
+    try {
+      const sdkCall = this.client.callTool(
+        { name, arguments: args ?? {} },
+        undefined,
+        // Give SDK slightly more headroom so our descriptive timeoutErr fires first
+        // and cleanly aborts requestAc, clearing SDK's internal ref'd timer.
+        { signal: requestAc.signal, timeout: this.timeoutMs + 50 },
+      );
+      sdkCall.catch(() => {});
+
+      const result = await Promise.race([sdkCall, timeoutPromise, abortPromise]);
+
+      const rawResult = result as {
+        content?: McpToolContent[];
+        isError?: boolean;
+        structuredContent?: Record<string, unknown>;
+        toolResult?: unknown;
+      };
+
+      let content: McpToolContent[] = Array.isArray(rawResult.content)
+        ? rawResult.content
+        : [];
+      if (content.length === 0 && rawResult.toolResult !== undefined) {
+        const serialized =
+          typeof rawResult.toolResult === "string"
+            ? rawResult.toolResult
+            : safeJsonStringify(rawResult.toolResult);
+        content = [{ type: "text", text: serialized }];
+      }
 
       return {
-        content: (result.content as McpToolContent[]) ?? [],
-        isError: (result.isError as boolean | undefined) ?? false,
+        content,
+        isError: rawResult.isError ?? false,
+        ...(rawResult.structuredContent !== undefined
+          ? { structuredContent: rawResult.structuredContent }
+          : {}),
       };
     } catch (err) {
+      if (abortedByCaller) {
+        return {
+          content: [{ type: "text", text: "Error: aborted" }],
+          isError: true,
+        };
+      }
+
+      if (timedOut) {
+        return {
+          content: [{ type: "text", text: `Error: ${timeoutErr.message}` }],
+          isError: true,
+          error: {
+            code: ErrorCode.RequestTimeout,
+            message: timeoutErr.message,
+          },
+        };
+      }
+
+      const rpcInfo = extractJsonRpcError(err);
+      if (rpcInfo) {
+        // Only mark the server unavailable on transport/connection-closed errors,
+        // NOT on application/protocol JSON-RPC errors (e.g. -32602 "Issue is closed").
+        if (rpcInfo.code === ErrorCode.ConnectionClosed) {
+          this._available = false;
+        }
+        return {
+          content: [{ type: "text", text: formatRpcErrorText(rpcInfo) }],
+          isError: true,
+          error: rpcInfo,
+        };
+      }
+
       const msg = err instanceof Error ? err.message : String(err);
       if (
         err instanceof Error &&
-        /(transport|closed|not connected|epipe|econnrefused|fetch failed)/i.test(msg)
+        /\b(transport|connection closed|not connected|epipe|econnrefused|econnreset|enetunreach|fetch failed|broken pipe)\b/i.test(msg)
       ) {
         this._available = false;
       }
@@ -312,68 +618,84 @@ export class McpClient {
       return {
         content: [{ type: "text", text }],
         isError: true,
+        error: { message: msg },
       };
+    } finally {
+      this.pendingRequests.delete(requestAc);
+      if (timer !== undefined) clearTimeout(timer);
+      signal?.removeEventListener("abort", onCallerAbort);
     }
   }
 
-  /** Close the connection. Safe to call multiple times. */
+  /** Close the connection. Safe to call multiple times or concurrently. */
   async disconnect(): Promise<void> {
     this.disconnected = true;
+    this.connectGen++;
     this._available = false;
     this._tools = [];
     this._instructions = undefined;
-    try {
-      if (this.transport) {
-        await this.client.close();
-      }
-    } catch {
-      // Best-effort cleanup.
-    } finally {
-      this.transport = null;
+
+    const connectAc = this.connectAbortController;
+    this.connectAbortController = null;
+    if (connectAc && !connectAc.signal.aborted) {
+      connectAc.abort(
+        new McpError("disconnected", this.serverName, undefined, ErrorCode.ConnectionClosed),
+      );
+    }
+
+    this.abortPendingRequests(
+      new McpError("connection closed", this.serverName, undefined, ErrorCode.ConnectionClosed),
+    );
+
+    const activeClient = this.client;
+    const activeTransport = this.transport;
+    this.transport = null;
+
+    if (activeTransport) {
+      await closeClientAndTransport(activeClient, activeTransport);
     }
   }
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────
 
-function withTimeout<T>(
-  promise: Promise<T>,
-  ms: number,
-  error: Error,
-): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(error), ms);
-    timer.unref?.();
-  });
-  return Promise.race([promise, timeoutPromise]).finally(() => {
-    if (timer !== undefined) clearTimeout(timer);
-  });
-}
-
 function withTimeoutAndAbort<T>(
   promise: Promise<T>,
   ms: number,
   timeoutError: Error,
   signal?: AbortSignal,
+  onTimeout?: () => void,
 ): Promise<T> {
-  if (!signal) {
-    return withTimeout(promise, ms, timeoutError);
-  }
-  let onAbort: (() => void) | undefined;
-  const abortPromise = new Promise<never>((_, reject) => {
-    if (signal.aborted) {
-      reject(new Error("aborted"));
-      return;
-    }
-    onAbort = () => reject(new Error("aborted"));
-    signal.addEventListener("abort", onAbort, { once: true });
+  promise.catch(() => {});
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      onTimeout?.();
+      reject(timeoutError);
+    }, ms);
+    timer.unref?.();
   });
-  return withTimeout(
-    Promise.race([promise, abortPromise]),
-    ms,
-    timeoutError,
-  ).finally(() => {
-    if (onAbort) signal.removeEventListener("abort", onAbort);
+  timeoutPromise.catch(() => {});
+
+  let onAbort: (() => void) | undefined;
+  const racers: Promise<T>[] = [promise, timeoutPromise];
+
+  if (signal) {
+    const abortPromise = new Promise<never>((_, reject) => {
+      if (signal.aborted) {
+        reject(signal.reason ?? new Error("aborted"));
+        return;
+      }
+      onAbort = () => reject(signal.reason ?? new Error("aborted"));
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    abortPromise.catch(() => {});
+    racers.push(abortPromise);
+  }
+
+  return Promise.race(racers).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
   });
 }

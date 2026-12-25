@@ -152,4 +152,111 @@ describe("validateManifest", () => {
       tools: [{ name: "t", riskLevel: "EXTREME" }],
     }, "/tmp")).toThrow("riskLevel must be one of LOW, MEDIUM, HIGH, CRITICAL");
   });
+
+  it("validates semver version strings and rejects malformed versions", () => {
+    expect(validateManifest({ name: "p", version: "2.3.4-beta.1+build.9" }, "/tmp").version).toBe(
+      "2.3.4-beta.1+build.9",
+    );
+    for (const badVersion of ["1.0", "v1.0.0", "not-semver", "1.0.0; rm -rf /", "01.0.0"]) {
+      expect(() => validateManifest({ name: "p", version: badVersion }, "/tmp")).toThrow(
+        "invalid plugin version",
+      );
+    }
+  });
+
+  it("rejects invalid types on optional manifest fields instead of silently ignoring them", () => {
+    expect(() => validateManifest({ name: "p", version: "1.0.0", description: 123 }, "/tmp")).toThrow(
+      '"description" must be a string',
+    );
+    expect(() => validateManifest({ name: "p", version: "1.0.0", main: 123 }, "/tmp")).toThrow(
+      '"main" must be a non-empty string',
+    );
+    expect(() => validateManifest({ name: "p", version: "1.0.0", main: "   " }, "/tmp")).toThrow(
+      '"main" must be a non-empty string',
+    );
+    expect(() =>
+      validateManifest({ name: "p", version: "1.0.0", tools: [{ name: "t", description: 42 }] }, "/tmp"),
+    ).toThrow("tools[0].description must be a string");
+    expect(() =>
+      validateManifest({ name: "p", version: "1.0.0", skills: [{ name: "s", description: {} }] }, "/tmp"),
+    ).toThrow("skills[0].description must be a string");
+    expect(() =>
+      validateManifest({ name: "p", version: "1.0.0", prompts: [{ name: "pr", template: 99 }] }, "/tmp"),
+    ).toThrow("prompts[0].template must be a string");
+    expect(() =>
+      validateManifest({ name: "p", version: "1.0.0", config: [{ key: "k", required: "true" }] }, "/tmp"),
+    ).toThrow("config[0].required must be a boolean");
+  });
+
+  it("rejects path traversal, absolute paths, Windows drives, and control chars in manifest.main", () => {
+    for (const badMain of [
+      "../../outside.js",
+      "sub/../../escape.js",
+      "/etc/passwd",
+      "\\Windows\\evil.js",
+      "C:\\Windows\\evil.js",
+      ".",
+      "./",
+    ]) {
+      expect(() => validateManifest({ name: "p", version: "1.0.0", main: badMain }, "/tmp")).toThrow(
+        "escapes plugin directory",
+      );
+    }
+    expect(() =>
+      validateManifest({ name: "p", version: "1.0.0", main: "index.js\0.txt" }, "/tmp"),
+    ).toThrow("control characters");
+    expect(validateManifest({ name: "p", version: "1.0.0", main: "dist/index.js" }, "/tmp").main).toBe(
+      "dist/index.js",
+    );
+  });
+
+  it("rejects traversal, invalid identifiers, prototype-pollution keys, and duplicates in manifest items", () => {
+    for (const badName of ["../escape", "a/b", "/slash", "bad name", "__proto__", "constructor", "prototype"]) {
+      expect(() =>
+        validateManifest({ name: "p", version: "1.0.0", tools: [{ name: badName }] }, "/tmp"),
+      ).toThrow();
+      expect(() =>
+        validateManifest({ name: "p", version: "1.0.0", skills: [{ name: badName }] }, "/tmp"),
+      ).toThrow();
+      expect(() =>
+        validateManifest({ name: "p", version: "1.0.0", prompts: [{ name: badName }] }, "/tmp"),
+      ).toThrow();
+      expect(() =>
+        validateManifest({ name: "p", version: "1.0.0", config: [{ key: badName }] }, "/tmp"),
+      ).toThrow();
+    }
+    expect(() => validateManifest({ name: "constructor", version: "1.0.0" }, "/tmp")).toThrow(
+      "invalid plugin name",
+    );
+
+    expect(() =>
+      validateManifest({ name: "p", version: "1.0.0", tools: [{ name: "a" }, { name: "a" }] }, "/tmp"),
+    ).toThrow('duplicate tool name "a"');
+    expect(() =>
+      validateManifest({ name: "p", version: "1.0.0", skills: [{ name: "s" }, { name: "s" }] }, "/tmp"),
+    ).toThrow('duplicate skill name "s"');
+    expect(() =>
+      validateManifest({ name: "p", version: "1.0.0", prompts: [{ name: "pr" }, { name: "pr" }] }, "/tmp"),
+    ).toThrow('duplicate prompt name "pr"');
+    expect(() =>
+      validateManifest({ name: "p", version: "1.0.0", config: [{ key: "k" }, { key: "k" }] }, "/tmp"),
+    ).toThrow('duplicate config key "k"');
+  });
+
+  it("readManifest rejects symlinked plugin.json escaping plugin directory", async () => {
+    const { mkdtempSync, symlinkSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const base = mkdtempSync(resolve(tmpdir(), "helm-manifest-sym-"));
+    try {
+      const outside = resolve(base, "outside.json");
+      const pluginDir = resolve(base, "plug");
+      mkdirSync(pluginDir, { recursive: true });
+      writeFileSync(outside, JSON.stringify({ name: "sym-plug", version: "1.0.0" }));
+      symlinkSync(outside, resolve(pluginDir, "plugin.json"));
+
+      expect(() => readManifest(pluginDir)).toThrow("escapes plugin directory via symlink");
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
 });

@@ -1,5 +1,10 @@
 import { describe, it, expect } from "vitest";
-import { detectAutoMemoryTriggers, createAutoMemoryWrite } from "./auto-memory.js";
+import {
+  detectAutoMemoryTriggers,
+  createAutoMemoryWrite,
+  normalizeAutoMemoryContent,
+  isDuplicateAutoMemory,
+} from "./auto-memory.js";
 
 describe("detectAutoMemoryTriggers", () => {
   it("detects correction trigger", () => {
@@ -18,23 +23,28 @@ describe("detectAutoMemoryTriggers", () => {
     expect(detectAutoMemoryTriggers("I prefer dark mode", "")).toBe("preference");
   });
 
-  it("returns null for neutral messages", () => {
+  it("returns null for neutral messages and casual wrong questions", () => {
     expect(detectAutoMemoryTriggers("hello", "")).toBeNull();
     expect(detectAutoMemoryTriggers("what is the weather?", "")).toBeNull();
+    expect(detectAutoMemoryTriggers("what is wrong with this test?", "")).toBeNull();
+    expect(detectAutoMemoryTriggers("what's wrong here?", "")).toBeNull();
+    expect(detectAutoMemoryTriggers("不要紧，继续吧", "")).toBeNull();
   });
 });
 
 describe("createAutoMemoryWrite", () => {
-  it("creates a write object", () => {
-    const write = createAutoMemoryWrite("discovery", "vitest needs typecheck", "during testing");
+  it("creates a trimmed write object", () => {
+    const write = createAutoMemoryWrite("discovery", "  vitest needs typecheck  ", "  during testing ");
     expect(write.trigger).toBe("discovery");
     expect(write.content).toBe("vitest needs typecheck");
     expect(write.context).toBe("during testing");
   });
 
-  it("works without context", () => {
+  it("works without context and drops blank context", () => {
     const write = createAutoMemoryWrite("correction", "use interface not type");
     expect(write.context).toBeUndefined();
+    const blankCtx = createAutoMemoryWrite("correction", "use interface", "   ");
+    expect(blankCtx.context).toBeUndefined();
   });
 
   it("detects debug_success from assistantMessage and avoids casual false positives", () => {
@@ -43,5 +53,20 @@ describe("createAutoMemoryWrite", () => {
     ).toBe("debug_success");
     expect(detectAutoMemoryTriggers("I don't know if this works", "")).toBeNull();
     expect(detectAutoMemoryTriggers("It is actually nice today", "")).toBeNull();
+  });
+});
+
+describe("auto-memory deduplication", () => {
+  it("normalizes case, whitespace, and trailing Context lines", () => {
+    expect(
+      normalizeAutoMemoryContent("  Use   pnpm test\n\nContext: CI failed  "),
+    ).toBe("use pnpm test");
+  });
+
+  it("detects duplicate entries regardless of whitespace, casing, or context", () => {
+    const existing = ["Vitest needs typecheck first.\n\nContext: initial run"];
+    expect(isDuplicateAutoMemory(existing, "  vitest   needs typecheck first. ")).toBe(true);
+    expect(isDuplicateAutoMemory(existing, "Different discovery")).toBe(false);
+    expect(isDuplicateAutoMemory(existing, "   ")).toBe(true);
   });
 });

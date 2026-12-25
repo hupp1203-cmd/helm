@@ -28,6 +28,8 @@ export interface RunSummary {
   subagentCount?: number;
   totalInputTokens?: number;
   totalOutputTokens?: number;
+  totalCachedTokens?: number;
+  totalReasoningTokens?: number;
   totalCostUsd?: number;
 }
 
@@ -69,6 +71,275 @@ const KNOWN_EVENT_TYPES = new Set([
   "checkpoint:clean",
   "usage:record",
 ]);
+
+// ── Usage deduplication & cost normalization ──────────────────────────────
+
+type UsageRecordEvent = Extract<RunEvent, { type: "usage:record" }>;
+
+/**
+ * Maximum timestamp delta (ms) within which two matching `usage:record` events
+ * for the same turn (e.g. AgentLoop `X-t1` + legacy REPL `X`) are considered duplicates.
+ */
+const USAGE_DEDUP_WINDOW_MS = 5_000;
+
+interface CanonicalUsageRecord {
+  primaryIndex: number;
+  runId: string;
+  costScope: string;
+  turnIndex: number;
+  provider?: string;
+  model?: string;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens?: number;
+  reasoningTokens?: number;
+  /** Raw costUsd recorded on the event (may be cumulative for legacy pairs). */
+  rawCostUsd?: number;
+  /** Normalized per-turn incremental costUsd for display and aggregation. */
+  displayCostUsd?: number;
+  timestamp: number;
+  /** True when merged from a legacy duplicate pair (one without costUsd, one with costUsd). */
+  isLegacyCostPair: boolean;
+  /** True once a second duplicate partner has already been merged into this record. */
+  paired: boolean;
+}
+
+interface UsageAnalysis {
+  canonicalByIndex: Map<number, CanonicalUsageRecord>;
+  suppressedIndices: Set<number>;
+  hasUsage: boolean;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  hasCachedTokens: boolean;
+  totalCachedTokens: number;
+  hasReasoningTokens: boolean;
+  totalReasoningTokens: number;
+  totalCostUsd: number;
+}
+
+function stripTurnRunSuffix(runId: string): string | null {
+  const match = /^(.*)-t\d+$/.exec(runId);
+  return match ? match[1]! : null;
+}
+
+/**
+ * Returns the parent scope runId if `runIdA` and `runIdB` refer to the same turn
+ * (equal runIds, or one is a `-tN` child of the other); otherwise null.
+ * Two distinct children (`X-t1` and `X-t2`) are NOT considered related.
+ */
+function matchUsageRunIdScope(runIdA: string, runIdB: string): string | null {
+  if (runIdA === runIdB) return runIdA;
+  if (stripTurnRunSuffix(runIdA) === runIdB) return runIdB;
+  if (stripTurnRunSuffix(runIdB) === runIdA) return runIdA;
+  return null;
+}
+
+function isDuplicateUsagePair(
+  existing: CanonicalUsageRecord,
+  candidate: UsageRecordEvent,
+): string | null {
+  if (existing.paired) return null;
+  if (existing.turnIndex !== candidate.turnIndex) return null;
+  if (existing.inputTokens !== candidate.inputTokens) return null;
+  if (existing.outputTokens !== candidate.outputTokens) return null;
+  if (
+    existing.cachedTokens !== undefined &&
+    candidate.cachedTokens !== undefined &&
+    existing.cachedTokens !== candidate.cachedTokens
+  ) {
+    return null;
+  }
+  if (
+    existing.reasoningTokens !== undefined &&
+    candidate.reasoningTokens !== undefined &&
+    existing.reasoningTokens !== candidate.reasoningTokens
+  ) {
+    return null;
+  }
+  if (Math.abs(candidate.timestamp - existing.timestamp) > USAGE_DEDUP_WINDOW_MS) {
+    return null;
+  }
+  return matchUsageRunIdScope(existing.runId, candidate.runId);
+}
+
+function roundTotalCost(value: number): number {
+  return Math.round(value * 1_000_000_000_000) / 1_000_000_000_000;
+}
+
+/**
+ * Deduplicate legacy duplicated `usage:record` events and normalize costs.
+ *
+ * Legacy REPL sessions emitted two `usage:record` events per turn:
+ *   1. `AgentLoop` logged `{ runId: "X-t1", turnIndex, inputTokens, outputTokens }` without `costUsd`
+ *   2. REPL logged `{ runId: "X", turnIndex, inputTokens, outputTokens, costUsd: cumulative }`
+ *
+ * Behavior:
+ * - Clean single-record journals: every `usage:record` is kept as-is and `costUsd` values
+ *   are summed directly as incremental per-turn costs.
+ * - Legacy duplicate pairs: the two records are merged into one canonical record so input,
+ *   output, cached, and reasoning tokens are never double-counted. For legacy pairs within
+ *   the same parent `runId` scope where `costUsd` is monotonically non-decreasing across
+ *   2+ turns, the series is treated as cumulative (total = final snapshot; each turn's
+ *   `displayCostUsd` is the delta from the previous snapshot), eliminating N-fold inflation.
+ *   If a legacy-paired series is non-monotonic, costs are summed as incremental.
+ */
+function analyzeUsageEvents(events: RunEvent[]): UsageAnalysis {
+  const records: CanonicalUsageRecord[] = [];
+  const suppressedIndices = new Set<number>();
+
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i]!;
+    if (ev.type !== "usage:record") continue;
+
+    // Search backwards for an unpaired matching record within the timestamp window
+    let matched: CanonicalUsageRecord | null = null;
+    let matchedScope: string | null = null;
+    for (let j = records.length - 1; j >= 0; j--) {
+      const prev = records[j]!;
+      if (Math.abs(ev.timestamp - prev.timestamp) > USAGE_DEDUP_WINDOW_MS) {
+        if (ev.timestamp - prev.timestamp > USAGE_DEDUP_WINDOW_MS) break;
+        continue;
+      }
+      const scope = isDuplicateUsagePair(prev, ev);
+      if (scope !== null) {
+        matched = prev;
+        matchedScope = scope;
+        break;
+      }
+    }
+
+    if (matched && matchedScope !== null) {
+      const hadCost = matched.rawCostUsd !== undefined;
+      const hasCost = ev.costUsd !== undefined;
+      matched.paired = true;
+      matched.costScope = matchedScope;
+      if (hadCost !== hasCost) {
+        matched.isLegacyCostPair = true;
+      }
+      if (!hadCost && hasCost) {
+        matched.rawCostUsd = ev.costUsd;
+      }
+      if (matched.provider === undefined && ev.provider !== undefined) {
+        matched.provider = ev.provider;
+      }
+      if (matched.model === undefined && ev.model !== undefined) {
+        matched.model = ev.model;
+      }
+      if (matched.cachedTokens === undefined && ev.cachedTokens !== undefined) {
+        matched.cachedTokens = ev.cachedTokens;
+      }
+      if (matched.reasoningTokens === undefined && ev.reasoningTokens !== undefined) {
+        matched.reasoningTokens = ev.reasoningTokens;
+      }
+      suppressedIndices.add(i);
+      continue;
+    }
+
+    records.push({
+      primaryIndex: i,
+      runId: ev.runId,
+      costScope: ev.runId,
+      turnIndex: ev.turnIndex,
+      provider: ev.provider,
+      model: ev.model,
+      inputTokens: ev.inputTokens,
+      outputTokens: ev.outputTokens,
+      cachedTokens: ev.cachedTokens,
+      reasoningTokens: ev.reasoningTokens,
+      rawCostUsd: ev.costUsd,
+      displayCostUsd: ev.costUsd,
+      timestamp: ev.timestamp,
+      isLegacyCostPair: false,
+      paired: false,
+    });
+  }
+
+  // Group legacy cost-paired records by parent scope to detect cumulative cost series
+  const legacyByScope = new Map<string, CanonicalUsageRecord[]>();
+  for (const rec of records) {
+    if (rec.isLegacyCostPair && rec.rawCostUsd !== undefined) {
+      let list = legacyByScope.get(rec.costScope);
+      if (!list) {
+        list = [];
+        legacyByScope.set(rec.costScope, list);
+      }
+      list.push(rec);
+    }
+  }
+
+  let totalCostUsd = 0;
+
+  // Handle legacy paired scopes
+  const handledAsLegacy = new Set<CanonicalUsageRecord>();
+  for (const list of legacyByScope.values()) {
+    for (const r of list) handledAsLegacy.add(r);
+
+    let monotonic = list.length >= 2;
+    for (let i = 1; i < list.length; i++) {
+      if (list[i]!.rawCostUsd! < list[i - 1]!.rawCostUsd!) {
+        monotonic = false;
+        break;
+      }
+    }
+
+    if (monotonic) {
+      // Cumulative series: total cost is the final snapshot; per-turn display cost is delta
+      let prevCost = 0;
+      for (const r of list) {
+        const cur = r.rawCostUsd!;
+        r.displayCostUsd = roundTotalCost(Math.max(0, cur - prevCost));
+        prevCost = cur;
+      }
+      totalCostUsd += list[list.length - 1]!.rawCostUsd!;
+    } else {
+      // Single record or non-monotonic (incremental) series: sum directly
+      for (const r of list) {
+        r.displayCostUsd = r.rawCostUsd;
+        totalCostUsd += r.rawCostUsd!;
+      }
+    }
+  }
+
+  // Sum tokens across all canonical records and sum non-legacy incremental costs
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  let totalCachedTokens = 0;
+  let totalReasoningTokens = 0;
+  let hasCachedTokens = false;
+  let hasReasoningTokens = false;
+  const canonicalByIndex = new Map<number, CanonicalUsageRecord>();
+
+  for (const rec of records) {
+    canonicalByIndex.set(rec.primaryIndex, rec);
+    totalInputTokens += rec.inputTokens;
+    totalOutputTokens += rec.outputTokens;
+    if (rec.cachedTokens !== undefined) {
+      hasCachedTokens = true;
+      totalCachedTokens += rec.cachedTokens;
+    }
+    if (rec.reasoningTokens !== undefined) {
+      hasReasoningTokens = true;
+      totalReasoningTokens += rec.reasoningTokens;
+    }
+    if (!handledAsLegacy.has(rec) && rec.rawCostUsd !== undefined) {
+      rec.displayCostUsd = rec.rawCostUsd;
+      totalCostUsd += rec.rawCostUsd;
+    }
+  }
+
+  return {
+    canonicalByIndex,
+    suppressedIndices,
+    hasUsage: records.length > 0,
+    totalInputTokens,
+    totalOutputTokens,
+    hasCachedTokens,
+    totalCachedTokens,
+    hasReasoningTokens,
+    totalReasoningTokens,
+    totalCostUsd: roundTotalCost(totalCostUsd),
+  };
+}
 
 // ── JournalReader ─────────────────────────────────────────────────────────
 
@@ -165,10 +436,6 @@ export function computeStats(events: RunEvent[]): RunSummary {
   let rootRunId: string | null = null;
   let startTimestamp: number | null = null;
   let endTimestamp: number | null = null;
-  let totalInputTokens = 0;
-  let totalOutputTokens = 0;
-  let totalCostUsd = 0;
-  let hasUsage = false;
 
   for (const event of events) {
     eventCounts[event.type] = (eventCounts[event.type] ?? 0) + 1;
@@ -230,15 +497,12 @@ export function computeStats(events: RunEvent[]): RunSummary {
         break;
 
       case "usage:record":
-        hasUsage = true;
-        totalInputTokens += event.inputTokens;
-        totalOutputTokens += event.outputTokens;
-        if (event.costUsd !== undefined) {
-          totalCostUsd += event.costUsd;
-        }
+        // Handled by analyzeUsageEvents below (deduplicates legacy pairs)
         break;
     }
   }
+
+  const usage = analyzeUsageEvents(events);
 
   const durationMs =
     startTimestamp !== null && endTimestamp !== null && endTimestamp >= startTimestamp
@@ -258,7 +522,15 @@ export function computeStats(events: RunEvent[]): RunSummary {
     cancelledReason,
     exitCode,
     ...(subagentRunIds.size > 0 ? { subagentCount: subagentRunIds.size } : {}),
-    ...(hasUsage ? { totalInputTokens, totalOutputTokens, totalCostUsd } : {}),
+    ...(usage.hasUsage
+      ? {
+          totalInputTokens: usage.totalInputTokens,
+          totalOutputTokens: usage.totalOutputTokens,
+          ...(usage.hasCachedTokens ? { totalCachedTokens: usage.totalCachedTokens } : {}),
+          ...(usage.hasReasoningTokens ? { totalReasoningTokens: usage.totalReasoningTokens } : {}),
+          totalCostUsd: usage.totalCostUsd,
+        }
+      : {}),
   };
 }
 
@@ -295,10 +567,24 @@ function truncateInline(s: string, max = 72): string {
   return single.length > max ? single.slice(0, max - 1) + "…" : single;
 }
 
+function formatUsageLineParts(rec: CanonicalUsageRecord): string {
+  const inPart =
+    rec.cachedTokens !== undefined && rec.cachedTokens > 0
+      ? `in=${rec.inputTokens} (cached=${rec.cachedTokens})`
+      : `in=${rec.inputTokens}`;
+  const outPart =
+    rec.reasoningTokens !== undefined && rec.reasoningTokens > 0
+      ? `out=${rec.outputTokens} (reason=${rec.reasoningTokens})`
+      : `out=${rec.outputTokens}`;
+  const costPart = rec.displayCostUsd !== undefined ? ` $${rec.displayCostUsd.toFixed(6)}` : "";
+  return `$ usage ${inPart} ${outPart}${costPart}`;
+}
+
 /** Render a chronological execution tree with subagent nesting, tool timing, and summary footer. */
 export function formatTimeline(events: RunEvent[]): string {
   if (events.length === 0) return "No events.";
 
+  const usageAnalysis = analyzeUsageEvents(events);
   const depthByRun = new Map<string, number>();
   const parentByRun = new Map<string, string>();
   const toolStartTs = new Map<string, number>();
@@ -321,7 +607,8 @@ export function formatTimeline(events: RunEvent[]): string {
     return depth;
   };
 
-  for (const ev of events) {
+  for (let idx = 0; idx < events.length; idx++) {
+    const ev = events[idx]!;
     if (ev.type === "subagent:spawn") {
       parentByRun.set(ev.childRunId, ev.runId);
       depthByRun.delete(ev.childRunId);
@@ -339,7 +626,7 @@ export function formatTimeline(events: RunEvent[]): string {
         lines.push(`${rel} ${indent}▶ run:start ${ev.runId}${ev.parentRunId ? ` (parent=${ev.parentRunId})` : ""}`);
         break;
       case "run:end":
-        lines.push(`${rel} ${indent}■ run:end ${ev.runId} exit=${ev.exitCode}`);
+        lines.push(`${rel} ${indent}■ run:end ${ev.runId} exit=${ev.exitCode}${ev.truncated ? " (truncated)" : ""}`);
         break;
       case "run:cancelled":
         lines.push(`${rel} ${indent}⏹ run:cancelled reason=${ev.reason}`);
@@ -394,12 +681,14 @@ export function formatTimeline(events: RunEvent[]): string {
       case "error":
         lines.push(`${rel} ${indent}  ✗ error (${ev.errorCategory ?? ev.errorType}): ${truncateInline(ev.message, 64)}`);
         break;
-      case "usage:record":
-        lines.push(
-          `${rel} ${indent}  $ usage in=${ev.inputTokens} out=${ev.outputTokens}` +
-            (ev.costUsd !== undefined ? ` $${ev.costUsd.toFixed(6)}` : ""),
-        );
+      case "usage:record": {
+        if (usageAnalysis.suppressedIndices.has(idx)) break;
+        const canonical = usageAnalysis.canonicalByIndex.get(idx);
+        if (canonical) {
+          lines.push(`${rel} ${indent}  ${formatUsageLineParts(canonical)}`);
+        }
         break;
+      }
       default:
         break;
     }
@@ -414,7 +703,15 @@ export function formatTimeline(events: RunEvent[]): string {
   if (stats.errorCount > 0) summaryParts.push(`${stats.errorCount} error(s)`);
   if (stats.durationMs !== null) summaryParts.push(`duration ${formatMs(stats.durationMs)}`);
   if (stats.totalInputTokens !== undefined || stats.totalOutputTokens !== undefined) {
-    summaryParts.push(`tokens ${stats.totalInputTokens ?? 0}/${stats.totalOutputTokens ?? 0}`);
+    const tokenDetails: string[] = [];
+    if (stats.totalCachedTokens !== undefined && stats.totalCachedTokens > 0) {
+      tokenDetails.push(`cached ${stats.totalCachedTokens}`);
+    }
+    if (stats.totalReasoningTokens !== undefined && stats.totalReasoningTokens > 0) {
+      tokenDetails.push(`reason ${stats.totalReasoningTokens}`);
+    }
+    const detailSuffix = tokenDetails.length > 0 ? ` (${tokenDetails.join(", ")})` : "";
+    summaryParts.push(`tokens ${stats.totalInputTokens ?? 0}/${stats.totalOutputTokens ?? 0}${detailSuffix}`);
   }
   if (stats.totalCostUsd !== undefined) {
     summaryParts.push(`cost $${stats.totalCostUsd.toFixed(6)}`);

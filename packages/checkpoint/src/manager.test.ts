@@ -256,4 +256,188 @@ describe("CheckpointManager", () => {
     const sumRes = mgr2Resumed.restore(cpNew.id, "summarize_from")!;
     expect(sumRes.summarizeRange).toEqual({ mode: "from", boundaryIndex: 2 });
   });
+
+  it("preserves executable file mode (0o755) on restore and retains mode on legacy snapshots", async () => {
+    const { chmodSync, statSync } = await import("node:fs");
+    const binDir = join(tmpDir, "bin");
+    mkdirSync(binDir, { recursive: true });
+    const scriptPath = join(binDir, "dag.js");
+    writeFileSync(scriptPath, "#!/usr/bin/env node\nconsole.log('v1');\n", "utf-8");
+    chmodSync(scriptPath, 0o755);
+
+    const mgr = new CheckpointManager({ sessionId: "s-mode", checkpointDir, workspaceRoot: tmpDir });
+    const cp = mgr.createFromFileEdit([scriptPath], 1, "edit script")!;
+    expect(cp.files[0]!.mode).toBe(0o755);
+
+    // Mutate content and strip executable bit
+    writeFileSync(scriptPath, "#!/usr/bin/env node\nconsole.log('v2');\n", "utf-8");
+    chmodSync(scriptPath, 0o644);
+    expect(statSync(scriptPath).mode & 0o777).toBe(0o644);
+
+    const restored = mgr.restore(cp.id, "code")!;
+    expect(restored.errors).toBeUndefined();
+    expect(readFileSync(scriptPath, "utf-8")).toContain("v1");
+    expect(statSync(scriptPath).mode & 0o777).toBe(0o755);
+
+    // Legacy snapshot without mode should preserve existing executable mode instead of stripping +x
+    const store = new CheckpointStore({ checkpointDir });
+    store.save({
+      id: "cp-legacy",
+      sessionId: "s-mode",
+      timestamp: Date.now(),
+      type: "file_edit",
+      files: [{ path: scriptPath, content: "#!/usr/bin/env node\nconsole.log('legacy');\n", hash: "abc" }],
+      conversationIndex: 2,
+    });
+    const legacyRes = mgr.restore("cp-legacy", "code")!;
+    expect(legacyRes.errors).toBeUndefined();
+    expect(readFileSync(scriptPath, "utf-8")).toContain("legacy");
+    expect(statSync(scriptPath).mode & 0o777).toBe(0o755);
+  });
+
+  it("blocks path traversal, ancestor symlink escapes, and file symlink escapes on restore", async () => {
+    const { symlinkSync } = await import("node:fs");
+    const wsDir = join(tmpDir, "workspace");
+    const outsideDir = join(tmpDir, "outside");
+    mkdirSync(wsDir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+
+    const outsideSecret = join(outsideDir, "secret.txt");
+    writeFileSync(outsideSecret, "DO NOT TOUCH", "utf-8");
+
+    // Ancestor symlink inside workspace pointing outside
+    const escapeLink = join(wsDir, "escape");
+    symlinkSync(outsideDir, escapeLink);
+
+    // File symlink inside workspace pointing to outside secret
+    const fileLink = join(wsDir, "link.txt");
+    symlinkSync(outsideSecret, fileLink);
+
+    const store = new CheckpointStore({ checkpointDir });
+    store.save({
+      id: "cp-evil",
+      sessionId: "s-sec",
+      timestamp: Date.now(),
+      type: "file_edit",
+      files: [
+        { path: join(wsDir, "..", "outside", "traversal.txt"), content: "pwned", hash: "1" },
+        { path: join(wsDir, "escape", "via-dir.txt"), content: "pwned", hash: "2" },
+        { path: join(wsDir, "escape", "newsub", "via-nested.txt"), content: "pwned", hash: "3" },
+        { path: fileLink, content: "pwned", hash: "4" },
+      ],
+      conversationIndex: 0,
+    });
+
+    const mgr = new CheckpointManager({ sessionId: "s-sec", checkpointDir, workspaceRoot: wsDir });
+    // Defense-in-depth: snapshotFile and createFromFileEdit also refuse out-of-workspace paths & escaping symlinks
+    expect(mgr.snapshotFile(outsideSecret)).toBeNull();
+    expect(mgr.snapshotFile(join(wsDir, "escape", "secret.txt"))).toBeNull();
+    expect(mgr.snapshotFile(fileLink)).toBeNull();
+    expect(mgr.createFromFileEdit([outsideSecret, join(wsDir, "escape", "secret.txt")], 0)).toBeNull();
+
+    const res = mgr.restore("cp-evil", "code")!;
+    expect(res.filesRestored).toHaveLength(0);
+    expect(res.errors).toHaveLength(4);
+    expect(existsSync(join(outsideDir, "traversal.txt"))).toBe(false);
+    expect(existsSync(join(outsideDir, "via-dir.txt"))).toBe(false);
+    expect(existsSync(join(outsideDir, "newsub"))).toBe(false);
+    expect(readFileSync(outsideSecret, "utf-8")).toBe("DO NOT TOUCH");
+  });
+
+  it("cleans up dangling symlinks on existed:false and refuses removing directories", async () => {
+    const { symlinkSync, lstatSync } = await import("node:fs");
+    const wsDir = join(tmpDir, "ws-cleanup");
+    mkdirSync(wsDir, { recursive: true });
+
+    const danglingPath = join(wsDir, "dangling.txt");
+    const dirTargetPath = join(wsDir, "turned-into-dir");
+    const mgr = new CheckpointManager({ sessionId: "s-clean", checkpointDir, workspaceRoot: wsDir });
+
+    const snapDangling = mgr.snapshotFile(danglingPath)!;
+    const snapDir = mgr.snapshotFile(dirTargetPath)!;
+    expect(snapDangling.existed).toBe(false);
+    expect(snapDir.existed).toBe(false);
+
+    // Create dangling symlink pointing inside workspace, and create a directory at dirTargetPath
+    symlinkSync(join(wsDir, "does-not-exist"), danglingPath);
+    mkdirSync(dirTargetPath);
+
+    const cp = mgr.createFromFileEdit([danglingPath, dirTargetPath], 1, "new items", [snapDangling, snapDir])!;
+    const res = mgr.restore(cp.id, "code")!;
+
+    expect(res.filesRemoved).toContain(danglingPath);
+    expect(() => lstatSync(danglingPath)).toThrow();
+    expect(existsSync(dirTargetPath)).toBe(true);
+    expect(res.errors?.some((e) => e.path === dirTargetPath && e.error.includes("directory"))).toBe(true);
+  });
+
+  it("deduplicates filePaths and resolves relative paths against workspaceRoot", () => {
+    const wsDir = join(tmpDir, "ws-rel");
+    mkdirSync(wsDir, { recursive: true });
+    writeFileSync(join(wsDir, "a.txt"), "v1", "utf-8");
+
+    const mgr = new CheckpointManager({ sessionId: "s-rel", checkpointDir, workspaceRoot: wsDir });
+    const cp = mgr.createFromFileEdit(["a.txt", "./a.txt"], 1)!;
+    expect(cp.files).toHaveLength(1);
+
+    writeFileSync(join(wsDir, "a.txt"), "v2", "utf-8");
+    const res = mgr.restore(cp.id, "code")!;
+    expect(res.filesRestored).toEqual(["a.txt"]);
+    expect(readFileSync(join(wsDir, "a.txt"), "utf-8")).toBe("v1");
+  });
+
+  it("gitCheckpoint handles non-git dir, missing dir, repo with no commits, and valid commits/stashes", async () => {
+    const { execFileSync } = await import("node:child_process");
+
+    // 1. Non-existent workspace directory
+    const missingMgr = new CheckpointManager({
+      sessionId: "s-git-missing",
+      checkpointDir,
+      workspaceRoot: join(tmpDir, "does-not-exist"),
+    });
+    const missingRes = await missingMgr.gitCheckpoint("stash");
+    expect(missingRes.success).toBe(false);
+    expect(missingRes.output).toMatch(/does not exist/i);
+
+    // 2. Non-git directory
+    const nonGitDir = join(tmpDir, "not-a-repo");
+    mkdirSync(nonGitDir, { recursive: true });
+    const nonGitMgr = new CheckpointManager({
+      sessionId: "s-nongit",
+      checkpointDir,
+      workspaceRoot: nonGitDir,
+    });
+    const nonGitRes = await nonGitMgr.gitCheckpoint("stash");
+    expect(nonGitRes.success).toBe(false);
+    expect(nonGitRes.output).toMatch(/Not a git repository/i);
+    // Counter should not have been consumed by failed pre-check
+    expect(nonGitMgr.createSessionStart(0)!.id).toBe("cp-001");
+
+    // 3. Git repo with NO commits yet
+    const repoDir = join(tmpDir, "fresh-repo");
+    mkdirSync(repoDir, { recursive: true });
+    execFileSync("git", ["init"], { cwd: repoDir });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+    execFileSync("git", ["config", "user.name", "Test User"], { cwd: repoDir });
+    writeFileSync(join(repoDir, "file.txt"), "hello", "utf-8");
+
+    const repoMgr = new CheckpointManager({
+      sessionId: "s-git",
+      checkpointDir,
+      workspaceRoot: repoDir,
+    });
+    const stashNoCommits = await repoMgr.gitCheckpoint("stash");
+    expect(stashNoCommits.success).toBe(false);
+    expect(stashNoCommits.output).toMatch(/no commits yet/i);
+
+    // Commit works even on unborn HEAD
+    const commitRes = await repoMgr.gitCheckpoint("commit", "initial");
+    expect(commitRes.success).toBe(true);
+
+    // Now stash works including untracked files
+    writeFileSync(join(repoDir, "untracked.txt"), "new file", "utf-8");
+    const stashRes = await repoMgr.gitCheckpoint("stash", "save untracked");
+    expect(stashRes.success).toBe(true);
+    expect(existsSync(join(repoDir, "untracked.txt"))).toBe(false);
+  });
 });

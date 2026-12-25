@@ -62,26 +62,68 @@ export interface McpToolDef {
 
 /**
  * Structured content returned by an MCP tool call.
- * Simplified after the MCP content block spec.
+ * Covers the MCP content block spec (text, image, audio, resource, resource_link).
  */
 export type McpToolContent =
   | { type: "text"; text: string }
   | { type: "image"; data: string; mimeType: string }
-  | { type: "resource"; resource: { uri: string; text?: string; blob?: string } };
+  | { type: "audio"; data: string; mimeType: string }
+  | { type: "resource"; resource: { uri: string; text?: string; blob?: string; mimeType?: string } }
+  | { type: "resource_link"; uri: string; name: string; description?: string; mimeType?: string };
+
+/** Structured JSON-RPC / transport error details preserved on tool failures. */
+export interface McpRpcError {
+  /** JSON-RPC 2.0 error code when the failure originated from a JSON-RPC error response or SDK error. */
+  code?: number;
+  /** Human-readable error message. */
+  message: string;
+  /** Optional JSON-RPC `error.data` payload. */
+  data?: unknown;
+}
 
 export interface McpToolResult {
   content: McpToolContent[];
   isError?: boolean;
+  /** Structured output returned by MCP tools with an outputSchema (spec 2025-06-18+). */
+  structuredContent?: Record<string, unknown>;
+  /** Preserved JSON-RPC or transport error metadata when the call failed at the protocol level. */
+  error?: McpRpcError;
 }
 
 /** Error thrown when an MCP server-level failure occurs. */
 export class McpError extends Error {
+  /** JSON-RPC error code if available (either explicitly provided or extracted from cause). */
+  public readonly code?: number;
+  /** JSON-RPC error data payload if available (either explicitly provided or extracted from cause). */
+  public readonly data?: unknown;
+
   constructor(
     message: string,
     public readonly serverName: string,
     public readonly cause?: unknown,
+    code?: number,
+    data?: unknown,
   ) {
     super(`[mcp:${serverName}] ${message}`);
     this.name = "McpError";
+    if (code !== undefined) {
+      this.code = code;
+    } else if (
+      cause !== null &&
+      typeof cause === "object" &&
+      typeof (cause as { code?: unknown }).code === "number"
+    ) {
+      this.code = (cause as { code: number }).code;
+    }
+    if (data !== undefined) {
+      this.data = data;
+    } else if (
+      cause !== null &&
+      typeof cause === "object" &&
+      "data" in cause &&
+      (cause as { data?: unknown }).data !== undefined
+    ) {
+      this.data = (cause as { data: unknown }).data;
+    }
   }
 }

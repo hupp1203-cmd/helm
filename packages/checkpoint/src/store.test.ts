@@ -160,10 +160,94 @@ describe("CheckpointStore", () => {
   });
 
   it("clean removes empty session directories", () => {
-    store.save(makeCheckpoint({ id: "cp-001", sessionId: "temp-session" }));
-    // Make it expired
-    store.save(makeCheckpoint({ id: "cp-002", sessionId: "temp-session", timestamp: Date.now() - 31 * 24 * 60 * 60 * 1000 }));
-    store.clean();
-    // The session dir should be cleaned up if empty
+    const oldTs = Date.now() - 31 * 24 * 60 * 60 * 1000;
+    store.save(makeCheckpoint({ id: "cp-001", sessionId: "temp-session", timestamp: oldTs }));
+    store.save(makeCheckpoint({ id: "cp-002", sessionId: "temp-session", timestamp: oldTs }));
+    const removed = store.clean();
+    expect(removed).toBe(2);
+    expect(existsSync(join(checkpointDir, "temp-session"))).toBe(false);
+  });
+
+  it("rejects unsafe sessionId and checkpointId segments including '.' and '..'", () => {
+    for (const bad of ["", ".", "..", "../escape", "a/b", "a\\b", "bad\0id"]) {
+      expect(() => store.save(makeCheckpoint({ sessionId: bad }))).toThrow(/Invalid sessionId/);
+      expect(() => store.save(makeCheckpoint({ id: bad }))).toThrow(/Invalid checkpointId/);
+      expect(store.load(bad, "cp-001")).toBeNull();
+      expect(store.load("test-session", bad)).toBeNull();
+      expect(store.delete(bad, "cp-001")).toBe(false);
+      expect(store.delete("test-session", bad)).toBe(false);
+    }
+    // Verify index.json cannot be overwritten by sessionId="." and id="index"
+    store.save(makeCheckpoint({ id: "cp-001" }));
+    expect(() => store.save(makeCheckpoint({ sessionId: ".", id: "index" }))).toThrow();
+    expect(store.list()).toHaveLength(1);
+  });
+
+  it("snapshots non-UTF-8 binary files without null bytes and null bytes past 8KB as base64", () => {
+    const nonUtf8 = join(tmpDir, "latin1.bin");
+    const nonUtf8Bytes = Buffer.from([0x80, 0xff, 0xfe, 0xc0, 0xaf]);
+    writeFileSync(nonUtf8, nonUtf8Bytes);
+    const snap1 = store.snapshotFile(nonUtf8)!;
+    expect(snap1.encoding).toBe("base64");
+    expect(Buffer.from(snap1.content, "base64").equals(nonUtf8Bytes)).toBe(true);
+
+    const lateNull = join(tmpDir, "late-null.bin");
+    const lateNullBytes = Buffer.concat([Buffer.alloc(9000, 0x61), Buffer.from([0x00, 0x62])]);
+    writeFileSync(lateNull, lateNullBytes);
+    const snap2 = store.snapshotFile(lateNull)!;
+    expect(snap2.encoding).toBe("base64");
+    expect(Buffer.from(snap2.content, "base64").equals(lateNullBytes)).toBe(true);
+
+    // Valid UTF-8 with BOM stays utf-8 losslessly
+    const bomFile = join(tmpDir, "bom.txt");
+    const bomBytes = Buffer.from([0xef, 0xbb, 0xbf, 0x68, 0x69]);
+    writeFileSync(bomFile, bomBytes);
+    const snap3 = store.snapshotFile(bomFile)!;
+    expect(snap3.encoding).toBe("utf-8");
+    expect(Buffer.from(snap3.content, "utf-8").equals(bomBytes)).toBe(true);
+  });
+
+  it("captures POSIX mode and skips symlinks in snapshotFile", async () => {
+    const { chmodSync, symlinkSync } = await import("node:fs");
+    const execFile = join(tmpDir, "dag.js");
+    writeFileSync(execFile, "#!/usr/bin/env node\nconsole.log('hi');\n", "utf-8");
+    chmodSync(execFile, 0o755);
+
+    const snap = store.snapshotFile(execFile)!;
+    expect(snap.mode).toBe(0o755);
+
+    const linkFile = join(tmpDir, "link.js");
+    symlinkSync(execFile, linkFile);
+    expect(store.snapshotFile(linkFile)).toBeNull();
+  });
+
+  it("handles corrupt checkpoint JSON and malformed index entries gracefully", () => {
+    mkdirSync(join(checkpointDir, "s1"), { recursive: true });
+    writeFileSync(join(checkpointDir, "s1", "bad.json"), "{not valid json", "utf-8");
+    writeFileSync(join(checkpointDir, "s1", "wrong-shape.json"), JSON.stringify({ hello: "world" }), "utf-8");
+    writeFileSync(
+      join(checkpointDir, "index.json"),
+      JSON.stringify([null, { bad: true }, { id: "cp-1", sessionId: "s1", timestamp: Date.now(), type: "prompt", fileCount: 0, conversationIndex: 0 }]),
+      "utf-8",
+    );
+
+    expect(store.load("s1", "bad")).toBeNull();
+    expect(store.load("s1", "wrong-shape")).toBeNull();
+    expect(store.list()).toHaveLength(1);
+    expect(store.list()[0]!.id).toBe("cp-1");
+  });
+
+  it("clean removes expired orphan files and clamps negative retentionDays", () => {
+    const oldTs = Date.now() - 10 * 24 * 60 * 60 * 1000;
+    const customStore = new CheckpointStore({ checkpointDir, retentionDays: -5 });
+    customStore.save(makeCheckpoint({ id: "cp-old", sessionId: "orphan-sess", timestamp: oldTs }));
+    customStore.save(makeCheckpoint({ id: "cp-future", sessionId: "keep-sess", timestamp: Date.now() + 60_000 }));
+    // Remove index.json to turn cp-old into an orphan on disk
+    rmSync(join(checkpointDir, "index.json"));
+
+    const removed = customStore.clean();
+    expect(removed).toBe(1);
+    expect(existsSync(join(checkpointDir, "orphan-sess"))).toBe(false);
+    expect(existsSync(join(checkpointDir, "keep-sess", "cp-future.json"))).toBe(true);
   });
 });

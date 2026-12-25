@@ -15,7 +15,6 @@ const DANGEROUS_PATTERNS: DangerPattern[] = [
     description: "recursive delete (rm -rf)",
   },
   { pattern: /\bsudo\b/i, description: "privilege escalation (sudo)" },
-  { pattern: /\bchmod\s+[0-7]*7/i, description: "world-writable permissions" },
   {
     pattern: /\b(curl|wget)\b[\s\S]*?\|\s*(?:\/(?:usr\/)?bin\/)?(?:ba|z|da|k)?sh\b/i,
     description: "pipe to shell",
@@ -40,8 +39,8 @@ const DANGEROUS_PATTERNS: DangerPattern[] = [
     description: "destructive or exec find action",
   },
   {
-    pattern: /\bnode\b[\s\S]*?(?:^|\s)(?:-e|--eval|-p|--print)(?:\s|$|=)/i,
-    description: "inline node code execution",
+    pattern: /\b(?:node|tsx)\b[\s\S]*?(?:^|\s)(?:-e|--eval|-p|--print)(?:\s|$|=)/i,
+    description: "inline node/tsx code execution",
   },
 ];
 
@@ -51,9 +50,10 @@ const ALLOWED_COMMANDS = new Set([
   // File/text operations
   "ls", "cat", "head", "tail", "grep", "find", "wc", "sort", "uniq",
   "echo", "date", "which", "mkdir", "cp", "mv", "touch", "rm",
-  "sleep",
+  "sleep", "chmod", "pwd", "dirname", "basename", "stat", "diff", "tr", "cut",
   // Dev tools
-  "node", "npm", "pnpm", "git", "tsc", "vitest", "npx",
+  "node", "npm", "pnpm", "yarn", "git", "tsc", "tsx", "vitest", "npx",
+  "eslint", "prettier", "jest", "mocha",
 ]);
 
 const SYSTEM_BIN_DIRS = new Set(["/bin", "/usr/bin", "/usr/local/bin"]);
@@ -331,6 +331,169 @@ function extractCandidatePaths(token: string): string[] {
   return candidates;
 }
 
+// ── chmod validation ────────────────────────────────────────────────────────
+
+const SAFE_CHMOD_LONG_FLAGS = new Set([
+  "--changes",
+  "--silent",
+  "--quiet",
+  "--verbose",
+  "--recursive",
+  "--preserve-root",
+  "--no-preserve-root",
+]);
+
+const REDIRECT_ONLY_TOKEN_RE = /^(?:\d*(?:>>?|<)(?:&\d+)?|\d*>&-)$/;
+
+/**
+ * Validate a single chmod mode specification (octal or POSIX symbolic).
+ * Returns null if safe, or a human-readable rejection reason if unsafe.
+ */
+function validateChmodMode(mode: string): string | null {
+  if (!mode) {
+    return "chmod requires a valid mode";
+  }
+
+  // Octal mode (e.g. 755, 644, 600, 0755; rejects 777, 666, 4755, 2755, 6755, 1755, 7, etc.)
+  if (/^[0-7]+$/.test(mode)) {
+    if (mode.length > 5) {
+      return `command contains dangerous pattern: invalid chmod octal mode (${mode})`;
+    }
+    const val = Number.parseInt(mode, 8);
+    if (!Number.isFinite(val) || val > 0o7777) {
+      return `command contains dangerous pattern: invalid chmod octal mode (${mode})`;
+    }
+    const special = (val >> 9) & 0o7;
+    if (special !== 0) {
+      return `command contains dangerous pattern: chmod SUID/SGID/special permission bits (${mode})`;
+    }
+    const other = val & 0o7;
+    if ((other & 0o2) !== 0) {
+      return `command contains dangerous pattern: chmod world-writable permissions (${mode})`;
+    }
+    return null;
+  }
+
+  // Symbolic mode (comma-separated clauses like +x, u+x, a+x, u+rw,go+r, u=rwx,go=rx)
+  const clauses = mode.split(",");
+  if (clauses.length === 0) {
+    return `command contains dangerous pattern: unsupported chmod mode (${mode})`;
+  }
+
+  for (const clause of clauses) {
+    const match = clause.match(/^([ugoa]*)((?:[+\-=](?:[ugo]|[rwxXst]*))+)$/);
+    if (!match) {
+      return `command contains dangerous pattern: unsupported chmod mode (${mode})`;
+    }
+    const who = match[1]!;
+    const opsStr = match[2]!;
+    const affectsOther = who === "" || who.includes("a") || who.includes("o");
+
+    for (const opMatch of opsStr.matchAll(/([+\-=])([ugo]|[rwxXst]*)/g)) {
+      const op = opMatch[1]!;
+      const perms = opMatch[2]!;
+      if (op === "+" || op === "=") {
+        if (perms.includes("s") || perms.includes("t")) {
+          return `command contains dangerous pattern: chmod SUID/SGID/special permission bits (${mode})`;
+        }
+        if (affectsOther && (perms.includes("w") || perms === "u" || perms === "g")) {
+          return `command contains dangerous pattern: chmod world-writable permissions (${mode})`;
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Validate a chmod command segment: flags, mode safety, and every target file operand.
+ * Returns null if safe, or a rejection reason string.
+ */
+function validateChmodSegment(
+  tokens: Array<{ value: string; wasSingleQuoted: boolean }>,
+  cmdIdx: number,
+  baseDir: string,
+  guard: WorkspaceGuard,
+): string | null {
+  // Strip shell redirections from chmod arguments (they are checked by the general path validator).
+  const rawArgs: string[] = [];
+  for (let i = cmdIdx + 1; i < tokens.length; i++) {
+    const val = tokens[i]!.value;
+    if (/^\d*(?:>>?|<)$/.test(val)) {
+      // Standalone redirect operator — skip both operator and its filename operand
+      i++;
+      continue;
+    }
+    if (REDIRECT_ONLY_TOKEN_RE.test(val) || /^\d*(?:>>?|<)\S+$/.test(val)) {
+      continue;
+    }
+    rawArgs.push(val);
+  }
+
+  // Reject --reference or unknown long options anywhere before `--` (GNU getopt permutes options).
+  for (const arg of rawArgs) {
+    if (arg === "--") break;
+    if (arg === "--reference" || arg.startsWith("--reference=")) {
+      return "command contains dangerous pattern: chmod --reference is not allowed";
+    }
+    if (arg.startsWith("--") && !SAFE_CHMOD_LONG_FLAGS.has(arg)) {
+      return `chmod option "${arg}" is not allowed`;
+    }
+  }
+
+  let idx = 0;
+  while (idx < rawArgs.length) {
+    const arg = rawArgs[idx]!;
+    if (arg === "--") {
+      idx++;
+      break;
+    }
+    if (SAFE_CHMOD_LONG_FLAGS.has(arg)) {
+      idx++;
+      continue;
+    }
+    if (/^-[cfvRHLP]+$/.test(arg)) {
+      idx++;
+      continue;
+    }
+    break;
+  }
+
+  const mode = rawArgs[idx];
+  if (!mode) {
+    return "chmod requires a mode and at least one target file";
+  }
+
+  const modeError = validateChmodMode(mode);
+  if (modeError) {
+    return modeError;
+  }
+
+  let files = rawArgs.slice(idx + 1);
+  if (files[0] === "--") {
+    files = files.slice(1);
+  }
+  if (files.length === 0) {
+    return "chmod requires at least one target file";
+  }
+
+  for (const file of files) {
+    const expanded = expandHome(file);
+    if (expanded.unknownUser) {
+      return `command references path outside workspace: "${file}"`;
+    }
+    const resolved = path.resolve(baseDir, expanded.path);
+    try {
+      guard.validate(resolved);
+    } catch {
+      return `command references path outside workspace: "${file}"`;
+    }
+  }
+
+  return null;
+}
+
 // ── Result type ─────────────────────────────────────────────────────────────
 
 export interface BashSafetyResult {
@@ -397,6 +560,8 @@ export class BashSafety {
       }
 
       const cmdToken = tokens[cmdIdx]!.value;
+      let cmdBase = cmdToken;
+      let isValidatedSystemBin = false;
       // Reject path-qualified binaries (e.g. ./ls, ../echo, /tmp/ls) unless
       // from a standard system binary directory.
       if (cmdToken.includes("/")) {
@@ -409,6 +574,8 @@ export class BashSafety {
             warnings,
           };
         }
+        cmdBase = base;
+        isValidatedSystemBin = !cmdToken.includes(">") && !cmdToken.includes("<");
       } else if (!ALLOWED_COMMANDS.has(cmdToken)) {
         return {
           safe: false,
@@ -417,8 +584,23 @@ export class BashSafety {
         };
       }
 
+      // Strict chmod safety validation (blocks world-writable, SUID/SGID/special bits, and outside paths)
+      if (cmdBase === "chmod") {
+        const chmodError = validateChmodSegment(tokens, cmdIdx, baseDir, this.guard);
+        if (chmodError) {
+          return {
+            safe: false,
+            reason: chmodError,
+            warnings,
+          };
+        }
+      }
+
       // Validate all candidate paths across all tokens in the segment
       for (let i = 0; i < tokens.length; i++) {
+        if (i === cmdIdx && isValidatedSystemBin) {
+          continue;
+        }
         const tok = tokens[i]!;
         const candidates = extractCandidatePaths(tok.value);
         for (const rawCandidate of candidates) {

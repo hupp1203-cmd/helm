@@ -153,4 +153,91 @@ describe("builtin skills", () => {
     await deps.registry.execute("memory", "import line1\n\nline2", makeCtx());
     expect(imported).toBe("line1\n\nline2");
   });
+
+  it("/stats shows accurate StreamingBus char labels (not tokens) and real API token totals when provided", async () => {
+    const { StreamingBus } = await import("@helm/core");
+    const bus = new StreamingBus();
+    bus.emit({ type: "text_delta", text: "Hello world" }); // 11 chars
+    bus.emit({ type: "thinking_delta", text: "Let me think..." }); // 15 chars
+    bus.emit({ type: "tool_call_delta", id: "1", name: "read", argumentsDelta: "{}" });
+    bus.emit({ type: "tool_call_delta", id: "1", name: "read", argumentsDelta: "}" });
+
+    const deps = makeDeps({
+      getStreamingBus: () => bus,
+      getTokenUsage: () => ({
+        inputTokens: 8000,
+        outputTokens: 1200,
+        cachedTokens: 6000,
+        reasoningTokens: 900,
+      }),
+    });
+    for (const s of createBuiltinSkills(deps)) deps.registry.register(s);
+
+    const result = await deps.registry.execute("stats", "", makeCtx());
+    // Accurate StreamingBus char labels (NOT misleading "Text tokens" / "Thinking tokens")
+    expect(result).toContain("Text chars:       11");
+    expect(result).toContain("Tool call deltas: 2");
+    expect(result).toContain("Thinking chars:   15");
+    expect(result).not.toContain("Text tokens:");
+    expect(result).not.toContain("Thinking tokens:");
+    // Real API token section
+    expect(result).toContain("API tokens:");
+    expect(result).toContain("Input tokens:     8000 (cached: 6000, 75.0%)");
+    expect(result).toContain("Output tokens:    1200");
+    expect(result).toContain("Reasoning tokens: 900");
+  });
+
+  it("/stats omits reasoning line when reasoningTokens is 0 and omits API tokens when getTokenUsage returns undefined", async () => {
+    const depsNoUsage = makeDeps({ getTokenUsage: () => undefined });
+    for (const s of createBuiltinSkills(depsNoUsage)) depsNoUsage.registry.register(s);
+    const r1 = await depsNoUsage.registry.execute("stats", "", makeCtx());
+    expect(r1).not.toContain("API tokens:");
+
+    const depsZeroReason = makeDeps({
+      getTokenUsage: () => ({
+        inputTokens: 500,
+        outputTokens: 100,
+        cachedTokens: 0,
+        reasoningTokens: 0,
+      }),
+    });
+    for (const s of createBuiltinSkills(depsZeroReason)) depsZeroReason.registry.register(s);
+    const r2 = await depsZeroReason.registry.execute("stats", "", makeCtx());
+    expect(r2).toContain("Input tokens:     500");
+    expect(r2).toContain("Output tokens:    100");
+    expect(r2).not.toContain("Reasoning tokens:");
+  });
+
+  it("/help deduplicates extraCommands case-insensitively and ignores leading slashes", async () => {
+    const deps = makeDeps({
+      extraCommands: [
+        { name: "/Rewind", description: "Rewind to checkpoint" },
+        { name: "rewind", description: "Duplicate rewind" },
+        { name: "/HELP", description: "Duplicate builtin" },
+      ],
+    });
+    for (const s of createBuiltinSkills(deps)) deps.registry.register(s);
+    const result = await deps.registry.execute("help", "", makeCtx());
+    expect(result.match(/\/rewind\b/g)?.length).toBe(1);
+    expect(result.match(/\/help\b/g)?.length).toBe(1);
+  });
+
+  it("/clear clamps negative removed counts to 0 and /memory show omits leading blank line", async () => {
+    const fakeStore = {
+      load: () => ({
+        instructions: [],
+        auto: [{ source: "auto.md", heading: "Tip", content: "remember this", scope: "project" }],
+        rules: [],
+      }),
+    };
+    const deps = makeDeps({
+      clearMessages: () => -1,
+      getMemoryStore: () => fakeStore as any,
+    });
+    for (const s of createBuiltinSkills(deps)) deps.registry.register(s);
+
+    expect(await deps.registry.execute("clear", "", makeCtx())).toContain("0 messages removed");
+    const show = await deps.registry.execute("memory", "show", makeCtx());
+    expect(show.startsWith("── Auto Memory ──")).toBe(true);
+  });
 });

@@ -19,6 +19,7 @@ function isPrivateIPv4(ip: string): boolean {
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
   if (a === 192 && b === 168) return true; // 192.168.0.0/16
   if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10
+  if (a >= 224) return true; // multicast (224.0.0.0/4) & reserved/broadcast (240.0.0.0/4)
   return false;
 }
 
@@ -27,6 +28,7 @@ function isPrivateIPv6(ip: string): boolean {
   if (lower === "::1" || lower === "::") return true;
   if (lower.startsWith("fc") || lower.startsWith("fd")) return true; // fc00::/7
   if (/^fe[89ab]/.test(lower)) return true; // fe80::/10
+  if (lower.startsWith("ff")) return true; // ff00::/8 multicast
   if (lower.startsWith("::ffff:")) {
     const rest = lower.slice(7);
     if (net.isIPv4(rest)) return isPrivateIPv4(rest);
@@ -59,9 +61,11 @@ export function isBlockedUrl(urlStr: string): string | null {
   }
 
   const rawHost = parsed.hostname.toLowerCase();
-  const host = rawHost.startsWith("[") && rawHost.endsWith("]")
+  const unwrapped = rawHost.startsWith("[") && rawHost.endsWith("]")
     ? rawHost.slice(1, -1)
     : rawHost;
+  // Strip trailing DNS root dots (e.g. "localhost." -> "localhost") to prevent FQDN bypasses
+  const host = unwrapped.replace(/\.+$/, "");
 
   if (!host) return "URL hostname is empty";
   if (host === "localhost" || host.endsWith(".localhost")) {

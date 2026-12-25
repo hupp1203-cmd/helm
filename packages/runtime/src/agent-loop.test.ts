@@ -1659,4 +1659,571 @@ describe("AgentLoop", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  // ── Context-window budgetMode tests ──────────────────────────────────
+
+  it("budgetMode=context-window checks per-turn window size instead of cumulative sum", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "helm-ctx-budget-"));
+    const journalPath = join(dir, "run.jsonl");
+    const journal = new JsonlJournal(journalPath);
+    await journal.open();
+
+    const toolRuntime = new ToolRuntime();
+    toolRuntime.register({
+      name: "ping",
+      description: "ping",
+      parameters: {},
+      async execute() {
+        return "pong";
+      },
+    });
+
+    // 4 turns: each individual window is ~60-180 chars (1 char/token),
+    // cumulative sum across 4 turns exceeds 300, but max single window is < 300.
+    const provider = new ScriptedProvider([
+      { role: "assistant", content: "T1", toolCalls: [{ id: "1", name: "ping", args: {} }] },
+      { role: "assistant", content: "T2", toolCalls: [{ id: "2", name: "ping", args: {} }] },
+      { role: "assistant", content: "T3", toolCalls: [{ id: "3", name: "ping", args: {} }] },
+      { role: "assistant", content: "Done!" },
+    ]);
+
+    const tokenCounter = new CharTokenCounter(1);
+    const contextBuilder = new ContextBuilder(tokenCounter);
+    const tokenBudget = new TokenBudget(300, 0.9);
+
+    try {
+      const loop = new AgentLoop(provider, toolRuntime, journal, {
+        maxTurns: 6,
+        tokenBudget,
+        budgetMode: "context-window",
+        contextBuilder,
+      });
+      const result = await loop.run("ctx-window-ok", "Start");
+
+      expect(result.exitCode).toBe(0);
+      // usedTokens reflects the latest window estimate (< 300), not cumulative sum (> 400)
+      expect(tokenBudget.usedTokens).toBeGreaterThan(0);
+      expect(tokenBudget.usedTokens).toBeLessThanOrEqual(300);
+    } finally {
+      await journal.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("budgetMode=context-window triggers compaction at warnThreshold and continues", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "helm-ctx-compact-"));
+    const journalPath = join(dir, "run.jsonl");
+    const journal = new JsonlJournal(journalPath);
+    await journal.open();
+
+    const toolRuntime = new ToolRuntime();
+    toolRuntime.register({
+      name: "echo",
+      description: "echoes",
+      parameters: {},
+      async execute(args: Record<string, unknown>) {
+        return `echo: ${String(args.text ?? "")}`;
+      },
+    });
+
+    const payload = "x".repeat(80);
+    const provider = new ScriptedProvider([
+      { role: "assistant", content: "T1", toolCalls: [{ id: "1", name: "echo", args: { text: payload } }] },
+      { role: "assistant", content: "T2", toolCalls: [{ id: "2", name: "echo", args: { text: payload } }] },
+      { role: "assistant", content: "T3", toolCalls: [{ id: "3", name: "echo", args: { text: payload } }] },
+      { role: "assistant", content: "T4", toolCalls: [{ id: "4", name: "echo", args: { text: payload } }] },
+      { role: "assistant", content: "Finished!" },
+    ]);
+
+    const tokenCounter = new CharTokenCounter(1);
+    const contextBuilder = new ContextBuilder(tokenCounter);
+    const tokenBudget = new TokenBudget(1000, 0.4); // warn at 400 tokens
+    const compaction = new Compaction({
+      strategy: "truncate",
+      tokenCounter,
+      keepRecentTurns: 1,
+    });
+
+    try {
+      const loop = new AgentLoop(provider, toolRuntime, journal, {
+        maxTurns: 8,
+        tokenBudget,
+        budgetMode: "context-window",
+        contextBuilder,
+        compaction,
+        maxCompactionsPerRun: 3,
+      });
+      const result = await loop.run("ctx-compact", "Begin");
+      await journal.close();
+
+      expect(result.exitCode).toBe(0);
+      const events = (await readFile(journalPath, "utf-8"))
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l));
+      expect(events.some((e) => e.type === "compaction")).toBe(true);
+      expect(events.some((e) => e.type === "error")).toBe(false);
+    } finally {
+      await journal.close().catch(() => {});
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("budgetMode=context-window fails with budget_exhausted only when window exceeds maxTokens", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "helm-ctx-exhaust-"));
+    const journalPath = join(dir, "run.jsonl");
+    const journal = new JsonlJournal(journalPath);
+    await journal.open();
+
+    const provider = new ScriptedProvider([
+      { role: "assistant", content: "never reached" },
+    ]);
+
+    const tokenCounter = new CharTokenCounter(1);
+    const contextBuilder = new ContextBuilder(tokenCounter);
+    const tokenBudget = new TokenBudget(10); // smaller than prompt
+
+    try {
+      const loop = new AgentLoop(provider, new ToolRuntime(), journal, {
+        maxTurns: 3,
+        tokenBudget,
+        budgetMode: "context-window",
+        contextBuilder,
+      });
+      const result = await loop.run("ctx-exhaust", "This prompt exceeds ten tokens easily");
+      await journal.close();
+
+      expect(result.exitCode).toBe(1);
+      expect(tokenBudget.isExhausted()).toBe(true);
+      const events = (await readFile(journalPath, "utf-8"))
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l));
+      const errEv = events.find((e) => e.type === "error");
+      expect(errEv).toMatchObject({
+        errorType: "harness",
+        errorCategory: "budget_exhausted",
+      });
+    } finally {
+      await journal.close().catch(() => {});
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  // ── resolveUsageMeta tests ───────────────────────────────────────────
+
+  it("calls resolveUsageMeta before appending single authoritative usage:record and before onProviderResponse", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "helm-usage-meta-"));
+    const journalPath = join(dir, "run.jsonl");
+    const journal = new JsonlJournal(journalPath);
+    await journal.open();
+
+    const order: string[] = [];
+    const provider = {
+      async send() {
+        return {
+          role: "assistant" as const,
+          content: "Answer",
+          usage: {
+            inputTokens: 1200,
+            outputTokens: 350,
+            cachedTokens: 800,
+            reasoningTokens: 200,
+          },
+          finishReason: "stop",
+        };
+      },
+    };
+
+    try {
+      const loop = new AgentLoop(provider, new ToolRuntime(), journal, {
+        maxTurns: 3,
+        resolveUsageMeta: (usage) => {
+          order.push(`resolve:${usage.inputTokens}`);
+          return { provider: "cloudbase", model: "hy4-flash", costUsd: 0.00125 };
+        },
+        onProviderResponse: ({ message }) => {
+          order.push(`response:${message.finishReason}`);
+        },
+      });
+      const result = await loop.run("usage-meta-run", "hi");
+      await journal.close();
+
+      expect(result.exitCode).toBe(0);
+      expect(order).toEqual(["resolve:1200", "response:stop"]);
+
+      const events = (await readFile(journalPath, "utf-8"))
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l));
+      const usageEvents = events.filter((e) => e.type === "usage:record");
+      expect(usageEvents).toHaveLength(1);
+      expect(usageEvents[0]).toMatchObject({
+        provider: "cloudbase",
+        model: "hy4-flash",
+        inputTokens: 1200,
+        outputTokens: 350,
+        cachedTokens: 800,
+        reasoningTokens: 200,
+        costUsd: 0.00125,
+      });
+      const turnEnd = events.find((e) => e.type === "turn:end");
+      expect(turnEnd.finishReason).toBe("stop");
+      expect(turnEnd.truncated).toBeUndefined();
+    } finally {
+      await journal.close().catch(() => {});
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("isolates throwing resolveUsageMeta and still logs token counts", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "helm-usage-err-"));
+    const journalPath = join(dir, "run.jsonl");
+    const journal = new JsonlJournal(journalPath);
+    await journal.open();
+
+    const provider = {
+      async send() {
+        return {
+          role: "assistant" as const,
+          content: "OK",
+          usage: { inputTokens: 50, outputTokens: 10 },
+        };
+      },
+    };
+
+    try {
+      const loop = new AgentLoop(provider, new ToolRuntime(), journal, {
+        maxTurns: 2,
+        resolveUsageMeta: () => {
+          throw new Error("cost table exploded");
+        },
+      });
+      const result = await loop.run("usage-err-run", "hi");
+      await journal.close();
+
+      expect(result.exitCode).toBe(0);
+      const events = (await readFile(journalPath, "utf-8"))
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l));
+      const usageEvents = events.filter((e) => e.type === "usage:record");
+      expect(usageEvents).toHaveLength(1);
+      expect(usageEvents[0]).toMatchObject({ inputTokens: 50, outputTokens: 10 });
+      expect(usageEvents[0].costUsd).toBeUndefined();
+    } finally {
+      await journal.close().catch(() => {});
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  // ── finishReason === "length" tests ──────────────────────────────────
+
+  it("fails with max_tokens_exceeded when finishReason=length produces empty content", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "helm-len-empty-"));
+    const journalPath = join(dir, "run.jsonl");
+    const journal = new JsonlJournal(journalPath);
+    await journal.open();
+
+    const provider = new ScriptedProvider([
+      {
+        role: "assistant",
+        content: "   ",
+        reasoningContent: "deep thinking that consumed all output tokens...",
+        finishReason: "length",
+      },
+    ]);
+
+    try {
+      const loop = new AgentLoop(provider, new ToolRuntime(), journal, { maxTurns: 3 });
+      const result = await loop.run("len-empty", "Solve P=NP");
+      await journal.close();
+
+      expect(result.exitCode).toBe(1);
+      expect(result.truncated).toBe(true);
+
+      const events = (await readFile(journalPath, "utf-8"))
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l));
+      const errEv = events.find((e) => e.type === "error");
+      expect(errEv).toMatchObject({
+        errorType: "provider",
+        errorCategory: "max_tokens_exceeded",
+      });
+      expect(errEv.message).toContain("--max-tokens");
+      const turnEnd = events.find((e) => e.type === "turn:end");
+      expect(turnEnd).toMatchObject({ finishReason: "length", truncated: true });
+      const runEnd = events.find((e) => e.type === "run:end");
+      expect(runEnd).toMatchObject({ exitCode: 1, truncated: true });
+    } finally {
+      await journal.close().catch(() => {});
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("emits assistant:text and sets truncated=true when finishReason=length has partial content", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "helm-len-partial-"));
+    const journalPath = join(dir, "run.jsonl");
+    const journal = new JsonlJournal(journalPath);
+    await journal.open();
+
+    const provider = new ScriptedProvider([
+      {
+        role: "assistant",
+        content: "Here is the start of a very long answer...",
+        finishReason: "length",
+      },
+    ]);
+
+    try {
+      const loop = new AgentLoop(provider, new ToolRuntime(), journal, { maxTurns: 3 });
+      const result = await loop.run("len-partial", "Write an essay");
+      await journal.close();
+
+      expect(result.exitCode).toBe(0);
+      expect(result.truncated).toBe(true);
+
+      const events = (await readFile(journalPath, "utf-8"))
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l));
+      expect(events.some((e) => e.type === "error")).toBe(false);
+      const textEv = events.find((e) => e.type === "assistant:text");
+      expect(textEv.content).toContain("Here is the start");
+      const runEnd = events.find((e) => e.type === "run:end");
+      expect(runEnd).toMatchObject({ exitCode: 0, truncated: true });
+    } finally {
+      await journal.close().catch(() => {});
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  // ── Malformed tool call JSON (__parseError) guard ────────────────────
+
+  it("skips execution and returns self-recovery error when tool call has __parseError", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "helm-parse-err-"));
+    const journalPath = join(dir, "run.jsonl");
+    const journal = new JsonlJournal(journalPath);
+    await journal.open();
+
+    let executedCount = 0;
+    let approvalPrompted = false;
+    const perm = new PermissionRuntime();
+    const toolRuntime = new ToolRuntime(perm);
+    toolRuntime.setApprovalHandler(async () => {
+      approvalPrompted = true;
+      return true;
+    });
+    toolRuntime.register({
+      name: "write",
+      description: "writes a file",
+      riskLevel: RiskLevel.HIGH,
+      parameters: {},
+      async execute() {
+        executedCount++;
+        return "written";
+      },
+    });
+
+    const provider = new ScriptedProvider([
+      {
+        role: "assistant",
+        content: "",
+        finishReason: "length",
+        toolCalls: [
+          {
+            id: "tc-bad",
+            name: "write",
+            args: {
+              __parseError: "Invalid JSON arguments",
+              __rawArguments: '{"filePath":"big.ts","content":"unterminated',
+            },
+          },
+        ],
+      },
+      {
+        role: "assistant",
+        content: "Retrying with smaller write.",
+        toolCalls: [
+          {
+            id: "tc-ok",
+            name: "write",
+            args: { filePath: "small.ts", content: "ok" },
+          },
+        ],
+      },
+      { role: "assistant", content: "Recovered cleanly!" },
+    ]);
+
+    try {
+      const completedCalls: Array<{ toolName: string; isError: boolean; output: string }> = [];
+      const loop = new AgentLoop(provider, toolRuntime, journal, {
+        maxTurns: 5,
+        onToolComplete: (info) => {
+          completedCalls.push({
+            toolName: info.toolName,
+            isError: info.isError,
+            output: info.output,
+          });
+        },
+      });
+      const result = await loop.run("parse-err-recover", "Write big file");
+      await journal.close();
+
+      expect(result.exitCode).toBe(0);
+      expect(result.permissionDenied).toBe(false);
+      // First call skipped (no exec, no approval prompt), second call succeeded
+      expect(executedCount).toBe(1);
+      expect(approvalPrompted).toBe(true);
+      expect(completedCalls[0]).toMatchObject({
+        toolName: "write",
+        isError: true,
+      });
+      expect(completedCalls[0]?.output).toContain('invalid tool arguments for "write"');
+      expect(completedCalls[0]?.output).toContain("Invalid JSON arguments");
+      expect(completedCalls[0]?.output).toContain("splitting into smaller calls");
+      expect(completedCalls[1]).toMatchObject({
+        toolName: "write",
+        isError: false,
+        output: "written",
+      });
+    } finally {
+      await journal.close().catch(() => {});
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  // ── maxToolOutputChars truncation tests ──────────────────────────────
+
+  it("truncates gigantic tool output with footer while preserving rawOutput for post:tool hooks", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "helm-tool-trunc-"));
+    const journalPath = join(dir, "run.jsonl");
+    const journal = new JsonlJournal(journalPath);
+    await journal.open();
+
+    const bigOutput = "A".repeat(500);
+    const toolRuntime = new ToolRuntime();
+    toolRuntime.register({
+      name: "dump",
+      description: "returns big string",
+      riskLevel: RiskLevel.LOW,
+      parameters: {},
+      async execute() {
+        return bigOutput;
+      },
+    });
+
+    let postHookSeenLen = 0;
+    const hookRuntime = {
+      async execute(event: string, context: { toolOutput?: string }) {
+        if (event === "post:tool") {
+          postHookSeenLen = context.toolOutput?.length ?? 0;
+          return {
+            decision: "allow",
+            systemMessages: ["HOOK_TAIL"],
+            results: [{ decision: "allow", durationMs: 1 }],
+          };
+        }
+        return null;
+      },
+    };
+
+    const provider = new ScriptedProvider([
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [{ id: "tc1", name: "dump", args: {} }],
+      },
+      { role: "assistant", content: "Got it." },
+    ]);
+
+    try {
+      const loop = new AgentLoop(provider, toolRuntime, journal, {
+        maxTurns: 4,
+        maxToolOutputChars: 100,
+        hookRuntime,
+      });
+      const result = await loop.run("trunc-test", "dump");
+      await journal.close();
+
+      expect(result.exitCode).toBe(0);
+      expect(postHookSeenLen).toBe(500);
+      const toolMsg = result.messages.find((m) => m.role === "tool");
+      expect(toolMsg?.content).toContain("A".repeat(100));
+      expect(toolMsg?.content).toContain("[Tool output truncated: showing first 100 of 500 chars (400 chars omitted)]");
+      expect(toolMsg?.content).toContain("HOOK_TAIL");
+      expect(toolMsg?.content.length).toBeLessThan(300);
+    } finally {
+      await journal.close().catch(() => {});
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  // ── Parallel read-only tool abort pairing test ───────────────────────
+
+  it("pairs all toolCallIds when parallelReadOnlyTools aborts during preparation", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "helm-par-abort-"));
+    const journalPath = join(dir, "run.jsonl");
+    const journal = new JsonlJournal(journalPath);
+    await journal.open();
+
+    const ac = new AbortController();
+    const toolRuntime = new ToolRuntime();
+    for (const name of ["r1", "r2"]) {
+      toolRuntime.register({
+        name,
+        description: "read",
+        riskLevel: RiskLevel.LOW,
+        parameters: {},
+        async execute() {
+          return "ok";
+        },
+      });
+    }
+
+    let preCount = 0;
+    const hookRuntime = {
+      async execute(event: string) {
+        if (event === "pre:tool") {
+          preCount++;
+          if (preCount === 2) {
+            ac.abort();
+          }
+          return { decision: "allow", systemMessages: [], results: [] };
+        }
+        return null;
+      },
+    };
+
+    const provider = new ScriptedProvider([
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [
+          { id: "tc1", name: "r1", args: {} },
+          { id: "tc2", name: "r2", args: {} },
+        ],
+      },
+    ]);
+
+    try {
+      const loop = new AgentLoop(provider, toolRuntime, journal, {
+        maxTurns: 3,
+        parallelReadOnlyTools: true,
+        signal: ac.signal,
+        hookRuntime,
+      });
+      const result = await loop.run("par-abort", "go");
+      await journal.close();
+
+      expect(result.exitCode).toBe(130);
+      const toolMsgs = result.messages.filter((m) => m.role === "tool");
+      expect(toolMsgs.map((m) => m.toolCallId)).toEqual(["tc1", "tc2"]);
+      expect(toolMsgs.every((m) => m.content === "Error: cancelled")).toBe(true);
+    } finally {
+      await journal.close().catch(() => {});
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

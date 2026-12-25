@@ -243,4 +243,186 @@ describe("MemoryStore", () => {
     expect(store.search("")).toEqual([]);
     expect(store.search("YAML rule")).toHaveLength(1);
   });
+
+  it("round-trips exportAll and importAll losslessly across user/project instructions, auto, and rules", () => {
+    writeFileSync(join(userDir, "user.md"), "---\ntype: instruction\n---\n\n## Tone\n\nBe concise.\n");
+    writeFileSync(join(projectDir, "project.md"), "---\ntype: instruction\n---\n\n## Build\n\nRun pnpm build.\n");
+    writeFileSync(join(projectDir, "auto.md"), "---\ntype: auto\n---\n\n### discovery: 2026-12-25\n\nUse Node 22.\n");
+    mkdirSync(join(userDir, "rules"), { recursive: true });
+    writeFileSync(
+      join(userDir, "rules", "user-style.md"),
+      "---\ndescription: \"User: style --> rule\"\nglobs: src/**/*.{ts,tsx}\n---\nPrefer const.\n",
+    );
+    mkdirSync(join(projectDir, "rules"), { recursive: true });
+    writeFileSync(
+      join(projectDir, "rules", "proj-docs.md"),
+      "---\ndescription: Docs rule\nglobs: [\"**/*.md\"]\n---\nKeep docs short.\n",
+    );
+
+    const store1 = new MemoryStore({ userDir, projectDir });
+    const exported = store1.exportAll();
+
+    const userDir2 = join(tmpDir, "user2");
+    const projectDir2 = join(tmpDir, "project2");
+    const store2 = new MemoryStore({ userDir: userDir2, projectDir: projectDir2 });
+    store2.importAll(exported);
+
+    const loaded2 = store2.load();
+    expect(loaded2.instructions.find((e) => e.scope === "user" && e.heading === "Tone")?.content).toBe("Be concise.");
+    expect(loaded2.instructions.find((e) => e.scope === "project" && e.heading === "Build")?.content).toBe("Run pnpm build.");
+    expect(loaded2.auto).toHaveLength(1);
+    expect(loaded2.auto[0]!.content).toBe("Use Node 22.");
+    expect(loaded2.rules).toHaveLength(2);
+    const tsRule = loaded2.rules.find((r) => r.globs.includes("src/**/*.{ts,tsx}"));
+    expect(tsRule?.description).toBe("User: style --> rule");
+    expect(tsRule?.content).toBe("Prefer const.");
+    expect(tsRule?.source.startsWith(join(userDir2, "rules"))).toBe(true);
+    expect(store2.getRulesForFile("src/app/Button.tsx")).toHaveLength(1);
+    expect(store2.getRulesForFile("README.md")).toHaveLength(1);
+
+    // Sanitizes traversal filenames in imported rule metadata
+    const maliciousExport = [
+      "# Helm Memory Export",
+      "",
+      "## Rules",
+      '<!-- rule:{"name":"../../escape.md","scope":"project","description":"Safe","globs":["*.ts"]} -->',
+      "### Safe",
+      "Body",
+    ].join("\n");
+    store2.importAll(maliciousExport);
+    expect(existsSync(join(tmpDir, "escape.md"))).toBe(false);
+    expect(existsSync(join(projectDir2, "rules", "escape.md"))).toBe(true);
+
+    // Round-tripping an empty store produces no bogus entries
+    const emptyStore = new MemoryStore({ userDir: join(tmpDir, "e1"), projectDir: join(tmpDir, "e2") });
+    const emptyExport = emptyStore.exportAll();
+    const targetEmpty = new MemoryStore({ userDir: join(tmpDir, "e3"), projectDir: join(tmpDir, "e4") });
+    targetEmpty.importAll(emptyExport);
+    expect(targetEmpty.load().instructions).toHaveLength(0);
+  });
+
+  it("supports clear scopes ('user', 'project', 'all', 'session') independently", () => {
+    writeFileSync(join(userDir, "user.md"), "## U\n\nUser note.\n");
+    mkdirSync(join(userDir, "rules"), { recursive: true });
+    writeFileSync(join(userDir, "rules", "u.md"), "---\ndescription: U\nglobs: *.ts\n---\nBody\n");
+
+    writeFileSync(join(projectDir, "project.md"), "## P\n\nProject note.\n");
+    writeFileSync(join(projectDir, "auto.md"), "### discovery\n\nAuto note.\n");
+    mkdirSync(join(projectDir, "rules"), { recursive: true });
+    writeFileSync(join(projectDir, "rules", "p.md"), "---\ndescription: P\nglobs: *.md\n---\nBody\n");
+
+    const store = new MemoryStore({ userDir, projectDir });
+    expect(store.summary()).toMatchObject({ instructions: 2, auto: 1, rules: 2 });
+
+    // Clear only user scope
+    store.clear("user");
+    const afterUserClear = store.load();
+    expect(afterUserClear.instructions).toHaveLength(1);
+    expect(afterUserClear.instructions[0]!.scope).toBe("project");
+    expect(afterUserClear.auto).toHaveLength(1);
+    expect(afterUserClear.rules).toHaveLength(1);
+    expect(afterUserClear.rules[0]!.description).toBe("P");
+
+    // Re-add user memory then clear only project scope
+    writeFileSync(join(userDir, "user.md"), "## U2\n\nUser again.\n");
+    store.invalidate();
+    store.clear("project");
+    const afterProjClear = store.load();
+    expect(afterProjClear.instructions).toHaveLength(1);
+    expect(afterProjClear.instructions[0]!.scope).toBe("user");
+    expect(afterProjClear.auto).toHaveLength(0);
+    expect(afterProjClear.rules).toHaveLength(0);
+
+    // Clear all
+    store.clear("all");
+    expect(store.summary()).toMatchObject({ instructions: 0, auto: 0, rules: 0 });
+  });
+
+  it("deduplicates auto-memory entries and ignores blank writes", () => {
+    const store = new MemoryStore({ userDir, projectDir });
+    store.writeAutoMemory({ trigger: "discovery", content: "   " });
+    expect(existsSync(join(projectDir, "auto.md"))).toBe(false);
+
+    store.writeAutoMemory({
+      trigger: "discovery",
+      content: "Run pnpm build before test",
+      context: "first time",
+    });
+    store.writeAutoMemory({
+      trigger: "correction",
+      content: "  run   PNPM build BEFORE test  ",
+      context: "different context",
+    });
+    store.writeAutoMemory({
+      trigger: "preference",
+      content: "Prefer Vitest over Jest",
+    });
+
+    const loaded = store.load();
+    expect(loaded.auto).toHaveLength(2);
+    expect(loaded.auto[0]!.content).toContain("Run pnpm build before test");
+    expect(loaded.auto[1]!.content).toContain("Prefer Vitest over Jest");
+  });
+
+  it("handles missing directories cleanly across read/write/clear/search operations", () => {
+    const missingUser = join(tmpDir, "missing-user");
+    const missingProject = join(tmpDir, "missing-project");
+    const store = new MemoryStore({ userDir: missingUser, projectDir: missingProject });
+
+    expect(store.load().errors).toEqual([]);
+    expect(store.search("anything")).toEqual([]);
+    expect(() => store.clear("all")).not.toThrow();
+    expect(store.exportAll()).toContain("# Helm Memory Export");
+
+    store.writeAutoMemory({ trigger: "discovery", content: "Auto creates missing dir" });
+    expect(store.load().auto).toHaveLength(1);
+  });
+
+  it("handles regex metacharacters and case-insensitivity in search, brace globs, and CommonMark fences", () => {
+    writeFileSync(
+      join(projectDir, "project.md"),
+      [
+        "---",
+        "type: instruction",
+        "---",
+        "",
+        "## Edge Cases",
+        "",
+        "Inline ```code``` must not open a fence.",
+        "Formula: a+b*(c[0])?$foo",
+        "",
+        "````md",
+        "```ts",
+        "# Inside 4-backtick fence",
+        "```",
+        "````",
+        "",
+        "## Edge Cases",
+        "",
+        "Second section with same heading.",
+      ].join("\n"),
+    );
+    mkdirSync(join(projectDir, "rules"), { recursive: true });
+    writeFileSync(
+      join(projectDir, "rules", "brace.md"),
+      "---\ndescription: Brace Globs\nglobs: src/**/*.{ts,tsx}, **/*.mjs\n---\nUse ESM.\n",
+    );
+
+    const store = new MemoryStore({ userDir, projectDir });
+    const loaded = store.load();
+
+    // Duplicate headings get distinct IDs, and inline backticks / 4-backtick fences don't swallow headings
+    expect(loaded.instructions).toHaveLength(2);
+    expect(loaded.instructions[0]!.id).not.toBe(loaded.instructions[1]!.id);
+    expect(loaded.instructions[0]!.content).toContain("# Inside 4-backtick fence");
+
+    // Brace glob in comma-separated scalar field is NOT split inside {ts,tsx}
+    expect(loaded.rules[0]!.globs).toEqual(["src/**/*.{ts,tsx}", "**/*.mjs"]);
+    expect(store.getRulesForFile("src/ui/App.tsx")).toHaveLength(1);
+    expect(store.getRulesForFile("scripts/run.mjs")).toHaveLength(1);
+
+    // Search escapes regex metacharacters literally and is case-insensitive
+    expect(store.search("A+B*(C[0])?$FOO")).toHaveLength(1);
+    expect(store.search("{ts,tsx}")).toHaveLength(1);
+  });
 });

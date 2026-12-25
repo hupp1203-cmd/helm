@@ -52,9 +52,9 @@ export class HookRuntime {
     });
     this.trust = new TrustRegistry(options.homeDir, options.projectRoot);
     this.sessionId = options.sessionId ?? `session_${Date.now()}`;
-    this.cwd = options.cwd ?? process.cwd();
+    this.cwd = options.cwd ?? options.projectRoot ?? process.cwd();
     this.bypassTrust = options.bypassTrust ?? false;
-    this.disabledEvents = options.disabledEvents ?? new Set();
+    this.disabledEvents = new Set(options.disabledEvents ?? []);
     this.disabled = options.disabled ?? false;
     this.signal = options.signal;
   }
@@ -72,8 +72,10 @@ export class HookRuntime {
       toolOutput?: string;
       prompt?: string;
       error?: string;
+      turnIndex?: number;
       signal?: AbortSignal;
     } = {},
+    signal?: AbortSignal,
   ): Promise<HookAggregateResult | null> {
     if (this.disabled) return null;
     if (this.disabledEvents.has(event)) return null;
@@ -91,12 +93,14 @@ export class HookRuntime {
       timestamp: new Date().toISOString(),
       prompt: context.prompt,
       error: context.error,
+      ...(context.turnIndex !== undefined ? { turn_index: context.turnIndex } : {}),
     };
 
+    const signals = [this.signal, context.signal, signal].filter(
+      (s): s is AbortSignal => s !== undefined,
+    );
     const effectiveSignal =
-      this.signal && context.signal
-        ? AbortSignal.any([this.signal, context.signal])
-        : (context.signal ?? this.signal);
+      signals.length > 1 ? AbortSignal.any(signals) : signals[0];
 
     const results: HookResult[] = [];
     const systemMessages: string[] = [];
@@ -107,8 +111,28 @@ export class HookRuntime {
 
     outer: for (const rule of rules) {
       for (const handler of rule.handlers) {
-        // Trust check
-        if (!this.bypassTrust && !this.trust.isTrusted(handler.command, this.cwd)) {
+        if (effectiveSignal?.aborted) {
+          if (results.length === 0) {
+            results.push({
+              decision: "allow",
+              error: "Hook aborted before execution",
+              durationMs: 0,
+            });
+          }
+          break outer;
+        }
+
+        // Trust check (isolated so unexpected fs/trust errors fail safely)
+        let trusted = this.bypassTrust;
+        if (!trusted) {
+          try {
+            trusted = this.trust.isTrusted(handler.command, this.cwd);
+          } catch {
+            trusted = false;
+          }
+        }
+
+        if (!trusted) {
           hadUntrusted = true;
           results.push({
             decision: "allow",
@@ -118,7 +142,16 @@ export class HookRuntime {
           continue;
         }
 
-        const result = await executeHandler(handler, input, effectiveSignal);
+        let result: HookResult;
+        try {
+          result = await executeHandler(handler, input, effectiveSignal);
+        } catch (err) {
+          result = {
+            decision: "allow",
+            error: err instanceof Error ? err.message : String(err),
+            durationMs: 0,
+          };
+        }
         results.push(result);
 
         if (result.systemMessage) {

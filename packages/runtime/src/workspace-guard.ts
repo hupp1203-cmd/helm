@@ -14,6 +14,9 @@ export class WorkspaceGuard {
    * Throws on any escape attempt or resolution failure.
    */
   validate(filePath: string): string {
+    if (filePath.includes("\0")) {
+      throw new Error(`Workspace escape blocked: invalid null byte in path "${filePath}"`);
+    }
     // Resolve relative to workspace root
     const resolved = path.resolve(this.root, filePath);
 
@@ -90,14 +93,19 @@ export class WorkspaceGuard {
 
       if (lstat) {
         if (lstat.isSymbolicLink()) {
-          if (hops >= MAX_SYMLINK_HOPS || visitedLinks.has(current)) {
+          // Resolve the symlink's parent directory canonically so relative link
+          // targets (e.g. "../../outside") are resolved against the real POSIX
+          // parent rather than a deeper logical symlink path.
+          const realParent = fs.realpathSync(path.dirname(current));
+          const canonicalLink = path.join(realParent, path.basename(current));
+          if (hops >= MAX_SYMLINK_HOPS || visitedLinks.has(canonicalLink)) {
             throw new Error(
               `Workspace escape blocked: symlink loop detected for "${target}"`,
             );
           }
-          visitedLinks.add(current);
+          visitedLinks.add(canonicalLink);
           const linkTarget = fs.readlinkSync(current);
-          const resolvedLink = path.resolve(path.dirname(current), linkTarget);
+          const resolvedLink = path.resolve(realParent, linkTarget);
           const nextTarget =
             missing.length === 0
               ? resolvedLink

@@ -12,6 +12,13 @@ function isAbortError(err: unknown, signal?: AbortSignal): boolean {
   return false;
 }
 
+interface ConfigurableProvider extends Provider {
+  getModel?(): string;
+  setModel?(model: string): void;
+  getMaxTokens?(): number;
+  setMaxTokens?(maxTokens: number): void;
+}
+
 /**
  * Wraps an ordered list of Providers and falls back to the next provider on
  * non-abort errors. AbortError is rethrown immediately so cancellation works
@@ -35,7 +42,30 @@ export class FallbackProvider implements Provider {
     }
   }
 
+  getModel(): string | undefined {
+    return (this.providers[0] as ConfigurableProvider).getModel?.();
+  }
+
+  setModel(model: string): void {
+    (this.providers[0] as ConfigurableProvider).setModel?.(model);
+  }
+
+  getMaxTokens(): number | undefined {
+    return (this.providers[0] as ConfigurableProvider).getMaxTokens?.();
+  }
+
+  setMaxTokens(maxTokens: number): void {
+    for (const p of this.providers) {
+      (p as ConfigurableProvider).setMaxTokens?.(maxTokens);
+    }
+  }
+
   async send(messages: Message[], signal?: AbortSignal): Promise<Message> {
+    if (signal?.aborted) {
+      const err = new Error("The operation was aborted");
+      err.name = "AbortError";
+      throw err;
+    }
     let lastError: Error | undefined;
     for (let i = 0; i < this.providers.length; i++) {
       const provider = this.providers[i]!;
@@ -48,7 +78,11 @@ export class FallbackProvider implements Provider {
         const error = err instanceof Error ? err : new Error(String(err));
         lastError = error;
         if (i + 1 < this.providers.length) {
-          this.onFallback?.({ fromIndex: i, toIndex: i + 1, error });
+          try {
+            this.onFallback?.({ fromIndex: i, toIndex: i + 1, error });
+          } catch {
+            // Isolate observer callback failures so fallback still proceeds
+          }
         }
       }
     }

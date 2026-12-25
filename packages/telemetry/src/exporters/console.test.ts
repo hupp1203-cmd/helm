@@ -42,9 +42,51 @@ describe("ConsoleExporter", () => {
     spy.mockRestore();
   });
 
-  it("flush and shutdown are no-ops", () => {
+  it("flush and shutdown are no-ops and shutdown stops further writes", () => {
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
     const exporter = new ConsoleExporter();
     exporter.flush();
     exporter.shutdown();
+    exporter.exportMetrics([{ name: "after.shutdown", type: "counter", value: 1, timestamp: "" }]);
+    exporter.exportLogs([{ level: "info", event: "after", timestamp: "" }]);
+    exporter.exportSpans([{ name: "after", traceId: "a", spanId: "b", startTime: "" }]);
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+  });
+
+  it("handles circular references, BigInt, and throwing toJSON without throwing", () => {
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const exporter = new ConsoleExporter();
+    const circular: Record<string, unknown> = { big: BigInt(99) };
+    circular.self = circular;
+    const throwing = {
+      toJSON() {
+        throw new Error("boom");
+      },
+    };
+
+    expect(() =>
+      exporter.exportLogs([
+        { level: "info", event: "circ", attributes: circular, timestamp: "" },
+        { level: "error", event: "throw", attributes: { bad: throwing }, timestamp: "" },
+      ]),
+    ).not.toThrow();
+
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(spy.mock.calls[0]![0] as string).toContain("[Circular]");
+    expect(spy.mock.calls[0]![0] as string).toContain("99");
+    expect(spy.mock.calls[1]![0] as string).toContain("[Unserializable]");
+    spy.mockRestore();
+  });
+
+  it("swallows stderr write errors non-fatally", () => {
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => {
+      throw new Error("EPIPE");
+    });
+    const exporter = new ConsoleExporter();
+    expect(() =>
+      exporter.exportMetrics([{ name: "x", type: "counter", value: 1, timestamp: "" }]),
+    ).not.toThrow();
+    spy.mockRestore();
   });
 });

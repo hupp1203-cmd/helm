@@ -120,4 +120,47 @@ describe("SkillRegistry", () => {
     expect(errorEvent!.skillName).toBe("fail");
     expect(errorEvent!.message).toContain("oops");
   });
+
+  it("returns boolean on register() for collisions and supports unregister()", () => {
+    const reg = new SkillRegistry();
+    expect(reg.register(makeTestSkill("dup", "first"))).toBe(true);
+    expect(reg.register(makeTestSkill("/DUP", "second"))).toBe(false);
+    expect(reg.get("dup")?.description).toBe("first");
+
+    expect(reg.unregister("/dup")).toBe(true);
+    expect(reg.unregister("dup")).toBe(false);
+    expect(reg.has("dup")).toBe(false);
+    expect(reg.register(makeTestSkill("dup", "replacement"))).toBe(true);
+    expect(reg.get("dup")?.description).toBe("replacement");
+  });
+
+  it("rejects empty names, names with whitespace, and non-function handlers", () => {
+    const reg = new SkillRegistry();
+    expect(() => reg.register(makeTestSkill(""))).toThrow();
+    expect(() => reg.register(makeTestSkill("   "))).toThrow();
+    expect(() => reg.register(makeTestSkill("my skill"))).toThrow(/whitespace/i);
+    expect(() =>
+      reg.register({ name: "bad", description: "bad", handler: null as any }),
+    ).toThrow(/handler/i);
+  });
+
+  it("handles non-Error async rejections, nullish returns, and leading slashes cleanly", async () => {
+    const reg = new SkillRegistry();
+    reg.register({
+      name: "reject-string",
+      description: "rejects string",
+      handler: async () => { throw "plain string failure"; },
+    });
+    reg.register({
+      name: "null-ret",
+      description: "returns undefined",
+      handler: async () => undefined as unknown as string,
+    });
+
+    expect(await reg.execute("/reject-string", "", makeCtx())).toBe(
+      "Error in /reject-string: plain string failure",
+    );
+    expect(await reg.execute("null-ret", "", makeCtx())).toBe("");
+    expect(await reg.execute("//missing", "", makeCtx())).toContain("Unknown skill: /missing.");
+  });
 });

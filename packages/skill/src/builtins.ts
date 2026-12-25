@@ -4,6 +4,14 @@ import type { SkillRegistry } from "./registry.js";
 import type { StreamingBus } from "@helm/core";
 import type { MemoryStore } from "@helm/memory";
 
+/** API token usage snapshot for `/stats`. */
+export interface TokenUsageSnapshot {
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  reasoningTokens: number;
+}
+
 /** Dependencies injected into built-in skills. */
 export interface BuiltinDeps {
   /** Get all registered tool names. */
@@ -28,6 +36,8 @@ export interface BuiltinDeps {
   extraCommands?: Array<{ name: string; description: string }>;
   /** Get usage status (session and daily). */
   getUsageStatus?: () => { session: string; daily: string };
+  /** Get real API token totals for the current session (for `/stats`). */
+  getTokenUsage?: () => TokenUsageSnapshot | undefined;
   /** Get memory store (if available). */
   getMemoryStore?: () => MemoryStore | undefined;
   /** Clear message history (resets to system message). Returns new count. */
@@ -65,14 +75,18 @@ function createHelpSkill(deps: BuiltinDeps): Skill {
       if (skills.length === 0 && extra.length === 0) {
         return "No skills registered.";
       }
+      const seen = new Set<string>(skills.map((s) => s.name.toLowerCase()));
       const lines = skills.map((s) => `  /${s.name}  — ${s.description}`);
       for (const cmd of extra) {
-        const name = cmd.name.startsWith("/") ? cmd.name.slice(1) : cmd.name;
-        if (!skills.some((s) => s.name === name)) {
-          lines.push(`  /${name}  — ${cmd.description}`);
-        }
+        const name = cmd.name.trim().replace(/^\/+/, "").toLowerCase();
+        if (!name || seen.has(name)) continue;
+        seen.add(name);
+        lines.push(`  /${name}  — ${cmd.description}`);
       }
       const total = lines.length;
+      if (total === 0) {
+        return "No skills registered.";
+      }
       return `Skills (${total}):\n${lines.join("\n")}\n\nCtrl-C interrupt  |  Ctrl-D exit  |  Ctrl-X Ctrl-E external editor`;
     },
   };
@@ -95,7 +109,7 @@ function createClearSkill(deps: BuiltinDeps): Skill {
     name: "clear",
     description: "Clear conversation history",
     handler: async (_input, _ctx) => {
-      const count = deps.clearMessages();
+      const count = Math.max(0, deps.clearMessages());
       return `Conversation history cleared. (${count} messages removed)`;
     },
   };
@@ -125,14 +139,33 @@ function createStatsSkill(deps: BuiltinDeps): Skill {
         `  Journal:  ${deps.journalPath}`,
       ];
 
+      const tokenUsage = deps.getTokenUsage?.();
+      if (tokenUsage) {
+        lines.push("");
+        lines.push("API tokens:");
+        const cacheNote =
+          tokenUsage.inputTokens > 0 && tokenUsage.cachedTokens > 0
+            ? ` (cached: ${tokenUsage.cachedTokens}, ${(Math.min(1, tokenUsage.cachedTokens / tokenUsage.inputTokens) * 100).toFixed(1)}%)`
+            : tokenUsage.cachedTokens > 0
+              ? ` (cached: ${tokenUsage.cachedTokens})`
+              : "";
+        lines.push(`  Input tokens:     ${tokenUsage.inputTokens}${cacheNote}`);
+        lines.push(`  Output tokens:    ${tokenUsage.outputTokens}`);
+        if (tokenUsage.reasoningTokens > 0) {
+          lines.push(`  Reasoning tokens: ${tokenUsage.reasoningTokens}`);
+        }
+      }
+
       const bus = deps.getStreamingBus?.();
       if (bus) {
         const s = bus.stats;
+        const textChars = s.textChars ?? s.textTokens;
+        const thinkingChars = s.thinkingChars ?? s.thinkingTokens;
         lines.push("");
         lines.push("Streaming stats:");
-        lines.push(`  Text tokens:      ${s.textTokens}`);
+        lines.push(`  Text chars:       ${textChars}`);
         lines.push(`  Tool call deltas: ${s.toolCallDeltaCount}`);
-        lines.push(`  Thinking tokens:  ${s.thinkingTokens}`);
+        lines.push(`  Thinking chars:   ${thinkingChars}`);
       }
 
       return lines.join("\n");
@@ -249,7 +282,7 @@ function createMemorySkill(deps: BuiltinDeps): Skill {
           }
 
           if (result.auto.length > 0) {
-            out.push("");
+            if (out.length > 0) out.push("");
             out.push("── Auto Memory ──");
             for (const entry of result.auto) {
               const label = entry.heading ?? entry.source;
@@ -260,7 +293,7 @@ function createMemorySkill(deps: BuiltinDeps): Skill {
           }
 
           if (result.rules.length > 0) {
-            out.push("");
+            if (out.length > 0) out.push("");
             out.push("── Rules ──");
             for (const rule of result.rules) {
               out.push(`  ${rule.description}  globs=[${rule.globs.join(", ")}]`);

@@ -53,6 +53,8 @@ export class UsageTracker {
   };
   /** Session ID. */
   private sessionId: string;
+  /** Number of turns recorded in this session. */
+  private turnCount = 0;
   /** Snapshot of session cost already persisted via saveSession() to avoid double counting. */
   private savedTokens: TokenUsage = {
     input_tokens: 0,
@@ -108,21 +110,48 @@ export class UsageTracker {
     return lookupPrice(this.priceTable, this.provider, this.model);
   }
 
-  /** Record token usage from an API response using incremental cost calculation. */
-  recordTokens(tokens: TokenUsage): void {
-    if (!this.enabled) return;
+  /**
+   * Record token usage from an API response using incremental cost calculation.
+   * Returns the incremental CostBreakdown for this turn (zero-cost if disabled).
+   */
+  recordTokens(tokens: TokenUsage): CostBreakdown {
+    if (!this.enabled) {
+      return {
+        input_cost: 0,
+        cached_cost: 0,
+        output_cost: 0,
+        reasoning_cost: 0,
+        total_cost: 0,
+      };
+    }
 
+    this.turnCount += 1;
     this.sessionTokens.input_tokens += tokens.input_tokens;
     this.sessionTokens.cached_tokens += tokens.cached_tokens;
     this.sessionTokens.output_tokens += tokens.output_tokens;
     this.sessionTokens.reasoning_tokens += tokens.reasoning_tokens;
 
     const deltaCost = calculateCost(tokens, this.getPrice());
-    this.sessionCost.input_cost += deltaCost.input_cost;
-    this.sessionCost.cached_cost += deltaCost.cached_cost;
-    this.sessionCost.output_cost += deltaCost.output_cost;
-    this.sessionCost.reasoning_cost += deltaCost.reasoning_cost;
-    this.sessionCost.total_cost += deltaCost.total_cost;
+    this.sessionCost.input_cost = roundCost(this.sessionCost.input_cost + deltaCost.input_cost);
+    this.sessionCost.cached_cost = roundCost(this.sessionCost.cached_cost + deltaCost.cached_cost);
+    this.sessionCost.output_cost = roundCost(this.sessionCost.output_cost + deltaCost.output_cost);
+    this.sessionCost.reasoning_cost = roundCost(this.sessionCost.reasoning_cost + deltaCost.reasoning_cost);
+    this.sessionCost.total_cost = roundCost(this.sessionCost.total_cost + deltaCost.total_cost);
+
+    return { ...deltaCost };
+  }
+
+  /** Get number of recorded turns in this session. */
+  getTurnCount(): number {
+    return this.turnCount;
+  }
+
+  /** Get prompt cache hit rate in [0, 1] for this session. */
+  getCacheHitRate(): number {
+    if (this.sessionTokens.input_tokens <= 0 || this.sessionTokens.cached_tokens <= 0) {
+      return 0;
+    }
+    return Math.min(1, Math.max(0, this.sessionTokens.cached_tokens / this.sessionTokens.input_tokens));
   }
 
   /** Get current session tokens. */
@@ -165,11 +194,11 @@ export class UsageTracker {
       reasoning_tokens: this.sessionTokens.reasoning_tokens - this.savedTokens.reasoning_tokens,
     };
     const deltaCost: CostBreakdown = {
-      input_cost: this.sessionCost.input_cost - this.savedCost.input_cost,
-      cached_cost: this.sessionCost.cached_cost - this.savedCost.cached_cost,
-      output_cost: this.sessionCost.output_cost - this.savedCost.output_cost,
-      reasoning_cost: this.sessionCost.reasoning_cost - this.savedCost.reasoning_cost,
-      total_cost: this.sessionCost.total_cost - this.savedCost.total_cost,
+      input_cost: roundCost(this.sessionCost.input_cost - this.savedCost.input_cost),
+      cached_cost: roundCost(this.sessionCost.cached_cost - this.savedCost.cached_cost),
+      output_cost: roundCost(this.sessionCost.output_cost - this.savedCost.output_cost),
+      reasoning_cost: roundCost(this.sessionCost.reasoning_cost - this.savedCost.reasoning_cost),
+      total_cost: roundCost(this.sessionCost.total_cost - this.savedCost.total_cost),
     };
 
     const hasDelta =
@@ -200,17 +229,24 @@ export class UsageTracker {
     const tokens = this.sessionTokens;
     const cost = this.sessionCost;
     const duration = this.getSessionDurationMs();
-    const width = 46;
+    const cacheInfo =
+      tokens.input_tokens > 0 && tokens.cached_tokens > 0
+        ? `cached: ${tokens.cached_tokens}, ${(this.getCacheHitRate() * 100).toFixed(1)}%`
+        : `cached: ${tokens.cached_tokens}`;
+    const bodyRows = [
+      `Model:         ${this.model}`,
+      `Input tokens:  ${tokens.input_tokens} (${cacheInfo})`,
+      `Output tokens: ${tokens.output_tokens}`,
+      `Reasoning:     ${tokens.reasoning_tokens}`,
+      `Total cost:    $${cost.total_cost.toFixed(6)}`,
+      `Duration:      ${formatDuration(duration)}`,
+    ];
+    const width = Math.max(46, ...bodyRows.map((text) => text.length + 2));
     const row = (text: string) => `│ ${text.padEnd(width - 2)} │`;
 
     const lines = [
       `╭─ Session Usage ${"─".repeat(width - 16)}╮`,
-      row(`Model:         ${this.model}`),
-      row(`Input tokens:  ${tokens.input_tokens} (cached: ${tokens.cached_tokens})`),
-      row(`Output tokens: ${tokens.output_tokens}`),
-      row(`Reasoning:     ${tokens.reasoning_tokens}`),
-      row(`Total cost:    $${cost.total_cost.toFixed(6)}`),
-      row(`Duration:      ${formatDuration(duration)}`),
+      ...bodyRows.map(row),
       `╰${"─".repeat(width)}╯`,
     ];
 
@@ -253,6 +289,11 @@ export class UsageTracker {
   getMonthlyStats() {
     return this.storage.getMonthlyStats();
   }
+}
+
+/** Round cost to 6 decimal places to avoid IEEE 754 drift. */
+function roundCost(value: number): number {
+  return Math.round(value * 1_000_000) / 1_000_000;
 }
 
 /** Format duration in ms to human readable. */

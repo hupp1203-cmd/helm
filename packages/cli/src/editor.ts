@@ -1,6 +1,6 @@
 // packages/cli/src/editor.ts
 import { spawnSync } from "node:child_process";
-import { writeFileSync, readFileSync, unlinkSync, mkdtempSync, rmdirSync } from "node:fs";
+import { writeFileSync, readFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Interface as ReadlineInterface } from "node:readline";
@@ -17,15 +17,25 @@ interface EditorDeps {
   onStatusResume: () => void;
 }
 
-function parseEditorCommand(raw: string): { bin: string; args: string[] } {
+export function parseEditorCommand(raw: string): { bin: string; args: string[] } {
   const tokens: string[] = [];
   let cur = "";
   let quote: "'" | '"' | null = null;
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i]!;
-    if (quote) {
-      if (ch === quote) quote = null;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
       else cur += ch;
+    } else if (quote === '"') {
+      if (ch === "\\" && i + 1 < raw.length && (raw[i + 1] === '"' || raw[i + 1] === "\\")) {
+        cur += raw[++i]!;
+      } else if (ch === '"') {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+    } else if (ch === "\\" && i + 1 < raw.length) {
+      cur += raw[++i]!;
     } else if (ch === "'" || ch === '"') {
       quote = ch;
     } else if (/\s/.test(ch)) {
@@ -38,12 +48,15 @@ function parseEditorCommand(raw: string): { bin: string; args: string[] } {
     }
   }
   if (cur) tokens.push(cur);
-  return { bin: tokens[0] ?? "vi", args: tokens.slice(1) };
+  const fallbackBin = process.platform === "win32" ? "notepad" : "vi";
+  return { bin: tokens[0] ?? fallbackBin, args: tokens.slice(1) };
 }
 
 export function openExternalEditor(deps: EditorDeps): boolean {
   const rawEditor =
-    process.env.VISUAL ?? process.env.EDITOR ?? (process.platform === "win32" ? "notepad" : "vi");
+    process.env.VISUAL?.trim() ||
+    process.env.EDITOR?.trim() ||
+    (process.platform === "win32" ? "notepad" : "vi");
   const { bin: editorBin, args: editorArgs } = parseEditorCommand(rawEditor);
 
   // 1. Pause TUI
@@ -77,9 +90,8 @@ export function openExternalEditor(deps: EditorDeps): boolean {
       } catch { /* ignore */ }
     }
   } finally {
-    // Clean up temp file/dir
-    try { unlinkSync(tmpFile); } catch { /* ignore */ }
-    try { rmdirSync(tmpDir); } catch { /* ignore */ }
+    // Clean up temp directory recursively (handles editor swap/backup files)
+    try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
 
     // Re-enable raw mode before resuming readline
     if (isTTY) {
@@ -95,6 +107,7 @@ export function openExternalEditor(deps: EditorDeps): boolean {
       deps.rl.cursor = deps.rl.line.length;
     }
     deps.rl._refreshLine();
+    deps.frame.repaint();
   }
 
   return ok;

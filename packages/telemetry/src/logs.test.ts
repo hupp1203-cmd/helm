@@ -37,8 +37,23 @@ describe("LogsCollector", () => {
   it("flush clears entries", () => {
     const lc = new LogsCollector();
     lc.info("a");
-    lc.info("b");
+    lc.warn("b", "warning");
     expect(lc.flush()).toHaveLength(2);
     expect(lc.flush()).toHaveLength(0);
+  });
+
+  it("defensively clones attributes on append and peek and clears on clear()", () => {
+    const lc = new LogsCollector();
+    const attrs = { key: "initial" };
+    lc.info("evt", "msg", attrs);
+    attrs.key = "mutated";
+
+    const peeked = lc.peek();
+    expect(peeked[0]!.attributes).toEqual({ key: "initial" });
+    peeked[0]!.attributes!.key = "tampered";
+    expect(lc.peek()[0]!.attributes).toEqual({ key: "initial" });
+
+    lc.clear();
+    expect(lc.peek()).toHaveLength(0);
   });
 });

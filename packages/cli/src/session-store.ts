@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -37,11 +38,60 @@ export interface SessionIndexEntry {
 }
 
 const SAFE_ID_RE = /^[a-zA-Z0-9._-]+$/;
+let tmpWriteSeq = 0;
+
+function isSafeId(id: string): boolean {
+  return SAFE_ID_RE.test(id) && !id.includes("..");
+}
 
 function atomicWriteJson(filePath: string, data: unknown): void {
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf-8");
-  renameSync(tmpPath, filePath);
+  const suffix = `${process.pid}.${Date.now()}.${++tmpWriteSeq}.${randomBytes(3).toString("hex")}`;
+  const tmpPath = `${filePath}.tmp.${suffix}`;
+  try {
+    writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf-8");
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup errors
+    }
+    throw err;
+  }
+}
+
+function normalizeIndexEntry(raw: unknown): SessionIndexEntry | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  if (typeof o.id !== "string" || !isSafeId(o.id)) return null;
+  return {
+    id: o.id,
+    title: typeof o.title === "string" ? o.title : "",
+    workspaceRoot: typeof o.workspaceRoot === "string" ? o.workspaceRoot : "",
+    provider: typeof o.provider === "string" ? o.provider : "",
+    model: typeof o.model === "string" ? o.model : "",
+    createdAt: typeof o.createdAt === "string" ? o.createdAt : "",
+    updatedAt: typeof o.updatedAt === "string" ? o.updatedAt : "",
+    turnCount: typeof o.turnCount === "number" && Number.isFinite(o.turnCount) ? o.turnCount : 0,
+    costUsd: typeof o.costUsd === "number" && Number.isFinite(o.costUsd) ? o.costUsd : 0,
+    messageCount: typeof o.messageCount === "number" && Number.isFinite(o.messageCount) ? o.messageCount : 0,
+  };
+}
+
+function isValidSavedSession(raw: unknown): raw is SavedSession {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const o = raw as Record<string, unknown>;
+  return typeof o.id === "string" && isSafeId(o.id) && Array.isArray(o.messages);
+}
+
+function compareUpdatedDesc(a: SessionIndexEntry, b: SessionIndexEntry): number {
+  return (b.updatedAt || "").localeCompare(a.updatedAt || "");
+}
+
+function markdownFenceFor(content: string): string {
+  const matches = content.match(/`+/g);
+  const longest = matches ? Math.max(...matches.map((m) => m.length)) : 0;
+  return "`".repeat(Math.max(3, longest + 1));
 }
 
 function defaultSessionsDir(): string {
@@ -67,7 +117,13 @@ export class SessionStore {
     if (!existsSync(this.indexPath)) return [];
     try {
       const parsed: unknown = JSON.parse(readFileSync(this.indexPath, "utf-8"));
-      return Array.isArray(parsed) ? (parsed as SessionIndexEntry[]) : [];
+      if (!Array.isArray(parsed)) return [];
+      const valid: SessionIndexEntry[] = [];
+      for (const item of parsed) {
+        const entry = normalizeIndexEntry(item);
+        if (entry) valid.push(entry);
+      }
+      return valid;
     } catch {
       return [];
     }
@@ -79,7 +135,7 @@ export class SessionStore {
   }
 
   private assertSafeId(id: string): void {
-    if (!SAFE_ID_RE.test(id) || id.includes("..")) {
+    if (!isSafeId(id)) {
       throw new Error(`Invalid session id: "${id}"`);
     }
   }
@@ -87,6 +143,22 @@ export class SessionStore {
   private sessionFile(id: string): string {
     this.assertSafeId(id);
     return join(this.dir, `${id}.json`);
+  }
+
+  private resolveTargetId(idOrPrefix: string, index: SessionIndexEntry[]): string | undefined {
+    const query = idOrPrefix.trim();
+    if (!query || query.includes("..") || query.includes("/") || query.includes("\\")) {
+      return undefined;
+    }
+
+    const exact = index.find((e) => e.id === query);
+    if (exact) return exact.id;
+
+    const matches = index.filter((e) => e.id.startsWith(query));
+    if (matches.length > 1) {
+      throw new Error(`Ambiguous session prefix "${query}" matches ${matches.length} sessions`);
+    }
+    return matches[0]?.id ?? (isSafeId(query) ? query : undefined);
   }
 
   save(session: SavedSession): void {
@@ -109,7 +181,7 @@ export class SessionStore {
 
     const index = this.readIndex().filter((e) => e.id !== session.id);
     index.push(entry);
-    index.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    index.sort(compareUpdatedDesc);
     this.writeIndex(index);
   }
 
@@ -117,9 +189,9 @@ export class SessionStore {
     let entries = this.readIndex();
     if (opts.workspaceRoot) {
       const target = resolve(opts.workspaceRoot);
-      entries = entries.filter((e) => resolve(e.workspaceRoot) === target);
+      entries = entries.filter((e) => Boolean(e.workspaceRoot) && resolve(e.workspaceRoot) === target);
     }
-    entries.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    entries.sort(compareUpdatedDesc);
     if (opts.limit !== undefined && opts.limit > 0) {
       return entries.slice(0, opts.limit);
     }
@@ -127,52 +199,51 @@ export class SessionStore {
   }
 
   load(idOrPrefix: string): SavedSession | null {
-    const query = idOrPrefix.trim();
-    if (!query || query.includes("..") || query.includes("/") || query.includes("\\")) {
-      return null;
-    }
-
     const index = this.readIndex();
-    const exact = index.find((e) => e.id === query);
-    let targetId = exact?.id;
-
-    if (!targetId) {
-      const matches = index.filter((e) => e.id.startsWith(query));
-      if (matches.length > 1) {
-        throw new Error(`Ambiguous session prefix "${query}" matches ${matches.length} sessions`);
-      }
-      targetId = matches[0]?.id ?? (SAFE_ID_RE.test(query) ? query : undefined);
-    }
-
+    const targetId = this.resolveTargetId(idOrPrefix, index);
     if (!targetId) return null;
     const file = this.sessionFile(targetId);
     if (!existsSync(file)) return null;
     try {
-      return JSON.parse(readFileSync(file, "utf-8")) as SavedSession;
+      const parsed: unknown = JSON.parse(readFileSync(file, "utf-8"));
+      return isValidSavedSession(parsed) ? parsed : null;
     } catch {
       return null;
     }
   }
 
   latest(workspaceRoot?: string): SavedSession | null {
-    const entries = this.list({ workspaceRoot, limit: 1 });
-    if (entries.length === 0) return null;
-    return this.load(entries[0]!.id);
+    const entries = this.list({ workspaceRoot });
+    for (const entry of entries) {
+      const session = this.load(entry.id);
+      if (session) return session;
+    }
+    return null;
   }
 
   remove(idOrPrefix: string): boolean {
-    const session = this.load(idOrPrefix);
-    if (!session) return false;
-    const file = this.sessionFile(session.id);
-    if (existsSync(file)) {
+    const index = this.readIndex();
+    const targetId = this.resolveTargetId(idOrPrefix, index);
+    if (!targetId) return false;
+
+    const file = this.sessionFile(targetId);
+    const inIndex = index.some((e) => e.id === targetId);
+    const fileExists = existsSync(file);
+    if (!inIndex && !fileExists) return false;
+
+    if (fileExists) {
       unlinkSync(file);
     }
-    const nextIndex = this.readIndex().filter((e) => e.id !== session.id);
-    this.writeIndex(nextIndex);
+    if (inIndex) {
+      this.writeIndex(index.filter((e) => e.id !== targetId));
+    }
     return true;
   }
 
   formatMarkdown(session: SavedSession): string {
+    const costUsd = typeof session.costUsd === "number" && Number.isFinite(session.costUsd)
+      ? session.costUsd
+      : 0;
     const lines: string[] = [
       `# ${session.title || session.id}`,
       "",
@@ -180,7 +251,7 @@ export class SessionStore {
       `- **Workspace**: \`${session.workspaceRoot}\``,
       `- **Provider / Model**: \`${session.provider}\` / \`${session.model}\``,
       `- **Turns**: ${session.turnCount}`,
-      `- **Cost**: $${session.costUsd.toFixed(6)}`,
+      `- **Cost**: $${costUsd.toFixed(6)}`,
       `- **Updated**: ${session.updatedAt}`,
       "",
       "---",
@@ -197,15 +268,23 @@ export class SessionStore {
         if (Array.isArray(msg.toolCalls) && msg.toolCalls.length > 0) {
           lines.push("Tool calls:");
           for (const tc of msg.toolCalls as Array<{ name: string; args: unknown }>) {
-            lines.push(`- \`${tc.name}(${JSON.stringify(tc.args)})\``);
+            let serializedArgs = "{}";
+            try {
+              serializedArgs = JSON.stringify(tc.args);
+            } catch {
+              serializedArgs = "[unserializable]";
+            }
+            lines.push(`- \`${tc.name}(${serializedArgs})\``);
           }
           lines.push("");
         }
       } else if (msg.role === "tool") {
-        lines.push(`### Tool Result (\`${msg.toolCallId}\`)`, "", "```", msg.content, "```", "");
+        const fence = markdownFenceFor(msg.content);
+        lines.push(`### Tool Result (\`${msg.toolCallId}\`)`, "", fence, msg.content, fence, "");
       }
     }
 
     return lines.join("\n").trimEnd() + "\n";
   }
 }
+

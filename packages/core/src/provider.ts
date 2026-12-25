@@ -14,6 +14,7 @@ export type Message =
       toolCalls?: ToolCall[];
       reasoningContent?: string;
       usage?: TokenUsageSummary;
+      finishReason?: string;
     }
   | { role: "tool"; content: string; toolCallId: string };
 

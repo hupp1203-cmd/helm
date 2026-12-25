@@ -53,4 +53,59 @@ describe("FallbackProvider", () => {
   it("throws when constructed with empty providers array", () => {
     expect(() => new FallbackProvider([])).toThrow(/at least one provider/);
   });
+
+  it("forwards getModel/setModel to primary and setMaxTokens to all wrapped providers", () => {
+    let m1 = "primary-m";
+    let m2 = "backup-m";
+    let t1 = 4096;
+    let t2 = 4096;
+    const p1 = {
+      getModel: () => m1,
+      setModel: (m: string) => { m1 = m; },
+      getMaxTokens: () => t1,
+      setMaxTokens: (n: number) => { t1 = n; },
+      async send() { return { role: "assistant" as const, content: "ok" }; },
+    };
+    const p2 = {
+      getModel: () => m2,
+      setModel: (m: string) => { m2 = m; },
+      getMaxTokens: () => t2,
+      setMaxTokens: (n: number) => { t2 = n; },
+      async send() { return { role: "assistant" as const, content: "ok" }; },
+    };
+    const fb = new FallbackProvider([p1, p2]);
+    expect(fb.getModel()).toBe("primary-m");
+    fb.setModel("next-m");
+    expect(m1).toBe("next-m");
+    expect(m2).toBe("backup-m");
+    expect(fb.getMaxTokens()).toBe(4096);
+    fb.setMaxTokens(16384);
+    expect(t1).toBe(16384);
+    expect(t2).toBe(16384);
+  });
+
+  it("short-circuits pre-aborted signals and isolates throwing onFallback callbacks", async () => {
+    const send1 = vi.fn(async () => ({ role: "assistant" as const, content: "p1" }));
+    const fb1 = new FallbackProvider([{ send: send1 }]);
+    const ac = new AbortController();
+    ac.abort();
+    await expect(fb1.send([{ role: "user", content: "hi" }], ac.signal)).rejects.toMatchObject({
+      name: "AbortError",
+    });
+    expect(send1).not.toHaveBeenCalled();
+
+    const fb2 = new FallbackProvider(
+      [
+        { async send() { throw new Error("fail"); } },
+        { async send() { return { role: "assistant", content: "recovered" }; } },
+      ],
+      {
+        onFallback() {
+          throw new Error("observer boom");
+        },
+      },
+    );
+    const res = await fb2.send([{ role: "user", content: "hi" }]);
+    expect(res.content).toBe("recovered");
+  });
 });

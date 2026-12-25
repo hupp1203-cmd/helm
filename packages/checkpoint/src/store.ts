@@ -13,8 +13,18 @@ import type {
 // Persists checkpoints to ~/.helm/checkpoints/<session-id>/*.json
 // Maintains an index.json for fast listing.
 
+const utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
 function assertSafeSegment(value: string, label: string): string {
-  if (!value || value.includes("/") || value.includes("\\") || value.includes("..") || value.includes("\0")) {
+  if (
+    !value ||
+    value === "." ||
+    value === ".." ||
+    value.includes("/") ||
+    value.includes("\\") ||
+    value.includes("..") ||
+    value.includes("\0")
+  ) {
     throw new Error(`Invalid ${label}: "${value}"`);
   }
   return value;
@@ -23,17 +33,55 @@ function assertSafeSegment(value: string, label: string): string {
 function atomicWriteFile(filePath: string, content: string): void {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  fs.writeFileSync(tmpPath, content, "utf-8");
-  fs.renameSync(tmpPath, filePath);
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}`;
+  try {
+    fs.writeFileSync(tmpPath, content, "utf-8");
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
 }
 
-function isBinaryBuffer(buf: Buffer): boolean {
-  const sampleLen = Math.min(buf.length, 8192);
-  for (let i = 0; i < sampleLen; i++) {
-    if (buf[i] === 0) return true;
+function decodeTextOrBinary(buf: Buffer): { encoding: "utf-8" | "base64"; content: string } {
+  if (buf.includes(0)) {
+    return { encoding: "base64", content: buf.toString("base64") };
   }
-  return false;
+  try {
+    const text = utf8FatalDecoder.decode(buf);
+    return { encoding: "utf-8", content: text };
+  } catch {
+    return { encoding: "base64", content: buf.toString("base64") };
+  }
+}
+
+function isValidIndexEntry(value: unknown): value is CheckpointIndexEntry {
+  if (!value || typeof value !== "object") return false;
+  const e = value as Record<string, unknown>;
+  return (
+    typeof e.id === "string" &&
+    typeof e.sessionId === "string" &&
+    typeof e.timestamp === "number" &&
+    Number.isFinite(e.timestamp) &&
+    typeof e.type === "string"
+  );
+}
+
+function isValidCheckpoint(value: unknown): value is Checkpoint {
+  if (!value || typeof value !== "object") return false;
+  const cp = value as Record<string, unknown>;
+  return (
+    typeof cp.id === "string" &&
+    typeof cp.sessionId === "string" &&
+    typeof cp.timestamp === "number" &&
+    typeof cp.type === "string" &&
+    Array.isArray(cp.files) &&
+    typeof cp.conversationIndex === "number"
+  );
 }
 
 export class CheckpointStore {
@@ -44,7 +92,9 @@ export class CheckpointStore {
     this.baseDir =
       opts.checkpointDir ??
       path.join(os.homedir(), ".helm", "checkpoints");
-    this.retentionDays = opts.retentionDays ?? 30;
+    const days = opts.retentionDays;
+    this.retentionDays =
+      typeof days === "number" && Number.isFinite(days) ? Math.max(0, days) : 30;
   }
 
   // ── Directory helpers ──────────────────────────────────────────────────
@@ -70,7 +120,7 @@ export class CheckpointStore {
     try {
       const raw = fs.readFileSync(this.indexPath(), "utf-8");
       const parsed: unknown = JSON.parse(raw);
-      return Array.isArray(parsed) ? (parsed as CheckpointIndexEntry[]) : [];
+      return Array.isArray(parsed) ? parsed.filter(isValidIndexEntry) : [];
     } catch {
       return [];
     }
@@ -85,13 +135,6 @@ export class CheckpointStore {
       (e) => !(e.sessionId === entry.sessionId && e.id === entry.id),
     );
     entries.push(entry);
-    this.writeIndex(entries);
-  }
-
-  private removeFromIndex(sessionId: string, checkpointId: string): void {
-    const entries = this.readIndex().filter(
-      (e) => !(e.sessionId === sessionId && e.id === checkpointId),
-    );
     this.writeIndex(entries);
   }
 
@@ -115,7 +158,8 @@ export class CheckpointStore {
     try {
       const filePath = this.checkpointPath(sessionId, checkpointId);
       const raw = fs.readFileSync(filePath, "utf-8");
-      return JSON.parse(raw) as Checkpoint;
+      const parsed: unknown = JSON.parse(raw);
+      return isValidCheckpoint(parsed) ? parsed : null;
     } catch {
       return null;
     }
@@ -157,21 +201,28 @@ export class CheckpointStore {
     const cutoff = Date.now() - this.retentionDays * 24 * 60 * 60 * 1000;
     const entries = this.readIndex();
     const kept: CheckpointIndexEntry[] = [];
+    const keptKeys = new Set<string>();
     let removed = 0;
 
     for (const entry of entries) {
       if (entry.timestamp < cutoff) {
         try {
           const filePath = this.checkpointPath(entry.sessionId, entry.id);
-          if (fs.existsSync(filePath)) {
+          try {
             fs.unlinkSync(filePath);
             removed++;
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+              kept.push(entry);
+              keptKeys.add(`${entry.sessionId}\0${entry.id}`);
+            }
           }
         } catch {
-          kept.push(entry);
+          // Unsafe segment in index: drop from index without touching filesystem
         }
       } else {
         kept.push(entry);
+        keptKeys.add(`${entry.sessionId}\0${entry.id}`);
       }
     }
 
@@ -179,16 +230,47 @@ export class CheckpointStore {
       this.writeIndex(kept);
     }
 
-    // Clean empty session directories
+    // Clean expired orphan checkpoint files and empty session directories
     try {
       const sessionDirs = fs.readdirSync(this.baseDir, { withFileTypes: true });
       for (const d of sessionDirs) {
-        if (d.isDirectory()) {
-          const sessionPath = path.join(this.baseDir, d.name);
-          const contents = fs.readdirSync(sessionPath);
-          if (contents.length === 0) {
+        if (!d.isDirectory() || d.isSymbolicLink()) continue;
+        const sessionPath = path.join(this.baseDir, d.name);
+        try {
+          const files = fs.readdirSync(sessionPath, { withFileTypes: true });
+          for (const f of files) {
+            if (!f.isFile() || f.isSymbolicLink() || !f.name.endsWith(".json")) continue;
+            const id = f.name.slice(0, -".json".length);
+            if (keptKeys.has(`${d.name}\0${id}`)) continue;
+            const fullPath = path.join(sessionPath, f.name);
+            try {
+              let ts: number | null = null;
+              try {
+                const parsed: unknown = JSON.parse(fs.readFileSync(fullPath, "utf-8"));
+                if (isValidCheckpoint(parsed) && Number.isFinite(parsed.timestamp)) {
+                  ts = parsed.timestamp;
+                }
+              } catch {
+                // Fall back to mtime for corrupt orphan files
+              }
+              if (ts === null) {
+                ts = fs.lstatSync(fullPath).mtimeMs;
+              }
+              if (ts < cutoff) {
+                fs.unlinkSync(fullPath);
+                removed++;
+              }
+            } catch {
+              // non-fatal per file
+            }
+          }
+
+          const remaining = fs.readdirSync(sessionPath);
+          if (remaining.length === 0) {
             fs.rmdirSync(sessionPath);
           }
+        } catch {
+          // non-fatal per session dir
         }
       }
     } catch {
@@ -217,14 +299,13 @@ export class CheckpointStore {
       if (maxFileSize !== undefined && buf.length > maxFileSize) {
         return null;
       }
-      const isBinary = isBinaryBuffer(buf);
-      const content = isBinary ? buf.toString("base64") : buf.toString("utf-8");
+      const { encoding, content } = decodeTextOrBinary(buf);
       return {
         path: filePath,
         content,
         hash: CheckpointStore.hashContent(buf),
         existed: true,
-        encoding: isBinary ? "base64" : "utf-8",
+        encoding,
         mode: stat.mode & 0o777,
       };
     } catch (err) {

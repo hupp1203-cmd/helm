@@ -52,6 +52,8 @@ const VALID_PROVIDER_KINDS: readonly ReplProviderKind[] = [
   "openrouter",
   "ollama",
   "groq",
+  "cloudbase",
+  "custom",
 ];
 
 const VALID_PRESET_KINDS: readonly PresetProviderKind[] = [
@@ -60,6 +62,8 @@ const VALID_PRESET_KINDS: readonly PresetProviderKind[] = [
   "openrouter",
   "ollama",
   "groq",
+  "cloudbase",
+  "custom",
 ];
 
 const READ_ONLY_BUILTINS = new Set<string>([
@@ -100,6 +104,13 @@ interface ScriptLine {
     name: string;
     args: Record<string, unknown>;
   }>;
+  usage?: {
+    inputTokens: number;
+    outputTokens: number;
+    cachedTokens?: number;
+    reasoningTokens?: number;
+  };
+  finishReason?: string;
 }
 
 interface PermRule {
@@ -146,7 +157,14 @@ function loadScriptMessages(scriptPath: string): Message[] {
     .filter((l) => l.trim().length > 0)
     .map((l) => JSON.parse(l) as ScriptLine);
   return scriptLines.map(
-    (s) => ({ role: s.role, content: s.content, toolCalls: s.toolCalls }) as Message,
+    (s) =>
+      ({
+        role: s.role,
+        content: s.content,
+        ...(s.toolCalls ? { toolCalls: s.toolCalls } : {}),
+        ...(s.usage ? { usage: s.usage } : {}),
+        ...(s.finishReason ? { finishReason: s.finishReason } : {}),
+      }) as Message,
   );
 }
 
@@ -231,12 +249,13 @@ Global flags:
   -v, --version                                         Show version number
 
 Provider flags (REPL & ask):
-  --provider=<scripted|deepseek|openai|openrouter|ollama|groq>
-  --fallback-provider=<deepseek|openai|openrouter|ollama|groq>
+  --provider=<scripted|deepseek|openai|openrouter|ollama|groq|cloudbase|custom>
+  --fallback-provider=<deepseek|openai|openrouter|ollama|groq|cloudbase|custom>
   --fallback-model=<name>                               Model override for fallback provider
-  --model=<name>                                        Model identifier
+  --model=<name>                                        Model identifier (supports [1m]/[200k] suffix)
   --api-key=<key>                                       API key (overrides provider env var)
   --base-url=<url>                                      Custom OpenAI-compatible base URL
+  --max-tokens=<n>                                      Max output tokens per response (default: 16384)
   --script=<script.jsonl>                               Script JSONL file for scripted ask mode
   --retries=<n>                                         Retries on transient provider failures (default: 2)
 
@@ -250,6 +269,9 @@ Session & tool flags (REPL & ask):
   --non-interactive=<auto-approve|auto-deny|risk-threshold>
   --risk-threshold=<LOW|MEDIUM|HIGH|CRITICAL>
   --max-turns=<n>
+  --token-budget=<n>                                    Context window token budget
+  --budget-mode=<context-window|cumulative>             Budget enforcement mode (default: context-window)
+  --show-thinking | --no-thinking                       Stream live reasoning deltas (default: off)
   --timeout=<ms>                                        Wall-clock timeout (ask/run)
   --subagent                                            Enable spawn_subagent tool
   --subagent-max-depth=<n>                              Max subagent nesting depth
@@ -265,7 +287,6 @@ Ask output flags:
 REPL-only flags:
   --compaction=<summarize|truncate>
   --compaction-keep-turns=<n>
-  --token-budget=<n>
   --theme=<dark|light|high-contrast|no-color>           UI color theme
   --system-prompt=<text> | --no-system-prompt
   --prompt-file=<path> | --prompt-var=<key=value> | --output-style=<name> | --append-prompt=<text>
@@ -366,6 +387,12 @@ function isNonInteractiveStrategy(
 
 // ── Config file: ~/.helm/settings.json (like ~/.claude/settings.json) ──────
 
+type BudgetMode = "context-window" | "cumulative";
+
+function isBudgetMode(s: string): s is BudgetMode {
+  return s === "context-window" || s === "cumulative";
+}
+
 interface HelmSettings {
   provider?: ReplProviderKind;
   fallbackProvider?: PresetProviderKind;
@@ -374,6 +401,8 @@ interface HelmSettings {
   /** API key inline. */
   apiKey?: string;
   baseUrl?: string;
+  /** Max output tokens per model response. */
+  maxTokens?: number;
   /** System prompt. null = no system message. Omit = auto-derived. */
   systemPrompt?: string | null;
   tools?: string;
@@ -385,6 +414,8 @@ interface HelmSettings {
   compaction?: "summarize" | "truncate";
   compactionKeepTurns?: number;
   tokenBudget?: number;
+  budgetMode?: BudgetMode;
+  showThinking?: boolean;
   maxTurns?: number;
   theme?: ThemePreset;
   noBash?: boolean;
@@ -396,15 +427,30 @@ interface HelmSettings {
   subagentMaxDepth?: number;
 }
 
-function loadSettings(): { settings: HelmSettings; path?: string } {
+/** Pre-scan CLI args for `--workspace=<dir>` so settings.json loads from the target workspace. */
+function extractWorkspaceArg(args: readonly string[]): string | undefined {
+  let ws: string | undefined;
+  for (const arg of args) {
+    if (arg.startsWith("--workspace=")) {
+      const val = arg.slice("--workspace=".length).trim();
+      if (val) ws = val;
+    }
+  }
+  return ws;
+}
+
+function loadSettings(workspaceDir?: string): { settings: HelmSettings; path?: string } {
   const home = homedir();
-  const candidates = [
-    resolve(process.cwd(), ".helm", "settings.json"),
-    resolve(home, ".helm", "settings.json"),
-    // Backward-compat
-    resolve(process.cwd(), ".helmrc.json"),
-    resolve(home, ".helmrc.json"),
-  ];
+  const baseDir = workspaceDir ? resolve(workspaceDir) : process.cwd();
+  const candidates = Array.from(
+    new Set([
+      resolve(baseDir, ".helm", "settings.json"),
+      resolve(home, ".helm", "settings.json"),
+      // Backward-compat
+      resolve(baseDir, ".helmrc.json"),
+      resolve(home, ".helmrc.json"),
+    ]),
+  );
   for (const p of candidates) {
     try {
       if (existsSync(p)) {
@@ -429,11 +475,22 @@ function parseNonNegativeBudget(flagName: string, raw: string): number {
   return v;
 }
 
+function parsePositiveIntFlag(flagName: string, raw: string): number {
+  const trimmed = raw.trim();
+  const v = Number(trimmed);
+  if (!trimmed || !Number.isFinite(v) || !Number.isInteger(v) || v <= 0) {
+    console.error(`Invalid ${flagName}: ${raw}. Must be a positive integer.`);
+    process.exit(1);
+  }
+  return v;
+}
+
 async function buildProvider(opts: {
   providerKind: ReplProviderKind;
   model?: string;
   apiKey?: string;
   baseUrl?: string;
+  maxTokens?: number;
   fallbackProvider?: PresetProviderKind;
   fallbackModel?: string;
   scriptPath?: string;
@@ -443,7 +500,13 @@ async function buildProvider(opts: {
   provider: Provider;
   providerName: string;
   model: string;
+  rawModel?: string;
+  contextWindowHint?: number;
+  maxTokens?: number;
+  baseUrl?: string;
   onSwitchModel?: (model: string) => void;
+  getMaxTokens?: () => number | undefined;
+  onSetMaxTokens?: (maxTokens: number) => void;
 }> {
   if (opts.providerKind === "scripted") {
     const messages = opts.scriptPath ? loadScriptMessages(opts.scriptPath) : [];
@@ -452,6 +515,9 @@ async function buildProvider(opts: {
       provider: scripted,
       providerName: "scripted",
       model: opts.model ?? "scripted",
+      rawModel: opts.model ?? "scripted",
+      maxTokens: opts.maxTokens,
+      baseUrl: opts.baseUrl,
     };
   }
 
@@ -467,6 +533,9 @@ async function buildProvider(opts: {
         provider: new ScriptedProvider([]),
         providerName: "scripted (fallback)",
         model: opts.model ?? "scripted (fallback)",
+        rawModel: opts.model ?? "scripted (fallback)",
+        maxTokens: opts.maxTokens,
+        baseUrl: opts.baseUrl,
       };
     }
     throw new Error(
@@ -474,10 +543,17 @@ async function buildProvider(opts: {
     );
   }
 
+  const resolvedPrimary = mod.resolvePresetConfig(opts.providerKind, {
+    apiKey: opts.apiKey,
+    model: opts.model,
+    baseURL: opts.baseUrl,
+    maxTokens: opts.maxTokens,
+  });
   const primary = mod.createProviderFromPreset(opts.providerKind, {
     apiKey: opts.apiKey,
     model: opts.model,
     baseURL: opts.baseUrl,
+    maxTokens: opts.maxTokens,
     streamingBus: opts.streamingBus,
   });
   const activeModel = primary.getModel();
@@ -485,6 +561,7 @@ async function buildProvider(opts: {
   if (opts.fallbackProvider) {
     const fallback = mod.createProviderFromPreset(opts.fallbackProvider, {
       model: opts.fallbackModel,
+      maxTokens: opts.maxTokens,
       streamingBus: opts.streamingBus,
     });
     const wrapped = new FallbackProvider([primary, fallback]);
@@ -492,7 +569,16 @@ async function buildProvider(opts: {
       provider: wrapped,
       providerName: `${activeModel} (fallback: ${opts.fallbackProvider}/${fallback.getModel()})`,
       model: activeModel,
+      rawModel: primary.getRawModel(),
+      contextWindowHint: primary.getContextWindowHint() ?? resolvedPrimary.contextWindowHint,
+      maxTokens: primary.getMaxTokens(),
+      baseUrl: resolvedPrimary.baseURL,
       onSwitchModel: (nextModel: string) => primary.setModel(nextModel),
+      getMaxTokens: () => primary.getMaxTokens(),
+      onSetMaxTokens: (n: number) => {
+        primary.setMaxTokens(n);
+        fallback.setMaxTokens(n);
+      },
     };
   }
 
@@ -500,7 +586,13 @@ async function buildProvider(opts: {
     provider: primary,
     providerName: activeModel,
     model: activeModel,
+    rawModel: primary.getRawModel(),
+    contextWindowHint: primary.getContextWindowHint() ?? resolvedPrimary.contextWindowHint,
+    maxTokens: primary.getMaxTokens(),
+    baseUrl: resolvedPrimary.baseURL,
     onSwitchModel: (nextModel: string) => primary.setModel(nextModel),
+    getMaxTokens: () => primary.getMaxTokens(),
+    onSetMaxTokens: (n: number) => primary.setMaxTokens(n),
   };
 }
 
@@ -516,6 +608,7 @@ function parseReplArgs(
   model?: string;
   apiKey?: string;
   baseUrl?: string;
+  maxTokens?: number;
   toolsPath?: string;
   permsPath?: string;
   workspaceRoot?: string;
@@ -527,6 +620,8 @@ function parseReplArgs(
   compaction?: CompactionStrategy;
   compactionKeepTurns: number;
   tokenBudgetMax?: number;
+  budgetMode: BudgetMode;
+  showThinking: boolean;
   maxTurns: number;
   subagent: boolean;
   subagentMaxDepth: number;
@@ -570,6 +665,10 @@ function parseReplArgs(
   let model: string | undefined = base.model;
   let apiKey: string | undefined = base.apiKey;
   let baseUrl: string | undefined = base.baseUrl;
+  let maxTokens: number | undefined =
+    typeof base.maxTokens === "number" && Number.isInteger(base.maxTokens) && base.maxTokens > 0
+      ? base.maxTokens
+      : undefined;
   let systemPrompt: string | null | undefined = base.systemPrompt;
   let toolsPath: string | undefined = base.tools;
   let permsPath: string | undefined = base.perms;
@@ -582,6 +681,9 @@ function parseReplArgs(
   let compaction: CompactionStrategy | undefined = base.compaction;
   let compactionKeepTurns = base.compactionKeepTurns ?? 2;
   let tokenBudgetMax: number | undefined = base.tokenBudget;
+  let budgetMode: BudgetMode =
+    base.budgetMode && isBudgetMode(base.budgetMode) ? base.budgetMode : "context-window";
+  let showThinking = base.showThinking ?? false;
   let maxTurns = base.maxTurns ?? 20;
   let subagent = base.subagent ?? false;
   let subagentMaxDepth = base.subagentMaxDepth ?? 3;
@@ -660,6 +762,8 @@ function parseReplArgs(
         process.exit(1);
       }
       baseUrl = val;
+    } else if (arg.startsWith("--max-tokens=")) {
+      maxTokens = parsePositiveIntFlag("--max-tokens", arg.slice("--max-tokens=".length));
     } else if (arg.startsWith("--tools=")) {
       toolsPath = arg.slice("--tools=".length);
     } else if (arg.startsWith("--perms=")) {
@@ -712,6 +816,17 @@ function parseReplArgs(
         process.exit(1);
       }
       tokenBudgetMax = v;
+    } else if (arg.startsWith("--budget-mode=")) {
+      const m = arg.slice("--budget-mode=".length);
+      if (!isBudgetMode(m)) {
+        console.error(`Invalid --budget-mode: ${m}. Must be context-window or cumulative.`);
+        process.exit(1);
+      }
+      budgetMode = m;
+    } else if (arg === "--show-thinking") {
+      showThinking = true;
+    } else if (arg === "--no-thinking") {
+      showThinking = false;
     } else if (arg.startsWith("--max-turns=")) {
       const v = Number(arg.slice("--max-turns=".length));
       if (!Number.isInteger(v) || v < 1) {
@@ -842,6 +957,7 @@ function parseReplArgs(
     model,
     apiKey,
     baseUrl,
+    maxTokens,
     toolsPath,
     permsPath,
     workspaceRoot,
@@ -853,6 +969,8 @@ function parseReplArgs(
     compaction,
     compactionKeepTurns,
     tokenBudgetMax,
+    budgetMode,
+    showThinking,
     maxTurns,
     subagent,
     subagentMaxDepth,
@@ -898,6 +1016,14 @@ async function runAskMode(rawArgs: string[], base: HelmSettings): Promise<void> 
   let model: string | undefined = base.model;
   let apiKey: string | undefined = base.apiKey;
   let baseUrl: string | undefined = base.baseUrl;
+  let maxTokens: number | undefined =
+    typeof base.maxTokens === "number" && Number.isInteger(base.maxTokens) && base.maxTokens > 0
+      ? base.maxTokens
+      : undefined;
+  let tokenBudgetMax: number | undefined = base.tokenBudget;
+  let budgetMode: BudgetMode =
+    base.budgetMode && isBudgetMode(base.budgetMode) ? base.budgetMode : "context-window";
+  let showThinking = base.showThinking ?? false;
   let scriptPath: string | undefined;
   let workspaceRoot: string = resolve(base.workspace ?? process.cwd());
   let sessionsDir: string | undefined = base.sessionsDir;
@@ -977,6 +1103,26 @@ async function runAskMode(rawArgs: string[], base: HelmSettings): Promise<void> 
         process.exit(1);
       }
       baseUrl = val;
+    } else if (arg.startsWith("--max-tokens=")) {
+      maxTokens = parsePositiveIntFlag("--max-tokens", arg.slice("--max-tokens=".length));
+    } else if (arg.startsWith("--token-budget=")) {
+      const v = Number(arg.slice("--token-budget=".length));
+      if (!Number.isFinite(v) || v <= 0) {
+        console.error(`Invalid --token-budget: ${arg}. Must be a positive number.`);
+        process.exit(1);
+      }
+      tokenBudgetMax = v;
+    } else if (arg.startsWith("--budget-mode=")) {
+      const m = arg.slice("--budget-mode=".length);
+      if (!isBudgetMode(m)) {
+        console.error(`Invalid --budget-mode: ${m}. Must be context-window or cumulative.`);
+        process.exit(1);
+      }
+      budgetMode = m;
+    } else if (arg === "--show-thinking") {
+      showThinking = true;
+    } else if (arg === "--no-thinking") {
+      showThinking = false;
     } else if (arg.startsWith("--script=")) {
       scriptPath = arg.slice("--script=".length);
     } else if (arg.startsWith("--workspace=")) {
@@ -1072,17 +1218,36 @@ async function runAskMode(rawArgs: string[], base: HelmSettings): Promise<void> 
   }
 
   const streamingBus = new StreamingBus();
+  let wroteThinking = false;
+  let unsubscribeThinking: (() => void) | undefined;
+  if (showThinking && outputFormat === "text") {
+    unsubscribeThinking = streamingBus.on((ev) => {
+      if (ev.type === "thinking_delta") {
+        wroteThinking = true;
+        process.stderr.write(ev.text);
+      } else if (ev.type === "text_delta" && wroteThinking) {
+        process.stderr.write("\n");
+        wroteThinking = false;
+      }
+    });
+  }
+
   const built = await buildProvider({
     providerKind,
     model,
     apiKey,
     baseUrl,
+    maxTokens,
     fallbackProvider,
     fallbackModel,
     scriptPath,
     streamingBus,
     allowModuleFallback: false,
   });
+
+  if (tokenBudgetMax === undefined && built.contextWindowHint !== undefined) {
+    tokenBudgetMax = built.contextWindowHint;
+  }
 
   const permissionRuntime = new PermissionRuntime();
   if (permsPath) {
@@ -1149,6 +1314,14 @@ async function runAskMode(rawArgs: string[], base: HelmSettings): Promise<void> 
   const journal = new JsonlJournal(journalPath);
   await journal.open();
 
+  const sigintController = new AbortController();
+  const onSigint = () => {
+    if (!sigintController.signal.aborted) {
+      sigintController.abort();
+    }
+  };
+  process.on("SIGINT", onSigint);
+
   if (subagent) {
     const subagentRuntime = new SubagentRuntime({
       provider: built.provider,
@@ -1157,6 +1330,7 @@ async function runAskMode(rawArgs: string[], base: HelmSettings): Promise<void> 
       permissionRuntime,
       permissionPolicy,
       maxDepth: subagentMaxDepth,
+      signal: sigintController.signal,
     });
     toolRuntime.register(createSubagentTool(subagentRuntime, runId, 0));
   }
@@ -1184,9 +1358,18 @@ async function runAskMode(rawArgs: string[], base: HelmSettings): Promise<void> 
 
   let history: MessageRecord[] = sysMsg ? [{ ...sysMsg }] : [];
   if (resumeSessionId || continueSession) {
-    const loaded = resumeSessionId
-      ? sessionStore.load(resumeSessionId)
-      : sessionStore.latest(workspaceRoot);
+    let loaded = null;
+    try {
+      loaded = resumeSessionId
+        ? sessionStore.load(resumeSessionId)
+        : sessionStore.latest(workspaceRoot);
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.off("SIGINT", onSigint);
+      unsubscribeThinking?.();
+      await journal.close();
+      process.exit(1);
+    }
     if (loaded) {
       sessionId = loaded.id;
       createdAt = loaded.createdAt;
@@ -1199,6 +1382,8 @@ async function runAskMode(rawArgs: string[], base: HelmSettings): Promise<void> 
       }
     } else if (resumeSessionId) {
       console.error(`Session "${resumeSessionId}" not found.`);
+      process.off("SIGINT", onSigint);
+      unsubscribeThinking?.();
       await journal.close();
       process.exit(1);
     }
@@ -1213,7 +1398,10 @@ async function runAskMode(rawArgs: string[], base: HelmSettings): Promise<void> 
   let runTurns = 0;
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
-  const usageTracker = new UsageTracker(providerKind, built.model, { enabled: false });
+  let totalCachedTokens = 0;
+  let totalReasoningTokens = 0;
+  let lastErrorMessage: string | null = null;
+  const usageTracker = new UsageTracker(providerKind, built.model, { enabled: true });
 
   const originalAppend = journal.append.bind(journal) as (event: Record<string, unknown>) => Promise<void>;
   journal.append = async (event) => {
@@ -1221,6 +1409,8 @@ async function runAskMode(rawArgs: string[], base: HelmSettings): Promise<void> 
       runTurns++;
     } else if (event.type === "tool:call" && typeof event.toolName === "string") {
       toolCalls.push(event.toolName);
+    } else if (event.type === "error" && typeof event.message === "string") {
+      lastErrorMessage = event.message;
     }
     if (outputFormat === "stream-json") {
       console.log(JSON.stringify(event));
@@ -1233,34 +1423,53 @@ async function runAskMode(rawArgs: string[], base: HelmSettings): Promise<void> 
       ? { ...DEFAULT_RETRY_POLICY, maxAttempts: retries + 1 }
       : undefined;
 
+  const tokenBudget = new TokenBudget(tokenBudgetMax ?? 128_000);
+  const contextBuilder = new ContextBuilder(new CharTokenCounter());
+
   let result: Awaited<ReturnType<AgentLoop["run"]>>;
   try {
     const loop = new AgentLoop(built.provider, toolRuntime, journal, {
       maxTurns,
+      signal: sigintController.signal,
       maxDurationMs: timeoutMs,
+      tokenBudget,
+      budgetMode,
+      contextBuilder,
+      maxCompactionsPerRun: 5,
       streamingBus,
       parallelReadOnlyTools: !noParallelTools,
       ...(retryPolicy ? { retryPolicy } : {}),
-      onProviderResponse: ({ message }) => {
-        const usage = message.role === "assistant" ? message.usage : undefined;
-        if (usage) {
-          totalInputTokens += usage.inputTokens;
-          totalOutputTokens += usage.outputTokens;
-          usageTracker.recordTokens({
-            input_tokens: usage.inputTokens,
-            cached_tokens: usage.cachedTokens ?? 0,
-            output_tokens: usage.outputTokens,
-            reasoning_tokens: usage.reasoningTokens ?? 0,
-          });
-        }
+      resolveUsageMeta: (usage) => {
+        totalInputTokens += usage.inputTokens;
+        totalOutputTokens += usage.outputTokens;
+        totalCachedTokens += usage.cachedTokens ?? 0;
+        totalReasoningTokens += usage.reasoningTokens ?? 0;
+        const deltaCost = usageTracker.recordTokens({
+          input_tokens: usage.inputTokens,
+          cached_tokens: usage.cachedTokens ?? 0,
+          output_tokens: usage.outputTokens,
+          reasoning_tokens: usage.reasoningTokens ?? 0,
+        });
+        return {
+          provider: providerKind,
+          model: built.model,
+          costUsd: deltaCost.total_cost,
+        };
       },
     });
     result = await loop.run(runId, mentionRes.expandedPrompt, history);
   } finally {
+    process.off("SIGINT", onSigint);
+    if (wroteThinking) {
+      process.stderr.write("\n");
+      wroteThinking = false;
+    }
+    unsubscribeThinking?.();
     await journal.close();
   }
 
-  const lastAssistant = [...result.messages]
+  const newMessages = result.messages.slice(history.length);
+  const lastAssistant = [...newMessages]
     .reverse()
     .find((m) => m.role === "assistant" && m.content);
   const response = lastAssistant?.content ?? "";
@@ -1290,10 +1499,14 @@ async function runAskMode(rawArgs: string[], base: HelmSettings): Promise<void> 
     usage: {
       inputTokens: totalInputTokens,
       outputTokens: totalOutputTokens,
+      cachedTokens: totalCachedTokens,
+      reasoningTokens: totalReasoningTokens,
       costUsd,
     },
     exitCode: result.exitCode,
     permissionDenied: result.permissionDenied,
+    truncated: Boolean(result.truncated),
+    error: result.exitCode !== 0 ? lastErrorMessage : null,
     cancelled: result.cancelled ?? null,
   };
 
@@ -1301,8 +1514,21 @@ async function runAskMode(rawArgs: string[], base: HelmSettings): Promise<void> 
     console.log(JSON.stringify(payload, null, 2));
   } else if (outputFormat === "stream-json") {
     console.log(JSON.stringify({ type: "ask:result", ...payload }));
-  } else if (response) {
-    console.log(response);
+  } else {
+    if (response) {
+      console.log(response);
+      if (result.truncated) {
+        console.error(
+          "[warn] Response truncated (finish_reason=length). Increase --max-tokens to get the full response.",
+        );
+      }
+    } else if (result.exitCode !== 0) {
+      console.error(
+        lastErrorMessage
+          ? `Error: ${lastErrorMessage}`
+          : `Error: ask run failed with exit code ${result.exitCode}`,
+      );
+    }
   }
 
   if (result.cancelled?.reason === "timeout") {
@@ -1456,13 +1682,31 @@ async function runDoctorCommand(args: string[]): Promise<void> {
     gitAvailable = false;
   }
 
-  const { path: settingsPath } = loadSettings();
+  const { path: settingsPath } = loadSettings(resolvedWs);
+
+  const cloudbaseHasKey = Boolean(process.env.CLOUDBASE_API_KEY);
+  const cloudbaseHasBaseUrl = Boolean(process.env.CLOUDBASE_BASE_URL || process.env.CLOUDBASE_ENV_ID);
+  const customHasBaseUrl = Boolean(process.env.HELM_BASE_URL || process.env.OPENAI_BASE_URL);
+  const customHasApiKey = Boolean(process.env.HELM_API_KEY || process.env.OPENAI_API_KEY);
 
   const providers = {
     deepseek: { env: "DEEPSEEK_API_KEY", configured: Boolean(process.env.DEEPSEEK_API_KEY) },
     openai: { env: "OPENAI_API_KEY", configured: Boolean(process.env.OPENAI_API_KEY) },
     openrouter: { env: "OPENROUTER_API_KEY", configured: Boolean(process.env.OPENROUTER_API_KEY) },
     groq: { env: "GROQ_API_KEY", configured: Boolean(process.env.GROQ_API_KEY) },
+    cloudbase: {
+      env: "CLOUDBASE_API_KEY",
+      baseUrlEnv: "CLOUDBASE_BASE_URL | CLOUDBASE_ENV_ID",
+      hasApiKey: cloudbaseHasKey,
+      hasBaseUrl: cloudbaseHasBaseUrl,
+      configured: cloudbaseHasKey && cloudbaseHasBaseUrl,
+    },
+    custom: {
+      env: "HELM_BASE_URL | HELM_API_KEY",
+      hasBaseUrl: customHasBaseUrl,
+      hasApiKey: customHasApiKey,
+      configured: customHasBaseUrl,
+    },
     ollama: { env: null, configured: true, note: "local server http://localhost:11434/v1 (no API key required)" },
   };
 
@@ -1552,6 +1796,12 @@ async function runDoctorCommand(args: string[]): Promise<void> {
   console.log(`    ${providers.openai.configured ? "✓" : "○"} openai     (${providers.openai.env}: ${providers.openai.configured ? "set" : "unset"})`);
   console.log(`    ${providers.openrouter.configured ? "✓" : "○"} openrouter (${providers.openrouter.env}: ${providers.openrouter.configured ? "set" : "unset"})`);
   console.log(`    ${providers.groq.configured ? "✓" : "○"} groq       (${providers.groq.env}: ${providers.groq.configured ? "set" : "unset"})`);
+  console.log(
+    `    ${providers.cloudbase.configured ? "✓" : "○"} cloudbase  (CLOUDBASE_API_KEY: ${providers.cloudbase.hasApiKey ? "set" : "unset"}, CLOUDBASE_BASE_URL/CLOUDBASE_ENV_ID: ${providers.cloudbase.hasBaseUrl ? "set" : "unset"})`,
+  );
+  console.log(
+    `    ${providers.custom.configured ? "✓" : "○"} custom     (HELM_BASE_URL: ${providers.custom.hasBaseUrl ? "set" : "unset"}, HELM_API_KEY: ${providers.custom.hasApiKey ? "set" : "unset"})`,
+  );
   console.log(`    ○ ollama     (${providers.ollama.note})`);
   console.log(`  ${report.hooks.path ? "✓" : "○"} Hooks:       ${report.hooks.path ? `${report.hooks.rules} rule(s) (${report.hooks.path})` : "(none)"}`);
   const memTotal = memorySummary.instructions + memorySummary.auto + memorySummary.rules;
@@ -1721,10 +1971,18 @@ async function main() {
       if (stats.cancelled) console.log(`Cancelled: ${stats.cancelledReason ?? "yes"}`);
       if (stats.subagentCount) console.log(`Subagents: ${stats.subagentCount}`);
       if (stats.totalInputTokens !== undefined || stats.totalOutputTokens !== undefined) {
-        console.log(
-          `Tokens:   in=${stats.totalInputTokens ?? 0} out=${stats.totalOutputTokens ?? 0}` +
-            (stats.totalCostUsd !== undefined ? ` cost=$${stats.totalCostUsd.toFixed(6)}` : ""),
-        );
+        const tokenParts = [`in=${stats.totalInputTokens ?? 0}`];
+        if (stats.totalCachedTokens !== undefined && stats.totalCachedTokens > 0) {
+          tokenParts.push(`cached=${stats.totalCachedTokens}`);
+        }
+        tokenParts.push(`out=${stats.totalOutputTokens ?? 0}`);
+        if (stats.totalReasoningTokens !== undefined && stats.totalReasoningTokens > 0) {
+          tokenParts.push(`reason=${stats.totalReasoningTokens}`);
+        }
+        if (stats.totalCostUsd !== undefined) {
+          tokenParts.push(`cost=$${stats.totalCostUsd.toFixed(6)}`);
+        }
+        console.log(`Tokens:   ${tokenParts.join(" ")}`);
       }
       const toolEntries = Object.entries(stats.toolCallCounts);
       if (toolEntries.length > 0) {
@@ -1820,7 +2078,7 @@ async function main() {
     (a) => a === "-p" || a === "--print" || a.startsWith("--print=") || a.startsWith("-p="),
   );
   if (rawArgs[0] === "ask" || hasPrintFlag) {
-    const { settings } = loadSettings();
+    const { settings } = loadSettings(extractWorkspaceArg(rawArgs));
     await runAskMode(rawArgs, settings);
     return;
   }
@@ -1836,7 +2094,7 @@ async function main() {
 
   if (isRepl) {
     const replArgs = rawArgs[0] === "repl" ? rawArgs.slice(1) : rawArgs;
-    const { settings: config, path: configPath } = loadSettings();
+    const { settings: config, path: configPath } = loadSettings(extractWorkspaceArg(replArgs));
     const parsed = parseReplArgs(replArgs, config);
     const { startRepl } = await import("../src/repl.js");
 
@@ -1848,18 +2106,30 @@ async function main() {
       model: parsed.model,
       apiKey: parsed.apiKey,
       baseUrl: parsed.baseUrl,
+      maxTokens: parsed.maxTokens,
       fallbackProvider: parsed.fallbackProvider,
       fallbackModel: parsed.fallbackModel,
       streamingBus,
       allowModuleFallback: true,
     });
 
+    const effectiveTokenBudgetMax =
+      parsed.tokenBudgetMax ?? built.contextWindowHint;
+
     return startRepl({
       provider: built.provider,
       providerName: built.providerName,
       providerKind: parsed.providerKind,
       model: built.model,
+      rawModel: built.rawModel,
+      contextWindowHint: built.contextWindowHint,
+      baseUrl: built.baseUrl,
+      maxTokens: built.maxTokens,
+      getMaxTokens: built.getMaxTokens,
+      onSetMaxTokens: built.onSetMaxTokens,
       onSwitchModel: built.onSwitchModel,
+      budgetMode: parsed.budgetMode,
+      showThinking: parsed.showThinking,
       configPath,
       toolsPath: parsed.toolsPath,
       permsPath: parsed.permsPath,
@@ -1871,7 +2141,7 @@ async function main() {
       riskThreshold: parsed.riskThreshold,
       compaction: parsed.compaction,
       compactionKeepTurns: parsed.compactionKeepTurns,
-      tokenBudgetMax: parsed.tokenBudgetMax,
+      tokenBudgetMax: effectiveTokenBudgetMax,
       maxTurns: parsed.maxTurns,
       subagent: parsed.subagent,
       subagentMaxDepth: parsed.subagentMaxDepth,

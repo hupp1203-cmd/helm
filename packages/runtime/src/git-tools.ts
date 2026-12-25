@@ -67,7 +67,10 @@ function parsePorcelainStatus(stdout: string): {
     if (line.startsWith("## ")) {
       const header = line.slice(3);
       const branchPart = header.split("...")[0]?.trim() ?? header;
-      branch = branchPart.replace(/\s+\[.*\]$/, "").trim();
+      branch = branchPart
+        .replace(/^(?:No commits yet on|Initial commit on)\s+/i, "")
+        .replace(/\s+\[.*\]$/, "")
+        .trim();
       const aheadMatch = header.match(/ahead (\d+)/);
       const behindMatch = header.match(/behind (\d+)/);
       if (aheadMatch) ahead = Number.parseInt(aheadMatch[1]!, 10);
@@ -218,7 +221,14 @@ export function createGitLogTool(opts: GitToolOptions): Tool {
         return JSON.stringify({ commits });
       } catch (err) {
         if (isAbort(err, signal)) throw err;
-        return `Error: git log failed — ${err instanceof Error ? err.message : String(err)}`;
+        const stderr = typeof (err as { stderr?: unknown })?.stderr === "string"
+          ? (err as { stderr: string }).stderr
+          : "";
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/does not have any commits yet/i.test(stderr) || /does not have any commits yet/i.test(msg)) {
+          return JSON.stringify({ commits: [] });
+        }
+        return `Error: git log failed — ${msg}`;
       }
     },
   };

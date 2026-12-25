@@ -1,12 +1,24 @@
 // packages/memory/src/store.ts
-import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import {
+  existsSync,
+  readFileSync,
+  writeFileSync,
+  renameSync,
+  mkdirSync,
+  readdirSync,
+  unlinkSync,
+  statSync,
+} from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve, basename } from "node:path";
+import { join, resolve, basename, dirname, sep } from "node:path";
 import { matchesGlobs } from "./rules.js";
+import { isDuplicateAutoMemory } from "./auto-memory.js";
 import type {
   MemoryEntry,
   MemoryRule,
   MemoryLoadResult,
+  MemoryScope,
   MemoryStoreOptions,
   AutoMemoryWrite,
 } from "./types.js";
@@ -23,9 +35,31 @@ function projectMemoryDir(): string {
 }
 
 function atomicWriteFile(filePath: string, content: string): void {
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  writeFileSync(tmpPath, content, "utf-8");
-  renameSync(tmpPath, filePath);
+  ensureDir(dirname(filePath));
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}`;
+  try {
+    writeFileSync(tmpPath, content, "utf-8");
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup failure
+    }
+    throw err;
+  }
+}
+
+function sanitizeRuleFilename(rawName: unknown): string {
+  const base = typeof rawName === "string" ? basename(rawName.trim()) : "";
+  const cleaned = base
+    .replace(/\0/g, "")
+    .replace(/[^a-zA-Z0-9._-]/g, "-")
+    .replace(/^\.+/, "");
+  if (!cleaned || cleaned === ".md") {
+    return "imported-rule.md";
+  }
+  return cleaned.endsWith(".md") ? cleaned : `${cleaned}.md`;
 }
 
 /**
@@ -123,14 +157,28 @@ export class MemoryStore {
     return result.rules.filter((rule) => matchesGlobs(filePath, rule.globs));
   }
 
-  /** Write an auto-memory entry to project auto.md (atomic). */
+  /** Write an auto-memory entry to project auto.md (atomic, deduplicated). */
   writeAutoMemory(write: AutoMemoryWrite): void {
+    const content = write.content.trim();
+    if (!content) return;
+
     const autoPath = join(this.projectDir, "auto.md");
     ensureDir(this.projectDir);
 
     const existing = existsSync(autoPath) ? readFileSync(autoPath, "utf-8") : "";
+    if (existing.trim()) {
+      const { body } = parseFrontmatter(existing);
+      const existingBodies = splitSections(body)
+        .map((s) => s.content.trim())
+        .filter(Boolean);
+      if (isDuplicateAutoMemory(existingBodies, content)) {
+        return;
+      }
+    }
+
     const timestamp = new Date().toISOString().split("T")[0]!;
-    const section = `\n\n### ${write.trigger}: ${timestamp}\n\n${write.content}${write.context ? `\n\nContext: ${write.context}` : ""}\n`;
+    const trimmedContext = write.context?.trim();
+    const section = `\n\n### ${write.trigger}: ${timestamp}\n\n${content}${trimmedContext ? `\n\nContext: ${trimmedContext}` : ""}\n`;
 
     const next = appendWithFrontmatter(existing, "auto", this.getProjectName(), timestamp, section);
     atomicWriteFile(autoPath, next);
@@ -151,9 +199,9 @@ export class MemoryStore {
     this.loaded = null;
   }
 
-  /** Search memory content, headings, and rule descriptions (case-insensitive). */
+  /** Search memory content, headings, rule descriptions, and globs (case-insensitive literal match). */
   search(keyword: string): Array<{ entry: MemoryEntry | MemoryRule; match: string }> {
-    const trimmed = keyword.trim();
+    const trimmed = keyword.replace(/\r\n/g, "\n").trim();
     if (!trimmed) return [];
 
     const result = this.load();
@@ -166,10 +214,10 @@ export class MemoryStore {
         matches.push({ entry, match: heading });
         continue;
       }
-      if (entry.content.toLowerCase().includes(lower)) {
-        const lines = entry.content.split("\n");
-        const matchLine = lines.find((l) => l.toLowerCase().includes(lower));
-        matches.push({ entry, match: matchLine?.trim() ?? entry.content.slice(0, 80) });
+      const lowerContent = entry.content.toLowerCase();
+      const idx = lowerContent.indexOf(lower);
+      if (idx !== -1) {
+        matches.push({ entry, match: extractMatchSnippet(entry.content, lower, idx) });
       }
     }
 
@@ -178,18 +226,29 @@ export class MemoryStore {
         matches.push({ entry: rule, match: rule.description });
         continue;
       }
-      if (rule.content.toLowerCase().includes(lower)) {
-        const lines = rule.content.split("\n");
-        const matchLine = lines.find((l) => l.toLowerCase().includes(lower));
-        matches.push({ entry: rule, match: matchLine?.trim() ?? rule.content.slice(0, 80) });
+      const lowerContent = rule.content.toLowerCase();
+      const idx = lowerContent.indexOf(lower);
+      if (idx !== -1) {
+        matches.push({ entry: rule, match: extractMatchSnippet(rule.content, lower, idx) });
+        continue;
+      }
+      const matchedGlob = rule.globs.find((g) => g.toLowerCase().includes(lower));
+      if (matchedGlob) {
+        matches.push({ entry: rule, match: matchedGlob });
       }
     }
 
     return matches;
   }
 
-  /** Clear memory for a given scope ("session" clears cache; "project" clears project files; "all" clears user + project). */
-  clear(scope: "session" | "project" | "all"): void {
+  /**
+   * Clear memory for a given scope:
+   * - "session": clears in-memory cache
+   * - "user": clears user.md and user rules
+   * - "project": clears project.md, auto.md, and project rules
+   * - "all": clears both user and project files
+   */
+  clear(scope: MemoryScope | "all"): void {
     this.loaded = null;
 
     if (scope === "project" || scope === "all") {
@@ -204,7 +263,7 @@ export class MemoryStore {
       clearRulesDir(join(this.projectDir, "rules"));
     }
 
-    if (scope === "all") {
+    if (scope === "user" || scope === "all") {
       const userPath = join(this.userDir, "user.md");
       if (existsSync(userPath)) {
         atomicWriteFile(userPath, "");
@@ -221,7 +280,8 @@ export class MemoryStore {
     if (result.instructions.length > 0) {
       parts.push("## Instructions\n");
       for (const entry of result.instructions) {
-        parts.push(`<!-- scope:${entry.scope} type:instruction -->`);
+        const headingFlag = entry.heading === null ? " no-heading" : "";
+        parts.push(`<!-- scope:${entry.scope} type:instruction${headingFlag} -->`);
         if (entry.heading) parts.push(`### ${entry.heading}`);
         parts.push(entry.content);
         parts.push("");
@@ -231,7 +291,8 @@ export class MemoryStore {
     if (result.auto.length > 0) {
       parts.push("## Auto Memory\n");
       for (const entry of result.auto) {
-        parts.push(`<!-- scope:${entry.scope} type:auto -->`);
+        const headingFlag = entry.heading === null ? " no-heading" : "";
+        parts.push(`<!-- scope:${entry.scope} type:auto${headingFlag} -->`);
         if (entry.heading) parts.push(`### ${entry.heading}`);
         parts.push(entry.content);
         parts.push("");
@@ -240,8 +301,18 @@ export class MemoryStore {
 
     if (result.rules.length > 0) {
       parts.push("## Rules\n");
+      const resolvedUserRulesPrefix = resolve(this.userDir, "rules") + sep;
       for (const rule of result.rules) {
-        parts.push(`<!-- rule:${JSON.stringify({ name: basename(rule.source), description: rule.description, globs: rule.globs })} -->`);
+        const ruleScope: "user" | "project" = resolve(rule.source).startsWith(resolvedUserRulesPrefix)
+          ? "user"
+          : "project";
+        const metaJson = JSON.stringify({
+          name: basename(rule.source),
+          scope: ruleScope,
+          description: rule.description,
+          globs: rule.globs,
+        }).replace(/>/g, "\\u003e");
+        parts.push(`<!-- rule:${metaJson} -->`);
         parts.push(`### ${rule.description || basename(rule.source)}`);
         parts.push(rule.content);
         parts.push("");
@@ -251,16 +322,82 @@ export class MemoryStore {
     return parts.join("\n");
   }
 
-  /** Import memory from a markdown string (appends to project memory atomically). */
+  /**
+   * Import memory from a markdown string.
+   * Restores scopes, auto-memories, and rules losslessly when given a Helm Memory Export;
+   * appends plain markdown directly to project.md otherwise.
+   */
   importAll(content: string): void {
+    const normalized = stripBom(content).replace(/\r\n/g, "\n");
+    if (!normalized.trim()) return;
+
+    const parsedExport = parseStructuredExport(normalized);
+    if (parsedExport) {
+      const timestamp = new Date().toISOString().split("T")[0]!;
+
+      for (const entry of parsedExport.entries) {
+        if (!entry.content.trim()) continue;
+        if (entry.type === "auto") {
+          const autoPath = join(this.projectDir, "auto.md");
+          ensureDir(this.projectDir);
+          const existing = existsSync(autoPath) ? readFileSync(autoPath, "utf-8") : "";
+          const existingBodies = existing.trim()
+            ? splitSections(parseFrontmatter(existing).body)
+                .map((s) => s.content.trim())
+                .filter(Boolean)
+            : [];
+          if (isDuplicateAutoMemory(existingBodies, entry.content)) {
+            continue;
+          }
+          const section = entry.heading
+            ? `\n\n### ${entry.heading}\n\n${entry.content}\n`
+            : `\n\n${entry.content}\n`;
+          const next = appendWithFrontmatter(existing, "auto", this.getProjectName(), timestamp, section);
+          atomicWriteFile(autoPath, next);
+        } else {
+          const targetDir = entry.scope === "user" ? this.userDir : this.projectDir;
+          const targetFile = entry.scope === "user" ? "user.md" : "project.md";
+          const targetPath = join(targetDir, targetFile);
+          ensureDir(targetDir);
+          const existing = existsSync(targetPath) ? readFileSync(targetPath, "utf-8") : "";
+          const section = entry.heading
+            ? `\n\n## ${entry.heading}\n\n${entry.content}\n`
+            : `\n\n${entry.content}\n`;
+          const next = appendWithFrontmatter(existing, "instruction", this.getProjectName(), timestamp, section);
+          atomicWriteFile(targetPath, next);
+        }
+      }
+
+      for (const rule of parsedExport.rules) {
+        const targetRulesDir =
+          rule.scope === "user" ? join(this.userDir, "rules") : join(this.projectDir, "rules");
+        ensureDir(targetRulesDir);
+        const safeFile = sanitizeRuleFilename(rule.name);
+        const rulePath = join(targetRulesDir, safeFile);
+        const frontmatterLines = [
+          "---",
+          `description: ${JSON.stringify(rule.description)}`,
+          `globs: ${JSON.stringify(rule.globs)}`,
+          "---",
+          "",
+          rule.content,
+          "",
+        ];
+        atomicWriteFile(rulePath, frontmatterLines.join("\n"));
+      }
+
+      this.loaded = null;
+      return;
+    }
+
     const projectPath = join(this.projectDir, "project.md");
     ensureDir(this.projectDir);
 
     const timestamp = new Date().toISOString().split("T")[0]!;
     const existing = existsSync(projectPath) ? readFileSync(projectPath, "utf-8") : "";
-    const next = existing
-      ? `${existing}\n\n${content}`
-      : `---\ntype: instruction\nproject: ${this.getProjectName()}\ncreated: ${timestamp}\nupdated: ${timestamp}\n---\n\n${content}`;
+    const next = existing.trim()
+      ? `${existing.trimEnd()}\n\n${normalized}`
+      : `---\ntype: instruction\nproject: ${this.getProjectName()}\ncreated: ${timestamp}\nupdated: ${timestamp}\n---\n\n${normalized}`;
     atomicWriteFile(projectPath, next);
 
     this.loaded = null;
@@ -298,6 +435,12 @@ export class MemoryStore {
     try {
       const raw = readFileSync(filePath, "utf-8");
       if (!raw.trim()) return;
+      let mtimeMs = Date.now();
+      try {
+        mtimeMs = statSync(filePath).mtimeMs;
+      } catch {
+        // fallback to now
+      }
       const lines = raw.replace(/\r\n/g, "\n").split("\n");
       result.totalLines += lines.length;
 
@@ -307,24 +450,31 @@ export class MemoryStore {
           ? frontmatter.type
           : defaultType;
       const sections = splitSections(body);
+      const seenHeadingCounts = new Map<string, number>();
 
       for (const section of sections) {
+        const trimmedContent = section.content.trim();
+        if (!trimmedContent) continue;
+
+        const baseKey = section.heading ?? "root";
+        const count = (seenHeadingCounts.get(baseKey) ?? 0) + 1;
+        seenHeadingCounts.set(baseKey, count);
+        const id = count === 1 ? `${filePath}#${baseKey}` : `${filePath}#${baseKey}#${count}`;
+
         const entry: MemoryEntry = {
-          id: `${filePath}#${section.heading ?? "root"}`,
+          id,
           scope,
           type: entryType,
           source: filePath,
           heading: section.heading,
-          content: section.content.trim(),
+          content: trimmedContent,
           metadata: frontmatter,
-          lastModified: Date.now(),
+          lastModified: mtimeMs,
         };
-        if (entry.content) {
-          if (entry.type === "auto") {
-            result.auto.push(entry);
-          } else {
-            result.instructions.push(entry);
-          }
+        if (entry.type === "auto") {
+          result.auto.push(entry);
+        } else {
+          result.instructions.push(entry);
         }
       }
     } catch (err) {
@@ -339,7 +489,9 @@ export class MemoryStore {
     if (!existsSync(rulesDir)) return;
 
     try {
-      const entries = readdirSync(rulesDir, { withFileTypes: true });
+      const entries = readdirSync(rulesDir, { withFileTypes: true }).sort((a, b) =>
+        a.name.localeCompare(b.name),
+      );
       for (const entry of entries) {
         if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
         const filePath = join(rulesDir, entry.name);
@@ -380,6 +532,267 @@ export class MemoryStore {
 
 // ── Utility functions ───────────────────────────────────────────────────────
 
+function stripBom(input: string): string {
+  return input.startsWith("\uFEFF") ? input.slice(1) : input;
+}
+
+function extractMatchSnippet(content: string, lowerKeyword: string, idx: number): string {
+  const lines = content.split("\n");
+  const matchLine = lines.find((l) => l.toLowerCase().includes(lowerKeyword));
+  if (matchLine !== undefined) {
+    return matchLine.trim();
+  }
+  const start = Math.max(0, idx - 20);
+  const end = Math.min(content.length, idx + lowerKeyword.length + 60);
+  return content.slice(start, end).trim();
+}
+
+function unquoteYamlScalar(value: string): string {
+  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      if (typeof parsed === "string") return parsed;
+    } catch {
+      // Not a single quoted JSON string (e.g., comma-separated quoted items)
+    }
+  }
+  if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) {
+    const inner = value.slice(1, -1);
+    if (!inner.includes("'")) return inner;
+  }
+  return value;
+}
+
+/** Split comma-separated glob items while preserving commas inside `{a,b}` braces and quotes. */
+function splitGlobsList(raw: string): string[] {
+  const items: string[] = [];
+  let current = "";
+  let braceDepth = 0;
+  let quote: '"' | "'" | null = null;
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      }
+      current += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+    } else if (ch === "{") {
+      braceDepth++;
+      current += ch;
+    } else if (ch === "}") {
+      if (braceDepth > 0) braceDepth--;
+      current += ch;
+    } else if (ch === "," && braceDepth === 0) {
+      const trimmed = unquoteYamlScalar(current.trim()).trim();
+      if (trimmed) items.push(trimmed);
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+
+  const tail = unquoteYamlScalar(current.trim()).trim();
+  if (tail) items.push(tail);
+  return items;
+}
+
+interface ParsedExportEntry {
+  scope: "user" | "project";
+  type: "instruction" | "auto";
+  heading: string | null;
+  content: string;
+}
+
+interface ParsedExportRule {
+  name: string;
+  scope: "user" | "project";
+  description: string;
+  globs: string[];
+  content: string;
+}
+
+function updateFenceState(
+  line: string,
+  state: { inFence: boolean; fenceChar: string; fenceLen: number },
+): boolean {
+  if (!state.inFence) {
+    const openMatch = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+    if (openMatch) {
+      const marker = openMatch[1]!;
+      const info = openMatch[2] ?? "";
+      // CommonMark: backtick fence info strings cannot contain backticks (excludes inline ```code```)
+      if (marker[0] === "`" && info.includes("`")) {
+        return false;
+      }
+      state.inFence = true;
+      state.fenceChar = marker[0]!;
+      state.fenceLen = marker.length;
+      return true;
+    }
+    return false;
+  }
+
+  const closeMatch = line.match(/^\s*(`{3,}|~{3,})\s*$/);
+  if (closeMatch) {
+    const marker = closeMatch[1]!;
+    if (marker[0] === state.fenceChar && marker.length >= state.fenceLen) {
+      state.inFence = false;
+      state.fenceChar = "";
+      state.fenceLen = 0;
+      return true;
+    }
+  }
+  return false;
+}
+
+function parseStructuredExport(
+  normalized: string,
+): { entries: ParsedExportEntry[]; rules: ParsedExportRule[] } | null {
+  const trimmedStart = normalized.trimStart();
+  if (!trimmedStart.startsWith("# Helm Memory Export")) {
+    return null;
+  }
+
+  const lines = trimmedStart.split("\n");
+  const firstLine = lines[0]?.trim();
+  if (firstLine !== "# Helm Memory Export") {
+    return null;
+  }
+
+  const entries: ParsedExportEntry[] = [];
+  const rules: ParsedExportRule[] = [];
+  const fence = { inFence: false, fenceChar: "", fenceLen: 0 };
+
+  type ActiveBlock =
+    | {
+        kind: "entry";
+        scope: "user" | "project";
+        type: "instruction" | "auto";
+        noHeading: boolean;
+        lines: string[];
+      }
+    | {
+        kind: "rule";
+        name: string;
+        scope: "user" | "project";
+        description: string;
+        globs: string[];
+        lines: string[];
+      };
+
+  let current: ActiveBlock | null = null;
+  let sawMarker = false;
+
+  const flush = () => {
+    if (!current) return;
+    // Trim leading/trailing empty lines
+    const blockLines = [...current.lines];
+    while (blockLines.length > 0 && blockLines[0]!.trim() === "") blockLines.shift();
+    while (blockLines.length > 0 && blockLines[blockLines.length - 1]!.trim() === "") blockLines.pop();
+
+    if (current.kind === "entry") {
+      let heading: string | null = null;
+      if (!current.noHeading && blockLines.length > 0 && blockLines[0]!.startsWith("### ")) {
+        heading = blockLines.shift()!.slice(4).trim();
+        while (blockLines.length > 0 && blockLines[0]!.trim() === "") blockLines.shift();
+      }
+      const body = blockLines.join("\n").trim();
+      if (body) {
+        entries.push({
+          scope: current.scope,
+          type: current.type,
+          heading,
+          content: body,
+        });
+      }
+    } else {
+      if (blockLines.length > 0 && blockLines[0]!.startsWith("### ")) {
+        blockLines.shift();
+        while (blockLines.length > 0 && blockLines[0]!.trim() === "") blockLines.shift();
+      }
+      rules.push({
+        name: current.name,
+        scope: current.scope,
+        description: current.description,
+        globs: current.globs,
+        content: blockLines.join("\n").trim(),
+      });
+    }
+
+    current = null;
+  };
+
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i]!;
+    const toggledFence = updateFenceState(line, fence);
+    if (toggledFence || fence.inFence) {
+      if (current) current.lines.push(line);
+      continue;
+    }
+
+    const entryMatch = line.match(
+      /^<!--\s*scope:(user|project|session)\s+type:(instruction|auto)(\s+no-heading)?\s*-->$/,
+    );
+    if (entryMatch) {
+      flush();
+      sawMarker = true;
+      current = {
+        kind: "entry",
+        scope: entryMatch[1] === "user" ? "user" : "project",
+        type: entryMatch[2] as "instruction" | "auto",
+        noHeading: Boolean(entryMatch[3]),
+        lines: [],
+      };
+      continue;
+    }
+
+    const ruleMatch = line.match(/^<!--\s*rule:(\{.*\})\s*-->$/);
+    if (ruleMatch) {
+      flush();
+      sawMarker = true;
+      try {
+        const meta = JSON.parse(ruleMatch[1]!) as Record<string, unknown>;
+        current = {
+          kind: "rule",
+          name: typeof meta.name === "string" ? meta.name : "imported-rule.md",
+          scope: meta.scope === "user" ? "user" : "project",
+          description: typeof meta.description === "string" ? meta.description : "",
+          globs: Array.isArray(meta.globs)
+            ? meta.globs.filter((g): g is string => typeof g === "string")
+            : [],
+          lines: [],
+        };
+      } catch {
+        current = null;
+      }
+      continue;
+    }
+
+    if (/^## (?:Instructions|Auto Memory|Rules)\s*$/.test(line)) {
+      flush();
+      continue;
+    }
+
+    if (current) {
+      current.lines.push(line);
+    }
+  }
+
+  flush();
+
+  // Accept either marker-bearing exports OR an empty "# Helm Memory Export" document
+  if (sawMarker || trimmedStart.trim() === "# Helm Memory Export") {
+    return { entries, rules };
+  }
+  return null;
+}
+
 function appendWithFrontmatter(
   existing: string,
   defaultType: "auto" | "instruction",
@@ -387,28 +800,33 @@ function appendWithFrontmatter(
   timestamp: string,
   section: string,
 ): string {
-  const normalized = existing.replace(/\r\n/g, "\n");
+  const normalized = stripBom(existing).replace(/\r\n/g, "\n");
   const fmMatch = normalized.match(/^---[ \t]*\n([\s\S]*?)^---[ \t]*(?:\n|$)([\s\S]*)$/m);
   if (fmMatch && fmMatch.index === 0) {
     let fm = fmMatch[1]!;
     if (/^updated:/m.test(fm)) {
       fm = fm.replace(/^updated:.*$/m, `updated: ${timestamp}`);
+    } else if (fm.trim().length === 0) {
+      fm = `updated: ${timestamp}\n`;
     } else {
       fm = `${fm.trimEnd()}\nupdated: ${timestamp}\n`;
     }
-    return `---\n${fm}---\n${fmMatch[2]!}${section}`;
+    if (!fm.endsWith("\n")) fm += "\n";
+    const body = fmMatch[2]!.trimEnd();
+    return `---\n${fm}---\n${body}${section}`;
   }
   const header = `---\ntype: ${defaultType}\nproject: ${projectName}\ncreated: ${timestamp}\nupdated: ${timestamp}\n---\n`;
-  return header + (normalized || "\n") + section;
+  const trimmedExisting = normalized.trimEnd();
+  return trimmedExisting ? `${header}\n${trimmedExisting}${section}` : `${header}${section.replace(/^\n+/, "\n")}`;
 }
 
-/** Parse YAML frontmatter (supporting CRLF, key:value, and YAML list arrays). */
+/** Parse YAML frontmatter (supporting BOM, CRLF, key:value, quoted scalars, and YAML list arrays). */
 function parseFrontmatter(raw: string): {
   frontmatter: Record<string, string>;
   lists: Record<string, string[]>;
   body: string;
 } {
-  const normalized = raw.replace(/\r\n/g, "\n");
+  const normalized = stripBom(raw).replace(/\r\n/g, "\n");
   const frontmatter: Record<string, string> = {};
   const lists: Record<string, string[]> = {};
 
@@ -426,7 +844,7 @@ function parseFrontmatter(raw: string): {
     if (!trimmed || trimmed.startsWith("#")) continue;
 
     if (currentListKey && /^-\s+/.test(trimmed)) {
-      const item = trimmed.replace(/^-\s+/, "").trim().replace(/^["']|["']$/g, "");
+      const item = unquoteYamlScalar(trimmed.replace(/^-\s+/, "").trim());
       if (item) lists[currentListKey]!.push(item);
       continue;
     }
@@ -440,7 +858,7 @@ function parseFrontmatter(raw: string): {
         lists[key] = [];
         currentListKey = key;
       } else {
-        frontmatter[key] = value;
+        frontmatter[key] = unquoteYamlScalar(value);
       }
     }
   }
@@ -456,21 +874,16 @@ function parseGlobsField(scalar: string | undefined, list: string[] | undefined)
     try {
       const parsed: unknown = JSON.parse(trimmed);
       if (Array.isArray(parsed)) {
-        return parsed.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((s) => s.trim());
+        return parsed
+          .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+          .map((s) => s.trim());
       }
     } catch {
-      // Fallback: strip brackets and split commas
-      return trimmed
-        .slice(1, -1)
-        .split(",")
-        .map((s) => s.trim().replace(/^["']|["']$/g, ""))
-        .filter(Boolean);
+      // Fallback: strip brackets and split commas outside braces/quotes
+      return splitGlobsList(trimmed.slice(1, -1));
     }
   }
-  return trimmed
-    .split(",")
-    .map((g) => g.trim().replace(/^["']|["']$/g, ""))
-    .filter(Boolean);
+  return splitGlobsList(trimmed);
 }
 
 /** Split markdown body into sections by headings, ignoring headings inside fenced code blocks. */
@@ -481,25 +894,16 @@ function splitSections(body: string): Array<{ heading: string | null; content: s
   const lines = body.replace(/\r\n/g, "\n").split("\n");
   let currentHeading: string | null = null;
   let currentLines: string[] = [];
-  let inFence = false;
-  let fenceChar = "";
+  const fence = { inFence: false, fenceChar: "", fenceLen: 0 };
 
   for (const line of lines) {
-    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
-    if (fenceMatch) {
-      const marker = fenceMatch[1]![0]!;
-      if (!inFence) {
-        inFence = true;
-        fenceChar = marker;
-      } else if (marker === fenceChar) {
-        inFence = false;
-        fenceChar = "";
-      }
+    const toggledFence = updateFenceState(line, fence);
+    if (toggledFence || fence.inFence) {
       currentLines.push(line);
       continue;
     }
 
-    const match = !inFence ? line.match(/^(#{1,3})\s+(.+)$/) : null;
+    const match = line.match(/^(#{1,3})\s+(.+)$/);
     if (match) {
       if (currentLines.length > 0 || currentHeading) {
         sections.push({
@@ -529,7 +933,11 @@ function clearRulesDir(rulesDir: string): void {
   try {
     for (const entry of readdirSync(rulesDir, { withFileTypes: true })) {
       if (entry.isFile() && entry.name.endsWith(".md")) {
-        unlinkSync(join(rulesDir, entry.name));
+        try {
+          unlinkSync(join(rulesDir, entry.name));
+        } catch {
+          // Non-fatal per file
+        }
       }
     }
   } catch {

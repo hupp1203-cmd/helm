@@ -18,11 +18,15 @@ export type StreamingEvent =
  * Aggregate statistics collected from streaming events.
  */
 export interface StreamingStats {
-  /** Total text tokens received (character count as proxy). */
+  /** Total text characters received. */
+  textChars: number;
+  /** Total text tokens received (character count as proxy; kept in sync with textChars for backward compatibility). */
   textTokens: number;
   /** Number of tool call deltas received. */
   toolCallDeltas: number;
-  /** Total thinking tokens received (character count as proxy). */
+  /** Total thinking characters received. */
+  thinkingChars: number;
+  /** Total thinking tokens received (character count as proxy; kept in sync with thinkingChars for backward compatibility). */
   thinkingTokens: number;
   /** Number of text_delta events received. */
   textDeltaCount: number;
@@ -46,8 +50,10 @@ export type StreamingEventHandler = (event: StreamingEvent) => void;
 export class StreamingBus {
   private handlers: Set<StreamingEventHandler> = new Set();
   private _stats: StreamingStats = {
+    textChars: 0,
     textTokens: 0,
     toolCallDeltas: 0,
+    thinkingChars: 0,
     thinkingTokens: 0,
     textDeltaCount: 0,
     toolCallDeltaCount: 0,
@@ -92,8 +98,10 @@ export class StreamingBus {
   /** Reset all statistics to zero. */
   resetStats(): void {
     this._stats = {
+      textChars: 0,
       textTokens: 0,
       toolCallDeltas: 0,
+      thinkingChars: 0,
       thinkingTokens: 0,
       textDeltaCount: 0,
       toolCallDeltaCount: 0,
@@ -109,6 +117,7 @@ export class StreamingBus {
   private updateStats(event: StreamingEvent): void {
     switch (event.type) {
       case "text_delta":
+        this._stats.textChars += event.text.length;
         this._stats.textTokens += event.text.length;
         this._stats.textDeltaCount++;
         break;
@@ -117,6 +126,7 @@ export class StreamingBus {
         this._stats.toolCallDeltaCount++;
         break;
       case "thinking_delta":
+        this._stats.thinkingChars += event.text.length;
         this._stats.thinkingTokens += event.text.length;
         this._stats.thinkingDeltaCount++;
         break;

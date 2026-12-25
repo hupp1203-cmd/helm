@@ -106,4 +106,19 @@ describe("ToolRuntime with PermissionRuntime", () => {
     const result = await rt.execute("echo", { text: "hi" });
     expect(result).toBe("echo: hi");
   });
+
+  it("rethrows ABORT_ERR errors for cancellation handling", async () => {
+    const rt = new ToolRuntime();
+    rt.register({
+      name: "abortable",
+      description: "throws Node ABORT_ERR",
+      parameters: {},
+      async execute() {
+        const err = new Error("operation aborted") as NodeJS.ErrnoException;
+        err.code = "ABORT_ERR";
+        throw err;
+      },
+    });
+    await expect(rt.execute("abortable", {})).rejects.toMatchObject({ code: "ABORT_ERR" });
+  });
 });

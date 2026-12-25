@@ -3,11 +3,14 @@ import {
   type Message,
   type Tool,
   type Provider,
+  type PermissionPolicy,
+  type TokenUsageSummary,
   JsonlJournal,
 } from "@helm/core";
 import {
   AgentLoop,
   ToolRuntime,
+  PermissionRuntime,
   ScriptedProvider,
   type ScriptedResponse,
 } from "@helm/runtime";
@@ -22,9 +25,13 @@ export type EvalAssertion =
   | { type: "event:order"; eventTypes: string[] }
   | { type: "tool:called"; toolName: string; args?: Record<string, unknown> }
   | { type: "tool:count"; toolName?: string; min?: number; max?: number; equals?: number }
+  | { type: "tool:sequence"; tools: string[]; exact?: boolean }
+  | { type: "tool:denied"; toolName?: string; count?: number; min?: number; max?: number }
   | { type: "turns:max"; maxTurns: number }
   | { type: "cost:max"; maxUsd: number }
-  | { type: "final:answer"; contains?: string; matches?: string }
+  | { type: "tokens:max"; maxTotal?: number; maxInput?: number; maxOutput?: number }
+  | { type: "no:truncation" }
+  | { type: "final:answer"; contains?: string; matches?: string; regex?: string | RegExp }
   | { type: "error:category"; errorCategory: string }
   | { type: "no:error" };
 
@@ -36,6 +43,19 @@ export interface EvalCase {
   assertions: EvalAssertion[];
   userMessage?: string;
   maxTurns?: number;
+  maxDurationMs?: number;
+  signal?: AbortSignal;
+  permissionPolicy?: PermissionPolicy;
+  permissionRuntime?: PermissionRuntime;
+  resolveUsageMeta?: (
+    usage: TokenUsageSummary,
+  ) => { provider?: string; model?: string; costUsd?: number } | undefined;
+}
+
+export interface EvalSuiteOptions {
+  concurrency?: number;
+  signal?: AbortSignal;
+  stopOnFirstFailure?: boolean;
 }
 
 export interface EvalResult {
@@ -91,12 +111,23 @@ function readJournal(filePath: string): { events: RunEvent[]; parseErrors: strin
   const parseErrors: string[] = [];
   try {
     const content = fs.readFileSync(filePath, "utf-8");
-    const lines = content.split("\n");
+    const lines = content.split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
       const trimmed = lines[i]!.trim();
       if (!trimmed) continue;
       try {
-        events.push(JSON.parse(trimmed) as RunEvent);
+        const parsed: unknown = JSON.parse(trimmed);
+        if (
+          parsed === null ||
+          typeof parsed !== "object" ||
+          Array.isArray(parsed) ||
+          typeof (parsed as Record<string, unknown>).type !== "string" ||
+          ((parsed as Record<string, unknown>).type as string).length === 0
+        ) {
+          parseErrors.push(`Invalid event object at line ${i + 1}`);
+          continue;
+        }
+        events.push(parsed as RunEvent);
       } catch {
         parseErrors.push(`Malformed JSON at line ${i + 1}`);
       }
@@ -145,6 +176,83 @@ function isSubsequence(actual: string[], expected: string[]): boolean {
     }
   }
   return ei === expected.length;
+}
+
+function sumTokens(events: RunEvent[], capturedMessages: Message[]): {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  cachedTokens: number;
+  reasoningTokens: number;
+} {
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cachedTokens = 0;
+  let reasoningTokens = 0;
+  let sawUsageEvent = false;
+
+  for (const e of events) {
+    if (e.type !== "usage:record") continue;
+    sawUsageEvent = true;
+    if (Number.isFinite(e.inputTokens)) inputTokens += e.inputTokens;
+    if (Number.isFinite(e.outputTokens)) outputTokens += e.outputTokens;
+    if (e.cachedTokens !== undefined && Number.isFinite(e.cachedTokens)) {
+      cachedTokens += e.cachedTokens;
+    }
+    if (e.reasoningTokens !== undefined && Number.isFinite(e.reasoningTokens)) {
+      reasoningTokens += e.reasoningTokens;
+    }
+  }
+
+  // Fallback to captured assistant messages when no usage:record events exist
+  if (!sawUsageEvent) {
+    for (const m of capturedMessages) {
+      if (m.role !== "assistant" || !m.usage) continue;
+      if (Number.isFinite(m.usage.inputTokens)) inputTokens += m.usage.inputTokens;
+      if (Number.isFinite(m.usage.outputTokens)) outputTokens += m.usage.outputTokens;
+      if (m.usage.cachedTokens !== undefined && Number.isFinite(m.usage.cachedTokens)) {
+        cachedTokens += m.usage.cachedTokens;
+      }
+      if (m.usage.reasoningTokens !== undefined && Number.isFinite(m.usage.reasoningTokens)) {
+        reasoningTokens += m.usage.reasoningTokens;
+      }
+    }
+  }
+
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens: inputTokens + outputTokens,
+    cachedTokens,
+    reasoningTokens,
+  };
+}
+
+function resolveConcurrency(requested: number | undefined, caseCount: number): number {
+  if (caseCount <= 0) return 0;
+  if (requested === undefined) return 1;
+  if (requested === Infinity) return caseCount;
+  if (typeof requested !== "number" || !Number.isFinite(requested) || requested < 1) {
+    return 1;
+  }
+  return Math.min(caseCount, Math.floor(requested));
+}
+
+function combineSignals(a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  if (typeof AbortSignal.any === "function") {
+    return AbortSignal.any([a, b]);
+  }
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (a.aborted || b.aborted) {
+    controller.abort();
+  } else {
+    a.addEventListener("abort", abort, { once: true });
+    b.addEventListener("abort", abort, { once: true });
+  }
+  return controller.signal;
 }
 
 // ── Assertion evaluation ──────────────────────────────────────────────────
@@ -246,9 +354,72 @@ export function evaluateAssertion(
       };
     }
 
+    case "tool:sequence": {
+      const calledTools = events
+        .filter((e): e is Extract<RunEvent, { type: "tool:call" }> => e.type === "tool:call")
+        .map((e) => e.toolName);
+      const pass = assertion.exact
+        ? calledTools.length === assertion.tools.length &&
+          calledTools.every((t, i) => t === assertion.tools[i])
+        : isSubsequence(calledTools, assertion.tools);
+      return {
+        assertion,
+        pass,
+        actual: calledTools,
+        expected: {
+          tools: assertion.tools,
+          ...(assertion.exact ? { exact: true } : {}),
+        },
+        message: pass
+          ? undefined
+          : `expected tool ${assertion.exact ? "exact sequence" : "sequence"} [${assertion.tools.join(", ")}], got [${calledTools.join(", ")}]`,
+      };
+    }
+
+    case "tool:denied": {
+      const denials = events.filter(
+        (e) =>
+          (e.type === "permission:denied" || e.type === "hook:deny") &&
+          (assertion.toolName === undefined || e.toolName === assertion.toolName),
+      );
+      const count = denials.length;
+      const hasExplicitBound =
+        assertion.count !== undefined ||
+        assertion.min !== undefined ||
+        assertion.max !== undefined;
+      const effectiveMin = hasExplicitBound ? assertion.min : 1;
+
+      const failsCount = assertion.count !== undefined && count !== assertion.count;
+      const failsMin = effectiveMin !== undefined && count < effectiveMin;
+      const failsMax = assertion.max !== undefined && count > assertion.max;
+      const pass = !failsCount && !failsMin && !failsMax;
+      const label = assertion.toolName ? `tool "${assertion.toolName}"` : "any tool";
+      let message: string | undefined;
+      if (failsCount) {
+        message = `expected ${label} denial count === ${assertion.count}, got ${count}`;
+      } else if (failsMin) {
+        message = `expected ${label} denial count >= ${effectiveMin}, got ${count}`;
+      } else if (failsMax) {
+        message = `expected ${label} denial count <= ${assertion.max}, got ${count}`;
+      }
+
+      return {
+        assertion,
+        pass,
+        actual: count,
+        expected: {
+          ...(assertion.toolName !== undefined ? { toolName: assertion.toolName } : {}),
+          ...(assertion.count !== undefined ? { count: assertion.count } : {}),
+          ...(effectiveMin !== undefined ? { min: effectiveMin } : {}),
+          ...(assertion.max !== undefined ? { max: assertion.max } : {}),
+        },
+        message,
+      };
+    }
+
     case "turns:max": {
       const turns = events.filter((e) => e.type === "turn:start").length;
-      const pass = turns <= assertion.maxTurns;
+      const pass = Number.isFinite(assertion.maxTurns) && turns <= assertion.maxTurns;
       return {
         assertion,
         pass,
@@ -261,11 +432,12 @@ export function evaluateAssertion(
     case "cost:max": {
       let totalCost = 0;
       for (const e of events) {
-        if (e.type === "usage:record" && e.costUsd !== undefined) {
+        if (e.type === "usage:record" && e.costUsd !== undefined && Number.isFinite(e.costUsd)) {
           totalCost += e.costUsd;
         }
       }
-      const pass = totalCost <= assertion.maxUsd;
+      const validBound = Number.isFinite(assertion.maxUsd) && assertion.maxUsd >= 0;
+      const pass = validBound && totalCost <= assertion.maxUsd;
       return {
         assertion,
         pass,
@@ -273,7 +445,81 @@ export function evaluateAssertion(
         expected: assertion.maxUsd,
         message: pass
           ? undefined
-          : `expected total cost <= $${assertion.maxUsd.toFixed(6)}, got $${totalCost.toFixed(6)}`,
+          : validBound
+            ? `expected total cost <= $${assertion.maxUsd.toFixed(6)}, got $${totalCost.toFixed(6)}`
+            : `invalid maxUsd bound: ${String(assertion.maxUsd)}`,
+      };
+    }
+
+    case "tokens:max": {
+      const hasBound =
+        assertion.maxTotal !== undefined ||
+        assertion.maxInput !== undefined ||
+        assertion.maxOutput !== undefined;
+      const totals = sumTokens(events, capturedMessages);
+      if (!hasBound) {
+        return {
+          assertion,
+          pass: false,
+          actual: totals,
+          expected: assertion,
+          message: "tokens:max requires at least one of maxTotal, maxInput, or maxOutput",
+        };
+      }
+      const failures: string[] = [];
+      if (assertion.maxInput !== undefined) {
+        if (!Number.isFinite(assertion.maxInput) || totals.inputTokens > assertion.maxInput) {
+          failures.push(`inputTokens ${totals.inputTokens} > ${assertion.maxInput}`);
+        }
+      }
+      if (assertion.maxOutput !== undefined) {
+        if (!Number.isFinite(assertion.maxOutput) || totals.outputTokens > assertion.maxOutput) {
+          failures.push(`outputTokens ${totals.outputTokens} > ${assertion.maxOutput}`);
+        }
+      }
+      if (assertion.maxTotal !== undefined) {
+        if (!Number.isFinite(assertion.maxTotal) || totals.totalTokens > assertion.maxTotal) {
+          failures.push(`totalTokens ${totals.totalTokens} > ${assertion.maxTotal}`);
+        }
+      }
+      const pass = failures.length === 0;
+      return {
+        assertion,
+        pass,
+        actual: totals,
+        expected: {
+          ...(assertion.maxTotal !== undefined ? { maxTotal: assertion.maxTotal } : {}),
+          ...(assertion.maxInput !== undefined ? { maxInput: assertion.maxInput } : {}),
+          ...(assertion.maxOutput !== undefined ? { maxOutput: assertion.maxOutput } : {}),
+        },
+        message: pass ? undefined : `token limit exceeded: ${failures.join(", ")}`,
+      };
+    }
+
+    case "no:truncation": {
+      const reasons: string[] = [];
+      for (const e of events) {
+        if (e.type === "turn:end" && (e.truncated === true || e.finishReason === "length")) {
+          reasons.push(`turn ${e.turnIndex} truncated (finishReason=${e.finishReason ?? "unknown"})`);
+        } else if (e.type === "run:end" && e.truncated === true) {
+          reasons.push(`run ${e.runId} ended truncated`);
+        } else if (e.type === "error" && e.errorCategory === "max_tokens_exceeded") {
+          reasons.push(`error max_tokens_exceeded: ${e.message}`);
+        }
+      }
+      for (let i = 0; i < capturedMessages.length; i++) {
+        const msg = capturedMessages[i]!;
+        if (msg.role === "assistant" && msg.finishReason === "length") {
+          reasons.push(`assistant message #${i} finishReason=length`);
+        }
+      }
+      const pass = reasons.length === 0;
+      return {
+        assertion,
+        pass,
+        actual: reasons,
+        expected: "no truncation",
+        message: pass ? undefined : `unexpected truncation detected: ${reasons.join("; ")}`,
       };
     }
 
@@ -281,21 +527,51 @@ export function evaluateAssertion(
       const lastAssistant = [...capturedMessages]
         .reverse()
         .find((m) => m.role === "assistant");
-      const content = lastAssistant?.content ?? null;
+      let content: string | null = lastAssistant ? lastAssistant.content : null;
+      if (content === null) {
+        const lastAssistantEvent = [...events]
+          .reverse()
+          .find((e): e is Extract<RunEvent, { type: "assistant:text" }> => e.type === "assistant:text");
+        if (lastAssistantEvent) {
+          content = lastAssistantEvent.content;
+        }
+      }
+
+      let compiledRegex: RegExp | null = null;
+      let regexError: string | undefined;
+      if (assertion.regex !== undefined) {
+        if (assertion.regex instanceof RegExp) {
+          compiledRegex = assertion.regex;
+        } else {
+          try {
+            compiledRegex = new RegExp(assertion.regex);
+          } catch (err) {
+            regexError = err instanceof Error ? err.message : String(err);
+          }
+        }
+      }
+
       const failsContains =
         content !== null && assertion.contains !== undefined && !content.includes(assertion.contains);
       const failsMatches =
         content !== null && assertion.matches !== undefined && content !== assertion.matches;
-      const pass = content !== null && !failsContains && !failsMatches;
+      const failsRegex =
+        regexError !== undefined ||
+        (content !== null && compiledRegex !== null && !compiledRegex.test(content));
+      const pass = content !== null && !failsContains && !failsMatches && !failsRegex;
 
       let message: string | undefined;
       if (!pass) {
-        if (content === null) {
+        if (regexError) {
+          message = `invalid regex pattern "${String(assertion.regex)}": ${regexError}`;
+        } else if (content === null) {
           message = "no assistant message captured";
         } else if (failsContains) {
           message = `expected final answer to contain "${assertion.contains}", got "${content}"`;
-        } else {
+        } else if (failsMatches) {
           message = `expected final answer to match "${assertion.matches}", got "${content}"`;
+        } else {
+          message = `expected final answer to match regex /${compiledRegex?.source}/, got "${content}"`;
         }
       }
 
@@ -306,6 +582,9 @@ export function evaluateAssertion(
         expected: {
           ...(assertion.contains !== undefined ? { contains: assertion.contains } : {}),
           ...(assertion.matches !== undefined ? { matches: assertion.matches } : {}),
+          ...(assertion.regex !== undefined
+            ? { regex: assertion.regex instanceof RegExp ? assertion.regex.source : assertion.regex }
+            : {}),
         },
         message,
       };
@@ -371,12 +650,20 @@ export function evaluateAssertion(
 // ── Runner ────────────────────────────────────────────────────────────────
 
 export class EvalRunner {
-  async runCase(evalCase: EvalCase): Promise<EvalCaseResult> {
+  private runSeq = 0;
+
+  async runCase(evalCase: EvalCase, suiteSignal?: AbortSignal): Promise<EvalCaseResult> {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "helm-eval-"));
     const journalPath = path.join(tmpDir, "journal.jsonl");
 
     try {
-      const toolRuntime = new ToolRuntime();
+      const toolRuntime =
+        evalCase.permissionRuntime || evalCase.permissionPolicy
+          ? new ToolRuntime(
+              evalCase.permissionRuntime ?? new PermissionRuntime(),
+              evalCase.permissionPolicy,
+            )
+          : new ToolRuntime();
       if (evalCase.tools) {
         for (const tool of evalCase.tools) {
           toolRuntime.register(tool);
@@ -388,14 +675,21 @@ export class EvalRunner {
 
       const journal = new JsonlJournal(journalPath);
 
-      const runId = `eval-${evalCase.name.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+      const seq = ++this.runSeq;
+      const runId = `eval-${evalCase.name.replace(/[^a-zA-Z0-9_-]/g, "_")}-${seq}`;
       const userMessage = evalCase.userMessage ?? "Run this eval case";
+      const signal = combineSignals(suiteSignal, evalCase.signal);
 
       const agentLoop = new AgentLoop(
         capturingProvider,
         toolRuntime,
         journal,
-        { maxTurns: evalCase.maxTurns ?? 10 },
+        {
+          maxTurns: evalCase.maxTurns ?? 10,
+          ...(evalCase.maxDurationMs !== undefined ? { maxDurationMs: evalCase.maxDurationMs } : {}),
+          ...(signal ? { signal } : {}),
+          ...(evalCase.resolveUsageMeta ? { resolveUsageMeta: evalCase.resolveUsageMeta } : {}),
+        },
       );
 
       try {
@@ -438,23 +732,38 @@ export class EvalRunner {
 
   async runSuite(
     cases: EvalCase[],
-    options: { concurrency?: number } = {},
+    options: EvalSuiteOptions = {},
   ): Promise<EvalSuiteResult> {
-    const requested = options.concurrency ?? 1;
-    const concurrency = Math.max(1, Math.min(cases.length || 1, Number.isInteger(requested) ? requested : 1));
-    const caseResults: EvalCaseResult[] = new Array(cases.length);
+    if (cases.length === 0) {
+      return {
+        cases: [],
+        totalCases: 0,
+        passedCases: 0,
+        failedCases: 0,
+        totalAssertions: 0,
+        passedAssertions: 0,
+        failedAssertions: 0,
+        summary: "Cases: 0/0 passed\nAssertions: 0/0 passed",
+      };
+    }
+
+    const concurrency = resolveConcurrency(options.concurrency, cases.length);
+    const caseResults: Array<EvalCaseResult | undefined> = new Array(cases.length);
+    let stopped = false;
 
     let nextIndex = 0;
     const worker = async (): Promise<void> => {
       while (true) {
+        if (stopped || options.signal?.aborted) return;
         const idx = nextIndex++;
         if (idx >= cases.length) return;
         const evalCase = cases[idx]!;
+        let result: EvalCaseResult;
         try {
-          caseResults[idx] = await this.runCase(evalCase);
+          result = await this.runCase(evalCase, options.signal);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
-          caseResults[idx] = {
+          result = {
             caseName: evalCase.name,
             pass: false,
             results: [
@@ -468,27 +777,34 @@ export class EvalRunner {
             ],
           };
         }
+        caseResults[idx] = result;
+        if (!result.pass && options.stopOnFirstFailure) {
+          stopped = true;
+        }
       }
     };
 
     const workers = Array.from({ length: concurrency }, () => worker());
     await Promise.all(workers);
 
-    const passedCases = caseResults.filter((c) => c.pass).length;
-    const failedCases = caseResults.filter((c) => !c.pass).length;
-    const totalAssertions = caseResults.reduce(
+    const completedCases = caseResults.filter(
+      (c): c is EvalCaseResult => c !== undefined,
+    );
+    const passedCases = completedCases.filter((c) => c.pass).length;
+    const failedCases = completedCases.filter((c) => !c.pass).length;
+    const totalAssertions = completedCases.reduce(
       (sum, c) => sum + c.results.length,
       0,
     );
-    const passedAssertions = caseResults.reduce(
+    const passedAssertions = completedCases.reduce(
       (sum, c) => sum + c.results.filter((r) => r.pass).length,
       0,
     );
     const failedAssertions = totalAssertions - passedAssertions;
 
     const lines: string[] = [];
-    lines.push(`Cases: ${passedCases}/${caseResults.length} passed`);
-    for (const cr of caseResults) {
+    lines.push(`Cases: ${passedCases}/${completedCases.length} passed`);
+    for (const cr of completedCases) {
       const status = cr.pass ? "PASS" : "FAIL";
       lines.push(`  ${status}  ${cr.caseName}`);
       for (const r of cr.results) {
@@ -500,8 +816,8 @@ export class EvalRunner {
     lines.push(`Assertions: ${passedAssertions}/${totalAssertions} passed`);
 
     return {
-      cases: caseResults,
-      totalCases: caseResults.length,
+      cases: completedCases,
+      totalCases: completedCases.length,
       passedCases,
       failedCases,
       totalAssertions,

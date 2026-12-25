@@ -64,7 +64,7 @@ import {
   setActiveTheme,
   type ThemePreset,
 } from "./theme.js";
-import { InputFrame } from "./input-frame.js";
+import { InputFrame, displayWidth } from "./input-frame.js";
 import { renderStatusBar } from "./status-bar.js";
 import { sanitize, isBinary, collapseOutput } from "./sanitize.js";
 import { TurnStateMachine } from "./state-machine.js";
@@ -73,6 +73,7 @@ import {
   renderToolCard,
   renderErrorCard,
   renderSystemNotice,
+  formatToolSummary,
   pickVerb,
 } from "./transcript.js";
 import { loadKeybindings, matchesBinding } from "./keybindings.js";
@@ -86,7 +87,15 @@ const execFileAsync = promisify(execFile);
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
-export type ReplProviderKind = "scripted" | "deepseek" | "openai" | "openrouter" | "ollama" | "groq";
+export type ReplProviderKind =
+  | "scripted"
+  | "deepseek"
+  | "openai"
+  | "openrouter"
+  | "ollama"
+  | "groq"
+  | "cloudbase"
+  | "custom";
 
 export interface McpServerFlag {
   name: string;
@@ -107,8 +116,24 @@ export interface ReplConfig {
   providerKind?: ReplProviderKind;
   /** Explicit model identifier for pricing/telemetry. */
   model?: string;
+  /** Raw model identifier before context-window annotation normalization (e.g. hy4-flash[1m]). */
+  rawModel?: string;
+  /** Context window size hint parsed from model annotation (e.g. [1m] → 1_000_000). */
+  contextWindowHint?: number;
+  /** Effective base URL for display in /config (never contains secrets). */
+  baseUrl?: string;
+  /** Configured max output tokens per response (--max-tokens). */
+  maxTokens?: number;
+  /** Read current maxTokens from underlying provider. */
+  getMaxTokens?: () => number | undefined;
+  /** Live-update maxTokens on primary (and fallback) providers. */
+  onSetMaxTokens?: (maxTokens: number) => void;
   /** Callback to switch model on the underlying primary provider (even when wrapped in FallbackProvider). */
   onSwitchModel?: (model: string) => void;
+  /** Token budget enforcement mode (--budget-mode; default "context-window"). */
+  budgetMode?: "context-window" | "cumulative";
+  /** Stream live reasoning/thinking deltas (--show-thinking). */
+  showThinking?: boolean;
   toolsPath?: string;
   permsPath?: string;
   workspaceRoot?: string;
@@ -218,6 +243,9 @@ const SPIN_VERBS = [
 
 const EXTRA_DIRECT_COMMANDS: Array<{ name: string; description: string }> = [
   { name: "/model", description: "Show or live-switch the active model (/model [name])" },
+  { name: "/config", description: "Show active session configuration (redacts secrets)" },
+  { name: "/max-tokens", description: "Show or live-update max output tokens (/max-tokens [n])" },
+  { name: "/thinking", description: "Show or toggle live reasoning preview (/thinking [on|off])" },
   { name: "/context", description: "Show token budget breakdown and usage bar" },
   { name: "/diff", description: "Show colorized git diff for workspace or a file (/diff [file])" },
   { name: "/tasks", description: "Show current session task checklist" },
@@ -310,38 +338,6 @@ function helmVersion(): string {
   return "0.0.0";
 }
 
-function summarizeToolOutput(cleaned: string): string {
-  try {
-    const parsed = JSON.parse(cleaned) as Record<string, unknown>;
-    if (typeof parsed.editsApplied === "number") {
-      return `${parsed.path ?? ""} (${parsed.editsApplied} edits)`;
-    }
-    if (parsed.deleted === true) {
-      return `deleted ${parsed.path ?? ""}`;
-    }
-    if (typeof parsed.replaced === "boolean") {
-      return String(parsed.path ?? "");
-    }
-    if (typeof parsed.bytesWritten === "number") {
-      return `${parsed.path ?? ""} (${parsed.bytesWritten} bytes)`;
-    }
-    if (typeof parsed.content === "string") {
-      const firstContent = parsed.content.split("\n")[0]?.trim() ?? "";
-      return firstContent.length > 80 ? firstContent.slice(0, 79) + "…" : firstContent;
-    }
-    if (Array.isArray(parsed.entries)) {
-      return `${parsed.entries.length} entries`;
-    }
-    if (Array.isArray(parsed.matches)) {
-      return `${parsed.matches.length} matches`;
-    }
-  } catch {
-    // Fall through to plain-text summary
-  }
-  const firstLine = cleaned.split("\n")[0]?.trim() ?? "";
-  return firstLine.length > 80 ? firstLine.slice(0, 79) + "…" : firstLine;
-}
-
 function formatRiskLabel(level?: RiskLevel): string {
   if (level === undefined) return "MEDIUM";
   return String(level);
@@ -417,17 +413,48 @@ class Spinner {
   private frame = 0;
   private drawn = false;
   private startMs = 0;
-  constructor(private readonly verb: string) {}
+  private label: string;
+  private detail = "";
+
+  constructor(verb: string) {
+    this.label = `${verb}…`;
+  }
+
+  get running(): boolean {
+    return this.timer !== null || this.drawn;
+  }
 
   start(): void {
-    if (!process.stdout.isTTY) return;
-    this.startMs = Date.now();
+    if (!process.stdout.isTTY || this.timer !== null) return;
+    if (this.startMs === 0) this.startMs = Date.now();
     this.render();
     this.timer = setInterval(() => {
       this.frame = (this.frame + 1) % SPIN_FRAMES.length;
       this.redraw();
     }, 120);
     this.timer.unref?.();
+  }
+
+  restart(verb?: string): void {
+    if (verb) this.label = `${verb}…`;
+    this.detail = "";
+    if (!this.running) {
+      this.start();
+    } else if (this.drawn && process.stdout.isTTY) {
+      this.redraw();
+    }
+  }
+
+  setLabel(label: string): void {
+    if (this.label === label) return;
+    this.label = label;
+    if (this.drawn && process.stdout.isTTY) {
+      this.redraw();
+    }
+  }
+
+  setDetail(detail: string): void {
+    this.detail = detail;
   }
 
   private elapsed(): string {
@@ -437,9 +464,12 @@ class Spinner {
 
   private render(): void {
     const elapsed = this.elapsed();
-    const suffix = elapsed ? theme.dim(` (${elapsed})`) : "";
+    const metaParts: string[] = [];
+    if (this.detail) metaParts.push(this.detail);
+    if (elapsed) metaParts.push(elapsed);
+    const suffix = metaParts.length > 0 ? theme.dim(` (${metaParts.join(", ")})`) : "";
     const glyph = SPIN_FRAMES[this.frame] ?? "✶";
-    process.stdout.write(theme.accent(`${glyph} ${this.verb}…`) + suffix + "\n");
+    process.stdout.write(theme.accent(`${glyph} ${this.label}`) + suffix + "\n");
     this.drawn = true;
   }
 
@@ -483,11 +513,12 @@ interface StatusState {
   currentTool: string | null;
   bgTasks: number;
   turnStart: number;
+  thinkingChars: number;
 }
 
 const statusState: StatusState = {
   model: "", mode: "interactive", contextPct: 0,
-  cost: null, durationMs: 0, currentTool: null, bgTasks: 0, turnStart: 0,
+  cost: null, durationMs: 0, currentTool: null, bgTasks: 0, turnStart: 0, thinkingChars: 0,
 };
 let statusTimer: ReturnType<typeof setInterval> | null = null;
 let statusPaused = false;
@@ -543,6 +574,7 @@ export async function startRepl(config: ReplConfig): Promise<void> {
     currentTool: null,
     bgTasks: 0,
     turnStart: 0,
+    thinkingChars: 0,
   });
 
   if (config.themePreset) {
@@ -556,6 +588,10 @@ export async function startRepl(config: ReplConfig): Promise<void> {
   const providerKind: ReplProviderKind =
     config.providerKind ?? (config.providerName.includes("deepseek") ? "deepseek" : "scripted");
   let modelName = config.model ?? config.providerName;
+  let rawModelName = config.rawModel ?? modelName;
+  let activeMaxTokens: number | undefined = config.getMaxTokens?.() ?? config.maxTokens;
+  let showThinking = config.showThinking ?? false;
+  const budgetMode: "context-window" | "cumulative" = config.budgetMode ?? "context-window";
   const sessionStore = new SessionStore(config.sessionsDir);
   let activeSessionId = runId;
   let activeSessionCreatedAt = new Date().toISOString();
@@ -789,7 +825,7 @@ export async function startRepl(config: ReplConfig): Promise<void> {
     telemetry.startSession(runId, modelName, providerKind);
 
     const usageTracker = new UsageTracker(providerKind, modelName, {
-      enabled: !config.noBudget,
+      enabled: true,
       budgetConfig: {
         session_limit: config.budgetSession,
         daily_limit: config.budgetDaily,
@@ -835,6 +871,23 @@ export async function startRepl(config: ReplConfig): Promise<void> {
         session: usageTracker.formatSessionStatus(),
         daily: usageTracker.formatDailyStatus(),
       }),
+      getTokenUsage: () => {
+        const t = usageTracker.getSessionTokens();
+        if (
+          t.input_tokens === 0 &&
+          t.output_tokens === 0 &&
+          t.cached_tokens === 0 &&
+          t.reasoning_tokens === 0
+        ) {
+          return undefined;
+        }
+        return {
+          inputTokens: t.input_tokens,
+          outputTokens: t.output_tokens,
+          cachedTokens: t.cached_tokens,
+          reasoningTokens: t.reasoning_tokens,
+        };
+      },
       getMemoryStore: () => memoryStore,
       clearMessages: () => {
         const count = messageHistory.length;
@@ -842,8 +895,12 @@ export async function startRepl(config: ReplConfig): Promise<void> {
         turnCount = 0;
         activeSessionId = `repl-${Date.now()}`;
         activeSessionCreatedAt = new Date().toISOString();
+        tokenBudget.reset();
+        taskStore.replace([]);
+        seenRuleSources.clear();
+        lastCollapsedToolOutput = null;
         statusState.contextPct = 0;
-        return count - (SYSTEM_MESSAGE ? 1 : 0);
+        return Math.max(0, count - (SYSTEM_MESSAGE ? 1 : 0));
       },
       close: () => { replClosing = true; },
       registry: skillRegistry,
@@ -918,7 +975,11 @@ export async function startRepl(config: ReplConfig): Promise<void> {
     const SYSTEM_MESSAGE: MessageRecord | null =
       builtPrompt.content ? { role: "system", content: builtPrompt.content } : null;
 
-    if (config.compaction) {
+    const rebuildCompaction = (): void => {
+      if (!config.compaction) {
+        compaction = undefined;
+        return;
+      }
       compaction = new Compaction({
         strategy: config.compaction,
         provider: config.provider,
@@ -926,7 +987,7 @@ export async function startRepl(config: ReplConfig): Promise<void> {
         keepRecentTurns: config.compactionKeepTurns,
         systemPrompt: SYSTEM_MESSAGE?.content ?? null,
       });
-    }
+    };
 
     // Load memory and inject into system prompt
     if (memoryStore && SYSTEM_MESSAGE) {
@@ -989,13 +1050,22 @@ export async function startRepl(config: ReplConfig): Promise<void> {
     };
 
     if (config.resumeSessionId || config.continueSession) {
-      const loaded = config.resumeSessionId
-        ? sessionStore.load(config.resumeSessionId)
-        : sessionStore.latest(workspaceRoot);
+      let loaded: SavedSession | null = null;
+      try {
+        loaded = config.resumeSessionId
+          ? sessionStore.load(config.resumeSessionId)
+          : sessionStore.latest(workspaceRoot);
+      } catch (err) {
+        emit(renderErrorCard(`Failed to resume session: ${err instanceof Error ? err.message : String(err)}`, theme));
+      }
       if (loaded) {
         activeSessionId = loaded.id;
         activeSessionCreatedAt = loaded.createdAt;
         turnCount = loaded.turnCount;
+        tokenBudget.reset();
+        taskStore.replace([]);
+        seenRuleSources.clear();
+        lastCollapsedToolOutput = null;
         if (loaded.messages.length > 0) {
           messageHistory =
             SYSTEM_MESSAGE && loaded.messages[0]?.role !== "system"
@@ -1011,12 +1081,75 @@ export async function startRepl(config: ReplConfig): Promise<void> {
     // ── Streaming integration ─────────────────────────────────────────────
     const streamingBus = config.streamingBus;
     let streamedTextThisTurn = false;
+    let streamedTextEndedWithNewline = true;
+    let streamingThinkingActive = false;
+    let thinkingCharsThisInnerTurn = 0;
+    let lastInnerTurnRestarted = 0;
+
+    const resetInnerTurnStreamState = (): void => {
+      streamedTextThisTurn = false;
+      streamedTextEndedWithNewline = true;
+      streamingThinkingActive = false;
+      thinkingCharsThisInnerTurn = 0;
+      statusState.thinkingChars = 0;
+    };
+
+    const flushStreamLineBreak = (): void => {
+      if (streamingThinkingActive) {
+        process.stdout.write("\n");
+        streamingThinkingActive = false;
+      } else if (streamedTextThisTurn && !streamedTextEndedWithNewline) {
+        process.stdout.write("\n");
+        streamedTextEndedWithNewline = true;
+      }
+    };
+
+    const handleInnerTurnStart = (innerIdx: number): void => {
+      if (innerIdx <= 0 || innerIdx <= lastInnerTurnRestarted) return;
+      lastInnerTurnRestarted = innerIdx;
+      flushStreamLineBreak();
+      resetInnerTurnStreamState();
+      if (activeSpinner) {
+        const nextVerb = SPIN_VERBS[(turnCount + innerIdx) % SPIN_VERBS.length]!;
+        activeSpinner.restart(nextVerb);
+      }
+    };
+
     const unsubscribeStreaming = streamingBus?.on((event) => {
-      if (event.type === "thinking_delta") {
-        activeSpinner?.stop();
+      if (activeTurnController?.signal.aborted) return;
+      if (event.type === "turn_start") {
+        if (event.turnIndex > 0) {
+          handleInnerTurnStart(event.turnIndex);
+        } else {
+          flushStreamLineBreak();
+          resetInnerTurnStreamState();
+        }
+      } else if (event.type === "thinking_delta") {
+        thinkingCharsThisInnerTurn += event.text.length;
+        statusState.thinkingChars = thinkingCharsThisInnerTurn;
+        if (showThinking) {
+          activeSpinner?.stop();
+          if (!streamingThinkingActive) {
+            if (streamedTextThisTurn && !streamedTextEndedWithNewline) {
+              process.stdout.write("\n");
+              streamedTextEndedWithNewline = true;
+            }
+            process.stdout.write(theme.dim("💭 "));
+            streamingThinkingActive = true;
+          }
+          process.stdout.write(theme.dim(event.text));
+        } else {
+          activeSpinner?.setDetail(`${thinkingCharsThisInnerTurn} chars`);
+          activeSpinner?.setLabel("Thinking…");
+        }
       } else if (event.type === "text_delta") {
         activeSpinner?.stop();
+        if (streamingThinkingActive) {
+          process.stdout.write("\n" + theme.dim("──") + "\n");
+          streamingThinkingActive = false;
+        }
         streamedTextThisTurn = true;
+        streamedTextEndedWithNewline = event.text.endsWith("\n");
         process.stdout.write(event.text);
       }
     });
@@ -1069,16 +1202,24 @@ export async function startRepl(config: ReplConfig): Promise<void> {
     journal.append = async function(event) {
       const e = event as Record<string, unknown>;
       switch (e.type) {
+        case "turn:start": {
+          const innerIdx = typeof e.turnIndex === "number" ? e.turnIndex : 0;
+          handleInnerTurnStart(innerIdx);
+          break;
+        }
         case "assistant:text": {
           if (streamedTextThisTurn) break;
+          flushStreamLineBreak();
           const text = String(e.content ?? "").trim();
           if (text) emit(theme.bold("● ") + text);
           break;
         }
         case "tool:call": {
+          flushStreamLineBreak();
           const toolName = String(e.toolName ?? "");
           const args = (e.args as Record<string, unknown>) ?? {};
-          const callKey = `${String(e.runId ?? "")}_${toolName}`;
+          const rawId = typeof e.toolCallId === "string" && e.toolCallId ? e.toolCallId : "";
+          const callKey = rawId || `${String(e.runId ?? "")}_${toolName}_${pendingCalls.size}`;
           pendingCalls.set(callKey, { name: toolName, args, startMs: Date.now() });
           statusState.currentTool = toolName;
           paintStatusBar();
@@ -1086,15 +1227,25 @@ export async function startRepl(config: ReplConfig): Promise<void> {
         }
         case "tool:result": {
           const toolName = String(e.toolName ?? "");
-          const callKey = `${String(e.runId ?? "")}_${toolName}`;
-          const pending = pendingCalls.get(callKey);
-          pendingCalls.delete(callKey);
+          const rawId = typeof e.toolCallId === "string" && e.toolCallId ? e.toolCallId : "";
+          let matchedKey = rawId && pendingCalls.has(rawId) ? rawId : "";
+          if (!matchedKey) {
+            const fallbackPrefix = `${String(e.runId ?? "")}_${toolName}`;
+            for (const [k, v] of pendingCalls) {
+              if (k === fallbackPrefix || k.startsWith(`${fallbackPrefix}_`) || v.name === toolName) {
+                matchedKey = k;
+                break;
+              }
+            }
+          }
+          const pending = matchedKey ? pendingCalls.get(matchedKey) : undefined;
+          if (matchedKey) pendingCalls.delete(matchedKey);
 
           const raw = String(e.output ?? "");
           const success = !raw.startsWith("Error:");
           const collapseRes = isBinary(Buffer.from(raw)) ? { text: "[Binary output]", collapsed: false } : collapseOutput(raw);
           const cleaned = sanitize(collapseRes.text);
-          const summary = summarizeToolOutput(cleaned);
+          const summary = formatToolSummary(toolName, cleaned);
           const durationMs = pending ? Date.now() - pending.startMs : 0;
 
           emit(renderToolCard({
@@ -1107,7 +1258,12 @@ export async function startRepl(config: ReplConfig): Promise<void> {
           if (collapseRes.collapsed) {
             emit(theme.dim("  (output collapsed — run /expand to view full output)"));
           }
-          statusState.currentTool = null;
+          if (pendingCalls.size === 0) {
+            statusState.currentTool = null;
+          } else {
+            const nextPending = pendingCalls.values().next().value;
+            statusState.currentTool = nextPending?.name ?? null;
+          }
           paintStatusBar();
           break;
         }
@@ -1184,12 +1340,18 @@ export async function startRepl(config: ReplConfig): Promise<void> {
         }
         if (sessionResult.systemMessages.length > 0 && SYSTEM_MESSAGE) {
           SYSTEM_MESSAGE.content += "\n\n" + sessionResult.systemMessages.join("\n");
-          messageHistory[0] = { ...SYSTEM_MESSAGE };
+          if (messageHistory[0]?.role === "system") {
+            messageHistory[0] = { ...SYSTEM_MESSAGE };
+          }
         }
       }
     } catch {
       // Non-fatal
     }
+
+    // Build Compaction AFTER memory and session:start hook augmentations so it
+    // preserves the complete, final SYSTEM_MESSAGE.
+    rebuildCompaction();
 
     // ── History ───────────────────────────────────────────────────────────
     const historyLines: string[] = [];
@@ -1209,6 +1371,11 @@ export async function startRepl(config: ReplConfig): Promise<void> {
       escapeCodeTimeout: 50,
     });
     frame = new InputFrame(theme);
+    frame.setLineSource(() => ({
+      promptWidth: displayWidth(rl.getPrompt()),
+      line: rl.line,
+      cursor: rl.cursor,
+    }));
     frame.attach();
     rl.setPrompt(theme.bold(theme.accent("› ")));
 
@@ -1232,6 +1399,7 @@ export async function startRepl(config: ReplConfig): Promise<void> {
           parameters: t.parameters,
         })),
       }).estimatedTokens;
+      tokenBudget.setUsed(estimated);
       statusState.contextPct = Math.min(100, Math.round((estimated / tokenBudget.maxTokens) * 100));
     };
 
@@ -1493,10 +1661,12 @@ export async function startRepl(config: ReplConfig): Promise<void> {
         return;
       }
       if (activeTurnController) {
-        activeSpinner?.stop();
-        console.log("\n" + theme.dim("Interrupted."));
-        if (sm.canSend("cancelling")) sm.send("cancelling");
-        activeTurnController.abort();
+        if (!activeTurnController.signal.aborted) {
+          activeSpinner?.stop();
+          console.log("\n" + theme.dim("Interrupted."));
+          if (sm.canSend("cancelling")) sm.send("cancelling");
+          activeTurnController.abort();
+        }
         return;
       }
       if (rl.line.length > 0) {
@@ -1741,18 +1911,89 @@ export async function startRepl(config: ReplConfig): Promise<void> {
           case "/model": {
             const nextModel = parts.slice(1).join(" ").trim();
             if (!nextModel) {
-              console.log(theme.dim(`Provider: ${providerKind}, Model: ${modelName}`));
+              const rawSuffix = rawModelName && rawModelName !== modelName ? ` (raw: ${rawModelName})` : "";
+              console.log(theme.dim(`Provider: ${providerKind}, Model: ${modelName}${rawSuffix}`));
             } else {
               if (config.onSwitchModel) {
                 config.onSwitchModel(nextModel);
               } else {
                 (config.provider as { setModel?: (m: string) => void }).setModel?.(nextModel);
               }
-              modelName = nextModel;
+              rawModelName = nextModel;
+              const resolvedModel = (config.provider as { getModel?: () => string }).getModel?.();
+              modelName = resolvedModel ?? nextModel;
               usageTracker.setModel(nextModel);
-              statusState.model = nextModel;
+              statusState.model = modelName;
               paintStatusBar();
               console.log(theme.dim(`Model switched to: ${nextModel}`));
+            }
+            hr(); reprompt(); return;
+          }
+
+          case "/config": {
+            const effectiveMaxTokens = config.getMaxTokens?.() ?? activeMaxTokens;
+            const modelDisplay = rawModelName && rawModelName !== modelName
+              ? `${modelName} (raw: ${rawModelName})`
+              : modelName;
+            const riskSuffix = permissionPolicy?.riskThreshold
+              ? ` (threshold: ${formatRiskLabel(permissionPolicy.riskThreshold)})`
+              : "";
+            console.log(theme.bold("Session Configuration"));
+            console.log(theme.dim(`  Provider:       ${providerKind} (${config.providerName})`));
+            console.log(theme.dim(`  Base URL:       ${config.baseUrl ?? "(preset default)"}`));
+            console.log(theme.dim(`  Model:          ${modelDisplay}`));
+            console.log(theme.dim(`  Max Tokens:     ${effectiveMaxTokens ?? "(provider default)"}`));
+            console.log(theme.dim(`  Token Budget:   ${tokenBudget.maxTokens} (${budgetMode})`));
+            console.log(theme.dim(`  Compaction:     ${config.compaction ? `${config.compaction} (keep ${config.compactionKeepTurns})` : "disabled"}`));
+            console.log(theme.dim(`  Mode:           ${statusState.mode}${riskSuffix}`));
+            console.log(theme.dim(`  Thinking:       ${showThinking ? "on" : "off"}`));
+            console.log(theme.dim(`  Retries:        ${config.retries ?? 2}`));
+            console.log(theme.dim(`  Parallel Tools: ${!config.noParallelTools ? "on" : "off"}`));
+            console.log(theme.dim(`  Workspace:      ${workspaceRoot}`));
+            if (config.configPath) {
+              console.log(theme.dim(`  Settings File:  ${config.configPath}`));
+            }
+            hr(); reprompt(); return;
+          }
+
+          case "/max-tokens": {
+            const rawVal = parts[1]?.trim();
+            if (!rawVal) {
+              const current = config.getMaxTokens?.() ?? activeMaxTokens;
+              console.log(theme.dim(`Max output tokens: ${current ?? "(provider default)"}`));
+            } else {
+              const v = Number(rawVal);
+              if (!Number.isInteger(v) || v <= 0) {
+                console.log("Usage: /max-tokens <positive-integer>");
+              } else {
+                try {
+                  if (config.onSetMaxTokens) {
+                    config.onSetMaxTokens(v);
+                  } else {
+                    (config.provider as { setMaxTokens?: (n: number) => void }).setMaxTokens?.(v);
+                  }
+                  activeMaxTokens = v;
+                  console.log(theme.dim(`Max output tokens set to: ${v}`));
+                } catch (err) {
+                  emit(renderErrorCard(`Failed to set max tokens: ${err instanceof Error ? err.message : String(err)}`, theme));
+                }
+              }
+            }
+            hr(); reprompt(); return;
+          }
+
+          case "/thinking": {
+            const arg = parts[1]?.trim().toLowerCase();
+            if (!arg) {
+              console.log(theme.dim(`Thinking preview: ${showThinking ? "on" : "off"}`));
+            } else if (arg === "on" || arg === "true" || arg === "1") {
+              showThinking = true;
+              console.log(theme.dim("Thinking preview: on"));
+            } else if (arg === "off" || arg === "false" || arg === "0") {
+              showThinking = false;
+              console.log(theme.dim("Thinking preview: off"));
+            } else {
+              console.log("Usage: /thinking [on|off]");
             }
             hr(); reprompt(); return;
           }
@@ -1847,13 +2088,24 @@ export async function startRepl(config: ReplConfig): Promise<void> {
             if (!targetId) {
               console.log("Usage: /resume <session-id>");
             } else {
-              const loaded = sessionStore.load(targetId);
-              if (!loaded) {
+              let loaded: SavedSession | null = null;
+              let loadFailed = false;
+              try {
+                loaded = sessionStore.load(targetId);
+              } catch (err) {
+                loadFailed = true;
+                emit(renderErrorCard(`Resume failed: ${err instanceof Error ? err.message : String(err)}`, theme));
+              }
+              if (!loadFailed && !loaded) {
                 console.log(theme.dim(`Session "${targetId}" not found.`));
-              } else {
+              } else if (loaded) {
                 activeSessionId = loaded.id;
                 activeSessionCreatedAt = loaded.createdAt;
                 turnCount = loaded.turnCount;
+                tokenBudget.reset();
+                taskStore.replace([]);
+                seenRuleSources.clear();
+                lastCollapsedToolOutput = null;
                 messageHistory = loaded.messages.length > 0
                   ? (SYSTEM_MESSAGE && loaded.messages[0]?.role !== "system"
                       ? [{ ...SYSTEM_MESSAGE }, ...loaded.messages]
@@ -2183,9 +2435,9 @@ export async function startRepl(config: ReplConfig): Promise<void> {
         });
       }
 
-      streamedTextThisTurn = false;
+      lastInnerTurnRestarted = 0;
+      resetInnerTurnStreamState();
       streamingBus?.resetStats();
-      streamingBus?.emit({ type: "turn_start", turnIndex: turnCount });
 
       const turnController = new AbortController();
       activeTurnController = turnController;
@@ -2211,49 +2463,41 @@ export async function startRepl(config: ReplConfig): Promise<void> {
             maxTurns: config.maxTurns ?? 10,
             signal: turnController.signal,
             tokenBudget,
+            budgetMode,
+            maxCompactionsPerRun: 5,
             contextBuilder,
             compaction,
             hookRuntime,
             streamingBus,
             parallelReadOnlyTools: !config.noParallelTools,
             ...(retryPolicy ? { retryPolicy } : {}),
-            onProviderResponse: ({ turnIndex, message, durationMs }) => {
+            resolveUsageMeta: (usage) => {
+              const deltaCost = usageTracker.recordTokens({
+                input_tokens: usage.inputTokens,
+                cached_tokens: usage.cachedTokens ?? 0,
+                output_tokens: usage.outputTokens,
+                reasoning_tokens: usage.reasoningTokens ?? 0,
+              });
+              statusState.cost = usageTracker.getSessionCost().total_cost;
+              return {
+                provider: providerKind,
+                model: modelName,
+                costUsd: deltaCost.total_cost,
+              };
+            },
+            onProviderResponse: ({ message, durationMs }) => {
               const usage = message.role === "assistant" ? message.usage : undefined;
               telemetry.recordApiRequest(durationMs, usage?.inputTokens, usage?.outputTokens, modelName);
-              if (usage) {
-                usageTracker.recordTokens({
-                  input_tokens: usage.inputTokens,
-                  cached_tokens: usage.cachedTokens ?? 0,
-                  output_tokens: usage.outputTokens,
-                  reasoning_tokens: usage.reasoningTokens ?? 0,
-                });
-                const costUsd = usageTracker.getSessionCost().total_cost;
-                statusState.cost = costUsd;
-                void journal.append({
-                  type: "usage:record",
-                  runId,
-                  turnIndex,
-                  provider: providerKind,
-                  model: modelName,
-                  inputTokens: usage.inputTokens,
-                  outputTokens: usage.outputTokens,
-                  cachedTokens: usage.cachedTokens,
-                  reasoningTokens: usage.reasoningTokens,
-                  costUsd,
-                  timestamp: Date.now(),
-                }).catch(() => {});
-
-                if (!config.noBudget) {
-                  const budgetCheck = usageTracker.checkBudget();
-                  if (!budgetCheck.ok) {
-                    emit(renderErrorCard(`Budget exceeded: ${budgetCheck.message}`, theme));
-                    if (!turnController.signal.aborted) {
-                      if (sm.canSend("cancelling")) sm.send("cancelling");
-                      turnController.abort();
-                    }
-                  } else if (budgetCheck.warning) {
-                    emit(renderSystemNotice(`Budget warning: ${budgetCheck.message}`, theme));
+              if (usage && !config.noBudget) {
+                const budgetCheck = usageTracker.checkBudget();
+                if (!budgetCheck.ok) {
+                  emit(renderErrorCard(`Budget exceeded: ${budgetCheck.message}`, theme));
+                  if (!turnController.signal.aborted) {
+                    if (sm.canSend("cancelling")) sm.send("cancelling");
+                    turnController.abort();
                   }
+                } else if (budgetCheck.warning) {
+                  emit(renderSystemNotice(`Budget warning: ${budgetCheck.message}`, theme));
                 }
               }
             },
@@ -2272,9 +2516,16 @@ export async function startRepl(config: ReplConfig): Promise<void> {
                   toolName === "delete_file") &&
                 rawFilePath
               ) {
-                const resolvedTarget = resolve(workspaceRoot, rawFilePath);
-                const snap = checkpointMgr.snapshotFile(resolvedTarget);
-                if (snap) preEditSnapshots.set(toolCallId, snap);
+                let resolvedTarget: string | null = null;
+                try {
+                  resolvedTarget = workspaceGuard.validate(rawFilePath);
+                } catch {
+                  resolvedTarget = null;
+                }
+                if (resolvedTarget) {
+                  const snap = checkpointMgr.snapshotFile(resolvedTarget);
+                  if (snap) preEditSnapshots.set(toolCallId, snap);
+                }
               }
               if (
                 memoryStore &&
@@ -2350,6 +2601,7 @@ export async function startRepl(config: ReplConfig): Promise<void> {
           const result = await loop.run(`${runId}-t${turnCount}`, promptToSend, messageHistory);
           spinner.stop();
           activeSpinner = null;
+          flushStreamLineBreak();
           if (sm.canSend("completed")) sm.send("completed");
 
           if (result.cancelled) {
@@ -2361,10 +2613,12 @@ export async function startRepl(config: ReplConfig): Promise<void> {
             if (streamedTextThisTurn) {
               const durationMs = Date.now() - statusState.turnStart;
               const stats = streamingBus?.stats;
+              const textChars = stats?.textChars ?? stats?.textTokens ?? 0;
+              const thinkPart = stats && stats.thinkingChars > 0 ? `, ${stats.thinkingChars} thinking chars` : "";
               const statsLine = stats
-                ? theme.dim(`  ↳ ${stats.textTokens} chars, ${stats.toolCallDeltaCount} tool deltas, ${(durationMs / 1000).toFixed(1)}s`)
+                ? theme.dim(`  ↳ ${textChars} chars${thinkPart}, ${stats.toolCallDeltaCount} tool deltas, ${(durationMs / 1000).toFixed(1)}s`)
                 : theme.dim(`  ↳ ${(durationMs / 1000).toFixed(1)}s`);
-              console.log("\n" + statsLine);
+              console.log(statsLine);
             } else {
               const durationMs = Date.now() - statusState.turnStart;
               console.log("\n" + renderAssistantCard(lastMessage.content, durationMs, pickVerb(turnCount - 1), theme));
@@ -2387,20 +2641,46 @@ export async function startRepl(config: ReplConfig): Promise<void> {
             }
           }
 
+          if (result.truncated) {
+            const limitLabel = config.getMaxTokens?.() ?? activeMaxTokens;
+            if (result.exitCode !== 0) {
+              emit(renderSystemNotice(
+                `Hint: output hit max_tokens (${limitLabel ?? "default"}). Raise with /max-tokens <n>.`,
+                theme,
+              ));
+            } else {
+              emit(renderSystemNotice(
+                `Output truncated (finish_reason=length, max_tokens=${limitLabel ?? "default"}). Use /max-tokens <n> to increase.`,
+                theme,
+              ));
+            }
+          }
+
+          if (result.maxTurnsReached) {
+            emit(renderSystemNotice(
+              `Reached max turns (${config.maxTurns ?? 10}). Continue the conversation or raise --max-turns.`,
+              theme,
+            ));
+          }
+
           messageHistory = result.messages;
           updateContextPct();
           saveCurrentSession();
           statusState.durationMs = Date.now() - statusState.turnStart;
           statusState.currentTool = null;
+          statusState.thinkingChars = 0;
           statusState.turnStart = 0;
-          streamingBus?.emit({ type: "turn_end", turnIndex: turnCount });
         } catch (err) {
           spinner.stop();
           activeSpinner = null;
+          flushStreamLineBreak();
           if (sm.canSend("failed")) sm.send("failed");
           emit(renderErrorCard(err instanceof Error ? err.message : String(err), theme));
         } finally {
           activeTurnController = null;
+          pendingCalls.clear();
+          statusState.currentTool = null;
+          statusState.thinkingChars = 0;
           for (const [, spanId] of activeToolSpans) {
             telemetry.traces.endSpan(spanId, "error", "turn ended");
           }
@@ -2419,7 +2699,6 @@ export async function startRepl(config: ReplConfig): Promise<void> {
 
       const queued = sm.dequeue();
       if (queued) {
-        reprompt();
         await processInput(queued);
       } else {
         reprompt();
@@ -2440,7 +2719,7 @@ export async function startRepl(config: ReplConfig): Promise<void> {
         const selected = menuState.entries[menuState.selected];
         deactivateMenu(false, true);
         if (selected && line.trim() === "/") {
-          frame.close();
+          frame.close({ afterNewline: true });
           return processInput(selected.name).catch((err) => {
             console.error(`REPL error: ${(err as Error).message}`);
             if (!replClosing) { hr(); reprompt(); }
@@ -2448,14 +2727,17 @@ export async function startRepl(config: ReplConfig): Promise<void> {
         }
       }
 
-      frame.close();
+      frame.close({ afterNewline: true });
 
       const expanded = pastedBlocks.size > 0 ? expandPastes(line, pastedBlocks) : line;
       pastedBlocks.clear();
 
       if (!expanded.trim()) {
         if (replClosing) return null;
-        if (isTTY) process.stdout.write("\x1b[3A\x1b[0J");
+        if (isTTY) {
+          const eraseRows = 2 + frame.inputRowCount;
+          process.stdout.write(`\x1b[${eraseRows}A\x1b[0J`);
+        }
         reprompt();
         return null;
       }

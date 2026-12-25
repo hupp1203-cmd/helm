@@ -19,7 +19,7 @@ export interface SkillRegistryOptions {
  */
 function normalizeSkillName(name: string): string {
   const trimmed = name.trim();
-  const withoutSlash = trimmed.startsWith("/") ? trimmed.slice(1) : trimmed;
+  const withoutSlash = trimmed.replace(/^\/+/, "");
   return withoutSlash.trim().toLowerCase();
 }
 
@@ -33,14 +33,28 @@ export class SkillRegistry {
     this.runId = options.runId ?? "skill";
   }
 
-  /** Register a skill. Silently skips if name already taken. */
-  register(skill: Skill): void {
+  /**
+   * Register a skill. First registration wins on name conflict.
+   * Returns `true` if registered, or `false` if skipped due to an existing collision.
+   */
+  register(skill: Skill): boolean {
     const key = normalizeSkillName(skill.name);
-    if (!key) {
-      throw new Error("Skill name must not be empty");
+    if (!key || /\s/.test(key)) {
+      throw new Error("Skill name must be non-empty without whitespace");
     }
-    if (this.skills.has(key)) return; // first wins
+    if (typeof skill.handler !== "function") {
+      throw new Error(`Skill "${key}" must provide a handler function`);
+    }
+    if (this.skills.has(key)) return false; // first wins
     this.skills.set(key, { ...skill, name: key });
+    return true;
+  }
+
+  /** Remove a skill by name. Returns `true` if it existed and was removed. */
+  unregister(name: string): boolean {
+    const key = normalizeSkillName(name);
+    if (!key) return false;
+    return this.skills.delete(key);
   }
 
   /** Look up a skill by name (case-insensitive, without leading slash). */
@@ -67,7 +81,8 @@ export class SkillRegistry {
     const key = normalizeSkillName(name);
     const skill = key ? this.skills.get(key) : undefined;
     if (!skill) {
-      return `Unknown skill: /${key || name}. Type /help for available skills.`;
+      const display = key || name.trim().replace(/^\/+/, "");
+      return `Unknown skill: /${display}. Type /help for available skills.`;
     }
 
     // Emit skill:call event

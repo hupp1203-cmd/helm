@@ -10,14 +10,18 @@ export function detectAutoMemoryTriggers(
   const assistantLower = assistantMessage.toLowerCase();
 
   // Correction: user explicitly corrects the agent
+  const hasCasualWrongQuestion =
+    /\b(?:what(?:'s| is) wrong|nothing(?:'s| is)? wrong|if something goes wrong)\b/.test(lower);
+  const hasZhDont = lower.includes("不要") && !lower.includes("不要紧");
+
   if (
     lower.includes("不要这样") ||
-    lower.includes("不要") ||
+    hasZhDont ||
     lower.includes("不对") ||
     lower.includes("错了") ||
     lower.includes("纠正") ||
     /\b(?:that's wrong|you're wrong|wrong approach|correction:|no,\s+actually|don't do that)\b/.test(lower) ||
-    /\bwrong\b/.test(lower)
+    (!hasCasualWrongQuestion && /\bwrong\b/.test(lower))
   ) {
     return "correction";
   }
@@ -58,5 +62,36 @@ export function createAutoMemoryWrite(
   content: string,
   context?: string,
 ): AutoMemoryWrite {
-  return { trigger, content, context };
+  const trimmedContext = context?.trim();
+  return {
+    trigger,
+    content: content.trim(),
+    context: trimmedContext ? trimmedContext : undefined,
+  };
+}
+
+/**
+ * Normalize auto-memory content for deduplication comparisons.
+ * Strips optional trailing "Context: ..." metadata, collapses whitespace, and lowercases.
+ */
+export function normalizeAutoMemoryContent(raw: string): string {
+  const withoutContext = raw
+    .replace(/\r\n/g, "\n")
+    .replace(/\n\nContext:\s*[\s\S]*$/i, "");
+  return withoutContext.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+/** Check whether a candidate auto-memory entry duplicates any existing entry body. */
+export function isDuplicateAutoMemory(
+  existingContents: string[],
+  candidateContent: string,
+): boolean {
+  const target = normalizeAutoMemoryContent(candidateContent);
+  if (!target) return true;
+  for (const existing of existingContents) {
+    if (normalizeAutoMemoryContent(existing) === target) {
+      return true;
+    }
+  }
+  return false;
 }

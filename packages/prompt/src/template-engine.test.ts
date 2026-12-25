@@ -158,22 +158,137 @@ Provider: {{provider_instructions}}
 
   describe("hardening", () => {
     it("does not leak Object.prototype properties", () => {
-      expect(renderTemplate("{{toString}}{{constructor}}", {})).toBe("");
-      expect(renderTemplate("{{#if toString}}bad{{/if}}", {})).toBe("");
+      expect(renderTemplate("{{toString}}{{constructor}}{{__proto__}}{{prototype}}{{hasOwnProperty}}", {})).toBe("");
+      expect(renderTemplate("{{#if toString}}bad{{/if}}{{#if constructor}}bad{{/if}}{{#if __proto__}}bad{{/if}}", {})).toBe("");
     });
 
-    it("supports escaping braces with backslash", () => {
+    it("blocks prototype-pollution keys even when present as own properties", () => {
+      const crafted = JSON.parse('{"__proto__":"pwn","constructor":"pwn","prototype":"pwn","safe":"ok"}') as Record<string, string>;
+      expect(renderTemplate("{{__proto__}}{{constructor}}{{prototype}}{{safe}}", crafted)).toBe("ok");
+      expect(renderTemplate("{{#if __proto__}}bad{{/if}}{{#if constructor}}bad{{/if}}{{#if safe}}good{{/if}}", crafted)).toBe("good");
+    });
+
+    it("ignores inherited properties from custom prototypes", () => {
+      const proto = { secret: "leaked" };
+      const vars = Object.create(proto) as Record<string, string>;
+      vars.visible = "ok";
+      expect(renderTemplate("{{secret}}|{{visible}}", vars)).toBe("|ok");
+    });
+
+    it("prevents second-pass template injection from variable values", () => {
+      expect(
+        renderTemplate("Msg: {{user_input}}", {
+          user_input: "{{secret}} {{#if secret}}LEAKED{{/if}} \\{{escaped}}",
+          secret: "TOP_SECRET",
+        }),
+      ).toBe("Msg: {{secret}} {{#if secret}}LEAKED{{/if}} \\{{escaped}}");
+    });
+
+    it("supports escaping braces with backslash in all positions", () => {
       expect(renderTemplate("literal \\{{not_a_var}} and {{x}}", { x: "ok" })).toBe(
         "literal {{not_a_var}} and ok",
       );
+      // Standalone escaped tag must not be re-parsed as a real variable
+      expect(renderTemplate("\\{{secret}}", { secret: "LEAKED" })).toBe("{{secret}}");
+      // Adjacent real + escaped tags
+      expect(renderTemplate("{{a}}\\{{b}}", { a: "1", b: "2" })).toBe("1{{b}}");
+      expect(renderTemplate("\\{{a}}{{b}}", { a: "1", b: "2" })).toBe("{{a}}2");
+      // Multiple escaped tags spanning the entire string
+      expect(renderTemplate("\\{{a}} text \\{{b}}", { a: "1", b: "2" })).toBe("{{a}} text {{b}}");
+      // Escaped conditional directives
+      expect(renderTemplate("\\{{#if x}}literal\\{{/if}}", { x: "1" })).toBe("{{#if x}}literal{{/if}}");
+      // Even backslashes emit literal backslashes and expand the tag
+      expect(renderTemplate("\\\\{{x}}", { x: "ok" })).toBe("\\ok");
+      // Odd backslashes emit literal backslashes and escape the tag
+      expect(renderTemplate("\\\\\\{{x}}", { x: "ok" })).toBe("\\{{x}}");
+      // Unrelated backslashes remain untouched
+      expect(renderTemplate("C:\\Users\\{{name}}", { name: "alice" })).toBe("C:\\Users{{name}}");
+      expect(renderTemplate("C:\\Users\\\\{{name}}", { name: "alice" })).toBe("C:\\Users\\alice");
+      expect(renderTemplate("path\\to\\file", {})).toBe("path\\to\\file");
     });
 
-    it("renders unclosed brace without eating trailing text", () => {
+    it("does not extract escaped variables, empty tags, or malformed directives", () => {
+      expect(extractVariables("\\{{escaped}} {{real}} {{}} {{#if}}")).toEqual(["real"]);
+    });
+
+    it("renders unclosed brace without eating trailing text or subsequent valid tags", () => {
       expect(renderTemplate("Hello {{name world", { name: "Helm" })).toBe("Hello {{name world");
+      expect(renderTemplate("Use {{ syntax: {{name}}", { name: "Helm" })).toBe("Use {{ syntax: Helm");
+      expect(renderTemplate("{{{name}}}", { name: "Helm" })).toBe("{Helm}");
+      expect(renderTemplate("empty {{}} and {{   }}", { "": "bad" })).toBe("empty {{}} and {{   }}");
     });
 
     it("supports tab/newline in #if directive", () => {
       expect(renderTemplate("{{#if\tshow}}yes{{/if}}", { show: "1" })).toBe("yes");
+      expect(renderTemplate("{{#if\nshow}}yes{{/if}}", { show: "1" })).toBe("yes");
+    });
+
+    it("handles nested and sibling conditionals", () => {
+      const tpl = "{{#if a}}A[{{#if b}}B{{/if}}]{{/if}}|{{#if c}}C{{/if}}";
+      expect(renderTemplate(tpl, { a: "1", b: "1", c: "1" })).toBe("A[B]|C");
+      expect(renderTemplate(tpl, { a: "1", b: "", c: "1" })).toBe("A[]|C");
+      expect(renderTemplate(tpl, { a: "", b: "1", c: "1" })).toBe("|C");
+      expect(renderTemplate(tpl, { a: "false", b: "1", c: "" })).toBe("|");
+    });
+
+    it("treats unclosed #if as literal text without swallowing valid inner blocks", () => {
+      expect(renderTemplate("{{#if outer}}keep {{#if inner}}yes{{/if}}", { inner: "1" })).toBe(
+        "{{#if outer}}keep yes",
+      );
+      expect(renderTemplate("{{#if}}plain{{/if}}", {})).toBe("{{#if}}plain");
+    });
+
+    it("bounds deeply nested conditionals without stack overflow", () => {
+      const depth = 60;
+      const tpl = "{{#if a}}".repeat(depth) + "ok" + "{{/if}}".repeat(depth);
+      const rendered = renderTemplate(tpl, { a: "1" });
+      expect(rendered).toContain("ok");
+      expect(renderTemplate(tpl, { a: "" })).toBe("");
+    });
+
+    it("handles falsy values vs missing/null/undefined in non-strict and strict modes", () => {
+      // Substitution preserves 0, false, and ""
+      expect(
+        renderTemplate("{{n}}|{{b}}|{{e}}|{{u}}|{{nil}}", {
+          n: 0,
+          b: false,
+          e: "",
+          u: undefined,
+          nil: null,
+        }),
+      ).toBe("0|false|||");
+
+      // Conditionals treat undefined, null, "", false, "false", and numeric 0 as falsy; string "0" as truthy
+      expect(renderTemplate("{{#if v}}yes{{/if}}", { v: undefined })).toBe("");
+      expect(renderTemplate("{{#if v}}yes{{/if}}", { v: null })).toBe("");
+      expect(renderTemplate("{{#if v}}yes{{/if}}", { v: "" })).toBe("");
+      expect(renderTemplate("{{#if v}}yes{{/if}}", { v: false })).toBe("");
+      expect(renderTemplate("{{#if v}}yes{{/if}}", { v: "false" })).toBe("");
+      expect(renderTemplate("{{#if v}}yes{{/if}}", { v: 0 })).toBe("");
+      expect(renderTemplate("{{#if v}}yes{{/if}}", { v: "0" })).toBe("yes");
+
+      // Strict mode allows 0, false, and ""
+      expect(
+        renderTemplate("{{n}}|{{b}}|{{e}}", { n: 0, b: false, e: "" }, { strict: true }),
+      ).toBe("0|false|");
+
+      // Strict mode throws on missing, undefined, or null
+      expect(() => renderTemplate("{{missing}}", {}, { strict: true })).toThrow(
+        "Missing template variable: missing",
+      );
+      expect(() => renderTemplate("{{x}}", { x: undefined }, { strict: true })).toThrow(
+        "Missing template variable: x",
+      );
+      expect(() => renderTemplate("{{x}}", { x: null }, { strict: true })).toThrow(
+        "Missing template variable: x",
+      );
+
+      // Strict mode allows optional conditional blocks when condition is absent/falsy
+      expect(renderTemplate("{{#if opt}}{{opt}}{{/if}}", {}, { strict: true })).toBe("");
+      // Strict mode still throws if a truthy branch references a missing variable
+      expect(() =>
+        renderTemplate("{{#if ok}}{{missing}}{{/if}}", { ok: "1" }, { strict: true }),
+      ).toThrow("Missing template variable: missing");
     });
   });
 });

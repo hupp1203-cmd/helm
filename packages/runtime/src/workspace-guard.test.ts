@@ -182,4 +182,29 @@ describe("WorkspaceGuard", () => {
       cleanup();
     }
   });
+
+  it("blocks nested-symlink depth-mismatch dangling escape", () => {
+    setup();
+    try {
+      // Logical path a/b/c/escape has depth 4, while canonical target of a/b/c is sub (depth 1).
+      // sub/escape -> ../../outside.txt escapes workspace even though a/b/c/../../outside.txt looks inside.
+      fs.mkdirSync(path.join(tmpDir, "sub"), { recursive: true });
+      fs.mkdirSync(path.join(tmpDir, "a", "b"), { recursive: true });
+      fs.symlinkSync(path.join(tmpDir, "sub"), path.join(tmpDir, "a", "b", "c"));
+      fs.symlinkSync("../../outside-nonexistent.txt", path.join(tmpDir, "sub", "escape"));
+
+      expect(() => guard.validate("a/b/c/escape")).toThrow("Workspace escape blocked");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("blocks null bytes in path", () => {
+    setup();
+    try {
+      expect(() => guard.validate("safe.txt\0.png")).toThrow("Workspace escape blocked");
+    } finally {
+      cleanup();
+    }
+  });
 });

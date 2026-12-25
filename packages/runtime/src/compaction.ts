@@ -129,7 +129,12 @@ function buildSummaryPrompt(messages: Message[]): string {
     .map((m) => {
       if (m.role === "assistant" && m.toolCalls) {
         const calls = m.toolCalls
-          .map((tc) => `  ${tc.name}(${JSON.stringify(tc.args)})`)
+          .map((tc) => {
+            const rawArgs = JSON.stringify(tc.args);
+            const shortArgs =
+              rawArgs.length > 500 ? rawArgs.slice(0, 500) + "..." : rawArgs;
+            return `  ${tc.name}(${shortArgs})`;
+          })
           .join("\n");
         return `assistant:\n${m.content}\n[Tool calls]:\n${calls}`;
       }
@@ -227,12 +232,18 @@ export class Compaction {
       };
     }
 
-    // Keep: leading system messages + initial user turn + most recent N turns
+    // Keep: leading system messages + initial user turn + most recent N turns.
+    // Never allow recentTurns to start with an orphan tool message (which APIs
+    // reject when not preceded by an assistant message with matching tool_calls).
     const userTurn = turns[0]!;
-    const recentTurns = turns.slice(-this.keepRecentTurns);
-    const middleTurns = turns.slice(1, -this.keepRecentTurns);
+    let splitIdx = turns.length - this.keepRecentTurns;
+    while (splitIdx < turns.length && turns[splitIdx]!.messages[0]?.role === "tool") {
+      splitIdx++;
+    }
+    const recentTurns = turns.slice(splitIdx);
+    const middleTurns = turns.slice(1, splitIdx);
 
-    if (middleTurns.length === 0) {
+    if (middleTurns.length === 0 || recentTurns.length === 0) {
       return {
         messages,
         didCompact: false,
@@ -316,13 +327,16 @@ export class Compaction {
         signal,
       );
       summaryText =
-        response.content || "[Compaction: unable to generate summary]";
+        response.content.trim() || "[Compaction: unable to generate summary]";
     } catch (err) {
       if (isAbortError(err, signal)) {
         throw err;
       }
       // Provider call failed — rethrow so outer catch triggers truncate fallback
       throw err;
+    } finally {
+      // Restore tools on shared provider so direct callers keep tool definitions intact.
+      provider.setTools?.(toolDefs);
     }
 
     const summaryMessage: Message = {

@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { Message, ToolCall, StreamingEvent } from "@helm/core";
 import { HelmError, StreamingBus } from "@helm/core";
-import { OpenAICompatibleProvider } from "./openai-compatible-provider.js";
+import { OpenAICompatibleProvider, normalizeModelId } from "./openai-compatible-provider.js";
 import type { OpenAICompatibleProviderOptions } from "./openai-compatible-provider.js";
 
 // ── Helpers ───────────────────────────────────────────────────────────────
@@ -796,8 +796,9 @@ describe("OpenAICompatibleProvider", () => {
       const callArg = mockClient.chat.completions.create.mock
         .calls[0][0] as MockCreateArgs;
       expect(callArg.model).toBe("deepseek-v4-flash");
-      expect(callArg.max_tokens).toBe(4096);
+      expect(callArg.max_tokens).toBe(16384);
       expect(callArg.temperature).toBe(0.7);
+      expect(provider.getMaxTokens()).toBe(16384);
     });
 
     it("allows custom configuration", async () => {
@@ -1222,6 +1223,211 @@ describe("OpenAICompatibleProvider", () => {
       await expect(abortProvider.send([{ role: "user", content: "Hi" }])).rejects.toMatchObject({
         name: "AbortError",
       });
+    });
+
+    it("supports live getMaxTokens/setMaxTokens and validates positive finite integers", async () => {
+      const mockClient = createMockClient([textChunk("OK", "stop")]);
+      const provider = makeProvider();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (provider as any).client = mockClient;
+
+      expect(provider.getMaxTokens()).toBe(16384);
+      provider.setMaxTokens(32768);
+      expect(provider.getMaxTokens()).toBe(32768);
+
+      await provider.send([{ role: "user", content: "Hi" }]);
+      const callArg = mockClient.chat.completions.create.mock.calls[0][0] as MockCreateArgs;
+      expect(callArg.max_tokens).toBe(32768);
+
+      expect(() => provider.setMaxTokens(0)).toThrow(/positive finite integer/);
+      expect(() => provider.setMaxTokens(-100)).toThrow(/positive finite integer/);
+      expect(() => provider.setMaxTokens(1024.5)).toThrow(/positive finite integer/);
+      expect(() => provider.setMaxTokens(NaN)).toThrow(/positive finite integer/);
+      expect(() => provider.setMaxTokens(Infinity)).toThrow(/positive finite integer/);
+      expect(() => new OpenAICompatibleProvider({ apiKey: "k", maxTokens: -1 })).toThrow(
+        /positive finite integer/,
+      );
+    });
+
+    it("normalizes Claude-style context-window annotations and uses apiModel in API requests", async () => {
+      expect(normalizeModelId("hy4-flash[1m]")).toEqual({
+        apiModel: "hy4-flash",
+        rawModel: "hy4-flash[1m]",
+        contextWindowHint: 1_000_000,
+      });
+      expect(normalizeModelId("hy4-flash[1M]")).toEqual({
+        apiModel: "hy4-flash",
+        rawModel: "hy4-flash[1M]",
+        contextWindowHint: 1_000_000,
+      });
+      expect(normalizeModelId("claude-sonnet-4[200k]")).toEqual({
+        apiModel: "claude-sonnet-4",
+        rawModel: "claude-sonnet-4[200k]",
+        contextWindowHint: 200_000,
+      });
+      expect(normalizeModelId("deepseek-chat[128k]")).toEqual({
+        apiModel: "deepseek-chat",
+        rawModel: "deepseek-chat[128k]",
+        contextWindowHint: 128_000,
+      });
+      expect(normalizeModelId("model[512k]")).toEqual({
+        apiModel: "model",
+        rawModel: "model[512k]",
+        contextWindowHint: 512_000,
+      });
+      expect(normalizeModelId("model[2m]")).toEqual({
+        apiModel: "model",
+        rawModel: "model[2m]",
+        contextWindowHint: 2_000_000,
+      });
+      expect(normalizeModelId("hy4-flash")).toEqual({
+        apiModel: "hy4-flash",
+        rawModel: "hy4-flash",
+      });
+      expect(normalizeModelId("deepseek-r1:7b")).toEqual({
+        apiModel: "deepseek-r1:7b",
+        rawModel: "deepseek-r1:7b",
+      });
+
+      const mockClient = createMockClient([textChunk("OK", "stop")]);
+      const provider = new OpenAICompatibleProvider({
+        apiKey: "key",
+        model: "hy4-flash[1m]",
+      });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (provider as any).client = mockClient;
+
+      expect(provider.getModel()).toBe("hy4-flash");
+      expect(provider.getRawModel()).toBe("hy4-flash[1m]");
+      expect(provider.getContextWindowHint()).toBe(1_000_000);
+
+      await provider.send([{ role: "user", content: "Hi" }]);
+      const call1 = mockClient.chat.completions.create.mock.calls[0][0] as MockCreateArgs;
+      expect(call1.model).toBe("hy4-flash");
+
+      // Re-normalize via setModel()
+      provider.setModel("claude-sonnet-4[200k]");
+      expect(provider.getModel()).toBe("claude-sonnet-4");
+      expect(provider.getRawModel()).toBe("claude-sonnet-4[200k]");
+      expect(provider.getContextWindowHint()).toBe(200_000);
+
+      // Switching to a plain model clears contextWindowHint
+      provider.setModel("gpt-4.1-mini");
+      expect(provider.getModel()).toBe("gpt-4.1-mini");
+      expect(provider.getRawModel()).toBe("gpt-4.1-mini");
+      expect(provider.getContextWindowHint()).toBeUndefined();
+    });
+
+    it("returns finishReason on the assembled assistant Message (including length)", async () => {
+      const mockClient = createMockClient([]);
+      vi.mocked(mockClient.chat.completions.create)
+        .mockResolvedValueOnce(
+          mockStream([
+            { choices: [{ index: 0, delta: { reasoning_content: "long thoughts" }, finish_reason: null }] },
+            finalChunk("length"),
+          ]),
+        )
+        .mockResolvedValueOnce(
+          mockStream([textChunk("Done"), { choices: [{ index: 0, finish_reason: "stop" }] }]),
+        );
+
+      const provider = makeProvider();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (provider as any).client = mockClient;
+
+      const truncatedMsg = await provider.send([{ role: "user", content: "Think hard" }]);
+      expect(truncatedMsg.role).toBe("assistant");
+      if (truncatedMsg.role === "assistant") {
+        expect(truncatedMsg.finishReason).toBe("length");
+        expect(truncatedMsg.content).toBe("");
+        expect(truncatedMsg.reasoningContent).toBe("long thoughts");
+      }
+
+      const stopMsg = await provider.send([{ role: "user", content: "Say done" }]);
+      expect(stopMsg.role).toBe("assistant");
+      if (stopMsg.role === "assistant") {
+        expect(stopMsg.finishReason).toBe("stop");
+      }
+    });
+
+    it("falls back to delta.reasoning when delta.reasoning_content is absent", async () => {
+      const chunks = [
+        { choices: [{ index: 0, delta: { reasoning: "OpenRouter thought 1. " }, finish_reason: null }] },
+        { choices: [{ index: 0, delta: { reasoning: "Thought 2." }, finish_reason: null }] },
+        textChunk("Final answer", "stop"),
+      ];
+      const mockClient = createMockClient([]);
+      vi.mocked(mockClient.chat.completions.create).mockResolvedValueOnce(mockStream(chunks));
+
+      const bus = new StreamingBus();
+      const thinkingEvents: StreamingEvent[] = [];
+      bus.on((e) => {
+        if (e.type === "thinking_delta") thinkingEvents.push(e);
+      });
+
+      const provider = makeProvider({ streamingBus: bus });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (provider as any).client = mockClient;
+
+      const result = await provider.send([{ role: "user", content: "Reason" }]);
+      expect(result.role).toBe("assistant");
+      if (result.role === "assistant") {
+        expect(result.reasoningContent).toBe("OpenRouter thought 1. Thought 2.");
+        expect(result.content).toBe("Final answer");
+      }
+      expect(thinkingEvents).toEqual([
+        { type: "thinking_delta", text: "OpenRouter thought 1. " },
+        { type: "thinking_delta", text: "Thought 2." },
+      ]);
+    });
+
+    it("synthesizes deterministic call_<index> id when endpoint omits tool_call.id", async () => {
+      const chunks = [
+        toolCallChunk(0, { name: "read", arguments: '{"filePath":"a.ts"}' }),
+        toolCallChunk(2, { name: "ls", arguments: "{}" }),
+        finalChunk("tool_calls"),
+      ];
+      const mockClient = createMockClient([]);
+      vi.mocked(mockClient.chat.completions.create).mockResolvedValueOnce(mockStream(chunks));
+
+      const bus = new StreamingBus();
+      const deltaIds: string[] = [];
+      bus.on((e) => {
+        if (e.type === "tool_call_delta") deltaIds.push(e.id);
+      });
+
+      const provider = makeProvider({ streamingBus: bus });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (provider as any).client = mockClient;
+
+      const result = await provider.send([{ role: "user", content: "Inspect" }]);
+      const assistant = asAssistant(result);
+      expect(assistant.toolCalls?.map((tc) => tc.id)).toEqual(["call_0", "call_2"]);
+      expect(deltaIds).toEqual(["call_0", "call_2"]);
+    });
+
+    it("preserves HTTP 400/404/422 status on fallback providerError(unknown)", async () => {
+      for (const status of [400, 404, 422]) {
+        const apiErr = Object.assign(new Error(`Bad request ${status}`), { status });
+        const mockClient = createMockClient([], { throwOnCreate: apiErr });
+        const provider = makeProvider();
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (provider as any).client = mockClient;
+
+        try {
+          await provider.send([{ role: "user", content: "Hi" }]);
+          expect.fail(`Expected status ${status} error`);
+        } catch (err) {
+          const helmErr = err as HelmError;
+          expect(helmErr.agentError.type).toBe("provider");
+          expect(helmErr.agentError.category).toBe("unknown");
+          expect(helmErr.agentError.retryable).toBe(false);
+          if (helmErr.agentError.type === "provider") {
+            expect(helmErr.agentError.statusCode).toBe(status);
+          }
+          expect(helmErr.message).toContain(`(${status})`);
+        }
+      }
     });
   });
 });

@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { promisify } from "node:util";
@@ -14,9 +15,92 @@ import type {
 
 const execFileAsync = promisify(execFile);
 
-function isInsideRoot(root: string, target: string): boolean {
+function isInsideRoot(root: string, target: string, allowEqual = false): boolean {
   const rel = path.relative(path.resolve(root), path.resolve(target));
-  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+  if (rel === "") return allowEqual;
+  return !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+/**
+ * Resolves a path by calling realpathSync on its deepest existing ancestor and
+ * appending any remaining non-existent path segments.
+ */
+function resolveThroughExistingAncestors(targetPath: string): string {
+  const abs = path.resolve(targetPath);
+  const missingSegments: string[] = [];
+  let cursor = abs;
+
+  while (true) {
+    try {
+      const real = fs.realpathSync(cursor);
+      return missingSegments.length > 0
+        ? path.join(real, ...missingSegments.reverse())
+        : real;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        throw err;
+      }
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        return abs;
+      }
+      missingSegments.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+function checkWorkspaceContainment(workspaceRoot: string, resolvedTarget: string): string | null {
+  if (!isInsideRoot(workspaceRoot, resolvedTarget, false)) {
+    return `Refused to restore outside workspaceRoot (${workspaceRoot})`;
+  }
+
+  let realRoot: string;
+  let realParent: string;
+  try {
+    realRoot = resolveThroughExistingAncestors(workspaceRoot);
+    realParent = resolveThroughExistingAncestors(path.dirname(resolvedTarget));
+  } catch (err) {
+    return `Unable to verify path containment: ${err instanceof Error ? err.message : String(err)}`;
+  }
+
+  if (!isInsideRoot(realRoot, realParent, true)) {
+    return `Refused to restore through symlink outside workspaceRoot (${workspaceRoot})`;
+  }
+
+  // If the target itself already exists as a symlink, ensure its target stays within realRoot
+  try {
+    const stat = fs.lstatSync(resolvedTarget);
+    if (stat.isSymbolicLink()) {
+      const linkDest = fs.readlinkSync(resolvedTarget);
+      const absLinkTarget = path.resolve(realParent, linkDest);
+      const realLinkTarget = resolveThroughExistingAncestors(absLinkTarget);
+      if (!isInsideRoot(realRoot, realLinkTarget, false)) {
+        return `Refused to restore over symlink pointing outside workspaceRoot (${workspaceRoot})`;
+      }
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      return `Unable to inspect restore target: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
+  return null;
+}
+
+function formatExecError(err: unknown): string {
+  if (err && typeof err === "object") {
+    const stderr = (err as { stderr?: unknown }).stderr;
+    if (typeof stderr === "string" && stderr.trim().length > 0) {
+      return stderr.trim();
+    }
+    const stdout = (err as { stdout?: unknown }).stdout;
+    if (typeof stdout === "string" && stdout.trim().length > 0) {
+      return stdout.trim();
+    }
+  }
+  return err instanceof Error ? err.message : String(err);
 }
 
 // ── Checkpoint Manager ───────────────────────────────────────────────────
@@ -54,6 +138,12 @@ export class CheckpointManager {
     return max;
   }
 
+  private resolveTargetPath(filePath: string): string {
+    return this.workspaceRoot
+      ? path.resolve(this.workspaceRoot, filePath)
+      : path.resolve(filePath);
+  }
+
   // ── Checkpoint creation ────────────────────────────────────────────────
 
   createFromFileEdit(
@@ -68,9 +158,19 @@ export class CheckpointManager {
     if (preSnapshots && preSnapshots.length > 0) {
       files.push(...preSnapshots);
     } else {
+      const seen = new Set<string>();
       for (const fp of filePaths) {
-        const snapshot = this.store.snapshotFile(fp, this.maxFileSize, true);
-        if (snapshot) files.push(snapshot);
+        const resolved = this.resolveTargetPath(fp);
+        if (seen.has(resolved)) continue;
+        seen.add(resolved);
+        if (this.workspaceRoot && checkWorkspaceContainment(this.workspaceRoot, resolved)) {
+          continue;
+        }
+        const snapshot = this.store.snapshotFile(resolved, this.maxFileSize, true);
+        if (snapshot) {
+          snapshot.path = fp;
+          files.push(snapshot);
+        }
       }
     }
 
@@ -93,7 +193,13 @@ export class CheckpointManager {
   /** Capture a pre-edit snapshot of a file (records existed: false if it does not yet exist). */
   snapshotFile(filePath: string): FileSnapshot | null {
     if (!this.enabled) return null;
-    return this.store.snapshotFile(filePath, this.maxFileSize, true);
+    const resolved = this.resolveTargetPath(filePath);
+    if (this.workspaceRoot && checkWorkspaceContainment(this.workspaceRoot, resolved)) {
+      return null;
+    }
+    const snap = this.store.snapshotFile(resolved, this.maxFileSize, true);
+    if (snap) snap.path = filePath;
+    return snap;
   }
 
   createFromPrompt(
@@ -195,7 +301,7 @@ export class CheckpointManager {
       if (targetIdx !== -1) {
         for (let i = sessionEntries.length - 1; i >= targetIdx; i--) {
           const entry = sessionEntries[i]!;
-          if (entry.type === "file_edit") {
+          if (entry.type === "file_edit" || entry.fileCount > 0) {
             const loaded = this.store.load(this.sessionId, entry.id);
             if (loaded) chain.push(loaded);
           }
@@ -206,27 +312,57 @@ export class CheckpointManager {
 
       const toRestore = new Map<string, FileSnapshot>();
       for (const cp of chain) {
-        for (const snap of cp.files) {
-          toRestore.set(path.resolve(snap.path), snap);
+        // Iterate in reverse within a checkpoint so the first snapshot for a path wins
+        for (let j = cp.files.length - 1; j >= 0; j--) {
+          const snap = cp.files[j]!;
+          toRestore.set(this.resolveTargetPath(snap.path), snap);
         }
       }
 
       for (const [resolvedPath, snapshot] of toRestore) {
-        if (this.workspaceRoot && !isInsideRoot(this.workspaceRoot, resolvedPath)) {
-          errors.push({
-            path: snapshot.path,
-            error: `Refused to restore outside workspaceRoot (${this.workspaceRoot})`,
-          });
-          continue;
+        if (this.workspaceRoot) {
+          const containmentError = checkWorkspaceContainment(this.workspaceRoot, resolvedPath);
+          if (containmentError) {
+            errors.push({ path: snapshot.path, error: containmentError });
+            continue;
+          }
         }
 
         try {
           if (snapshot.existed === false) {
-            if (fs.existsSync(resolvedPath)) {
+            let existingStat: fs.Stats | null = null;
+            try {
+              existingStat = fs.lstatSync(resolvedPath);
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+                throw err;
+              }
+            }
+            if (existingStat) {
+              if (existingStat.isDirectory()) {
+                errors.push({
+                  path: snapshot.path,
+                  error: "Refused to remove directory during file restore",
+                });
+                continue;
+              }
               fs.unlinkSync(resolvedPath);
               filesRemoved.push(snapshot.path);
             }
             continue;
+          }
+
+          // Determine target permission mode: prefer snapshot.mode, else preserve existing regular file's mode
+          let targetMode = snapshot.mode !== undefined ? snapshot.mode & 0o777 : undefined;
+          if (targetMode === undefined) {
+            try {
+              const existingStat = fs.lstatSync(resolvedPath);
+              if (existingStat.isFile()) {
+                targetMode = existingStat.mode & 0o777;
+              }
+            } catch {
+              // File does not exist yet; use default mode
+            }
           }
 
           const dir = path.dirname(resolvedPath);
@@ -235,16 +371,25 @@ export class CheckpointManager {
             snapshot.encoding === "base64"
               ? Buffer.from(snapshot.content, "base64")
               : Buffer.from(snapshot.content, "utf-8");
-          const tmpPath = `${resolvedPath}.helm-restore.${process.pid}.${Date.now()}`;
-          fs.writeFileSync(tmpPath, data);
-          if (snapshot.mode !== undefined) {
-            try {
-              fs.chmodSync(tmpPath, snapshot.mode);
-            } catch {
-              // Ignore chmod failures on restricted filesystems
+          const tmpPath = `${resolvedPath}.helm-restore.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}`;
+          try {
+            fs.writeFileSync(tmpPath, data);
+            if (targetMode !== undefined) {
+              try {
+                fs.chmodSync(tmpPath, targetMode);
+              } catch {
+                // Ignore chmod failures on restricted filesystems
+              }
             }
+            fs.renameSync(tmpPath, resolvedPath);
+          } catch (writeErr) {
+            try {
+              fs.unlinkSync(tmpPath);
+            } catch {
+              // ignore cleanup error
+            }
+            throw writeErr;
           }
-          fs.renameSync(tmpPath, resolvedPath);
           filesRestored.push(snapshot.path);
         } catch (err) {
           errors.push({
@@ -283,25 +428,63 @@ export class CheckpointManager {
     action: "stash" | "commit",
     message?: string,
   ): Promise<{ success: boolean; output: string }> {
-    const label = `helm-checkpoint: ${message ?? this.nextId()}`;
+    const cwd = this.workspaceRoot ?? process.cwd();
+    if (!fs.existsSync(cwd)) {
+      return { success: false, output: `Working directory does not exist: ${cwd}` };
+    }
+
     const opts = {
-      cwd: this.workspaceRoot ?? process.cwd(),
+      cwd,
       timeout: 10_000,
     };
 
     try {
+      const { stdout: inside } = await execFileAsync(
+        "git",
+        ["rev-parse", "--is-inside-work-tree"],
+        opts,
+      );
+      if (inside.trim() !== "true") {
+        return { success: false, output: "Not a git repository" };
+      }
+    } catch {
+      return { success: false, output: "Not a git repository" };
+    }
+
+    if (action === "stash") {
+      try {
+        await execFileAsync("git", ["rev-parse", "--verify", "HEAD"], opts);
+      } catch {
+        return {
+          success: false,
+          output: "Cannot stash checkpoint: repository has no commits yet",
+        };
+      }
+    }
+
+    const label = `helm-checkpoint: ${message ?? this.nextId()}`;
+
+    try {
       if (action === "stash") {
-        const { stdout } = await execFileAsync("git", ["stash", "push", "-m", label], opts);
+        const { stdout } = await execFileAsync(
+          "git",
+          ["stash", "push", "-u", "-m", label],
+          opts,
+        );
         return { success: true, output: stdout.trim() };
       } else {
         await execFileAsync("git", ["add", "-A"], opts);
-        const { stdout } = await execFileAsync("git", ["commit", "-m", label, "--allow-empty"], opts);
+        const { stdout } = await execFileAsync(
+          "git",
+          ["commit", "-m", label, "--allow-empty"],
+          opts,
+        );
         return { success: true, output: stdout.trim() };
       }
     } catch (err) {
       return {
         success: false,
-        output: err instanceof Error ? err.message : String(err),
+        output: formatExecError(err),
       };
     }
   }

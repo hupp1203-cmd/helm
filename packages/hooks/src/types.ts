@@ -25,6 +25,7 @@ export interface HookInput {
   timestamp: string;
   prompt?: string;
   error?: string;
+  turn_index?: number;
 }
 
 /** Output received from a hook handler via stdout. */

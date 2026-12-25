@@ -1,7 +1,12 @@
 // packages/memory/src/index.ts
 export { MemoryStore } from "./store.js";
 export { matchGlob, matchesGlobs, filterRulesForFile } from "./rules.js";
-export { detectAutoMemoryTriggers, createAutoMemoryWrite } from "./auto-memory.js";
+export {
+  detectAutoMemoryTriggers,
+  createAutoMemoryWrite,
+  normalizeAutoMemoryContent,
+  isDuplicateAutoMemory,
+} from "./auto-memory.js";
 export type {
   MemoryScope,
   MemoryType,

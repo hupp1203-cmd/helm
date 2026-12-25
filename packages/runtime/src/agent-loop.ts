@@ -59,9 +59,16 @@ export interface AgentLoopOptions {
   /**
    * Token budget for this run. When set, AgentLoop checks before each
    * provider call that the estimated context tokens fit within the
-   * remaining budget. Exhaustion stops the run with a harness error.
+   * budget. Exhaustion stops the run with a harness error.
    */
   tokenBudget?: TokenBudget;
+  /**
+   * How tokenBudget is enforced across turns:
+   * - `"cumulative"` (default): accumulates estimated context tokens across all turns.
+   * - `"context-window"`: checks each turn's current context window size against
+   *   `budget.maxTokens` and updates `budget.setUsed(window.estimatedTokens)`.
+   */
+  budgetMode?: "cumulative" | "context-window";
   /**
    * Context builder used to estimate token counts for budget checks.
    * Defaults to a CharTokenCounter with 4 chars/token if omitted.
@@ -95,6 +102,19 @@ export interface AgentLoopOptions {
    * concurrently via Promise.all and commit results in original order.
    */
   parallelReadOnlyTools?: boolean;
+  /**
+   * Maximum character length for a single tool output committed to the journal
+   * and message history (default: 64_000; pass Infinity to disable).
+   */
+  maxToolOutputChars?: number;
+  /**
+   * Optional resolver invoked right before emitting a `usage:record` event so
+   * AgentLoop can emit one authoritative `usage:record` per turn with provider,
+   * model, and incremental per-turn costUsd.
+   */
+  resolveUsageMeta?: (
+    usage: TokenUsageSummary,
+  ) => { provider?: string; model?: string; costUsd?: number } | undefined;
   /** Optional callback fired after each successful provider call. */
   onProviderResponse?: (info: {
     turnIndex: number;
@@ -127,6 +147,8 @@ export interface AgentLoopResult {
   permissionDenied: boolean;
   /** True if loop stopped because maxTurns was exhausted. */
   maxTurnsReached?: boolean;
+  /** True if the assistant response was truncated (finishReason === "length"). */
+  truncated?: boolean;
   /** Final message list from the run (for multi-turn continuation). */
   messages: MessageRecord[];
 }
@@ -139,11 +161,21 @@ export interface MessageRecord {
   toolCallId?: string;
   reasoningContent?: string;
   usage?: TokenUsageSummary;
+  finishReason?: string;
 }
 
 const EXIT_OK = 0;
 const EXIT_CANCELLED = 130; // SIGINT convention
 const EXIT_ERROR = 1;
+const DEFAULT_MAX_TOOL_OUTPUT_CHARS = 64_000;
+
+function truncateToolOutput(output: string, maxChars: number): string {
+  if (!Number.isFinite(maxChars) || maxChars <= 0 || output.length <= maxChars) {
+    return output;
+  }
+  const omitted = output.length - maxChars;
+  return `${output.slice(0, maxChars)}\n\n[Tool output truncated: showing first ${maxChars} of ${output.length} chars (${omitted} chars omitted)]`;
+}
 
 interface ToolCallItem {
   id: string;
@@ -311,6 +343,7 @@ export class AgentLoop {
     let exitCode = EXIT_OK;
     let permissionDenied = false;
     let maxTurnsReached = false;
+    let truncated = false;
     let cancelled: { reason: "external" | "timeout" } | undefined;
     let runEndEmitted = false;
     let runStarted = false;
@@ -323,6 +356,7 @@ export class AgentLoop {
         runId,
         timestamp: Date.now(),
         exitCode,
+        ...(truncated ? { truncated: true } : {}),
       });
     };
 
@@ -357,6 +391,9 @@ export class AgentLoop {
 
       let finishedNormally = false;
       let compactionCount = 0;
+      const budgetMode = this.options.budgetMode ?? "cumulative";
+      const maxToolOutputChars =
+        this.options.maxToolOutputChars ?? DEFAULT_MAX_TOOL_OUTPUT_CHARS;
 
       for (
         let turnIndex = 0;
@@ -377,6 +414,9 @@ export class AgentLoop {
           await journalHookResults("turn:start", turnIndex, startHook.results);
         }
 
+        let turnFinishReason: string | undefined;
+        let turnTruncated = false;
+
         const finishTurn = async () => {
           const endHook = await runLifecycleHook("turn:end", { turnIndex }, turnIndex);
           if (endHook) {
@@ -387,6 +427,8 @@ export class AgentLoop {
             type: "turn:end",
             runId,
             turnIndex,
+            ...(turnFinishReason !== undefined ? { finishReason: turnFinishReason } : {}),
+            ...(turnTruncated ? { truncated: true } : {}),
             timestamp: Date.now(),
           });
         };
@@ -405,10 +447,13 @@ export class AgentLoop {
             const shouldCompact =
               this.options.compaction !== undefined &&
               compactionCount < maxCompactions &&
-              (budget.isWarning() ||
-                window.estimatedTokens > budget.remainingTokens ||
-                (compactionCount === 0 &&
-                  window.estimatedTokens >= budget.maxTokens * budget.warnThreshold));
+              (budgetMode === "context-window"
+                ? window.estimatedTokens >= budget.maxTokens * budget.warnThreshold ||
+                  window.estimatedTokens > budget.maxTokens
+                : budget.isWarning() ||
+                  window.estimatedTokens > budget.remainingTokens ||
+                  (compactionCount === 0 &&
+                    window.estimatedTokens >= budget.maxTokens * budget.warnThreshold));
 
             if (shouldCompact && this.options.compaction) {
               let compactResult;
@@ -445,7 +490,9 @@ export class AgentLoop {
                   timestamp: Date.now(),
                 });
 
-                budget.reset();
+                if (budgetMode !== "context-window") {
+                  budget.reset();
+                }
                 window = fallbackContextBuilder.build({
                   messages: messages as Parameters<ContextBuilder["build"]>[0]["messages"],
                   toolDefs,
@@ -453,19 +500,35 @@ export class AgentLoop {
               }
             }
 
-            if (window.estimatedTokens > budget.remainingTokens) {
-              await this.journal.append({
-                type: "error",
-                runId,
-                message: `Token budget exhausted: ${window.estimatedTokens} tokens needed, ${budget.remainingTokens} remaining of ${budget.maxTokens}`,
-                errorType: "harness",
-                errorCategory: "budget_exhausted",
-                timestamp: Date.now(),
-              });
-              exitCode = EXIT_ERROR;
-              break;
+            if (budgetMode === "context-window") {
+              budget.setUsed(window.estimatedTokens);
+              if (window.estimatedTokens > budget.maxTokens) {
+                await this.journal.append({
+                  type: "error",
+                  runId,
+                  message: `Token budget exhausted: ${window.estimatedTokens} tokens in context window exceeds max ${budget.maxTokens}`,
+                  errorType: "harness",
+                  errorCategory: "budget_exhausted",
+                  timestamp: Date.now(),
+                });
+                exitCode = EXIT_ERROR;
+                break;
+              }
+            } else {
+              if (window.estimatedTokens > budget.remainingTokens) {
+                await this.journal.append({
+                  type: "error",
+                  runId,
+                  message: `Token budget exhausted: ${window.estimatedTokens} tokens needed, ${budget.remainingTokens} remaining of ${budget.maxTokens}`,
+                  errorType: "harness",
+                  errorCategory: "budget_exhausted",
+                  timestamp: Date.now(),
+                });
+                exitCode = EXIT_ERROR;
+                break;
+              }
+              budget.consume(window.estimatedTokens);
             }
-            budget.consume(window.estimatedTokens);
           }
 
           // ── Provider call with retry ──────────────────────────────────
@@ -567,11 +630,28 @@ export class AgentLoop {
           const res = response as MessageRecord;
           messages.push(res);
 
+          if (res.role === "assistant" && typeof res.finishReason === "string") {
+            turnFinishReason = res.finishReason;
+            if (res.finishReason === "length") {
+              turnTruncated = true;
+            }
+          }
+
           if (res.role === "assistant" && res.usage) {
+            let usageMeta:
+              | { provider?: string; model?: string; costUsd?: number }
+              | undefined;
+            try {
+              usageMeta = this.options.resolveUsageMeta?.(res.usage);
+            } catch {
+              // Isolate usage metadata resolver errors so a turn never fails after receiving a response
+            }
             await this.journal.append({
               type: "usage:record",
               runId,
               turnIndex,
+              ...(usageMeta?.provider !== undefined ? { provider: usageMeta.provider } : {}),
+              ...(usageMeta?.model !== undefined ? { model: usageMeta.model } : {}),
               inputTokens: res.usage.inputTokens,
               outputTokens: res.usage.outputTokens,
               ...(res.usage.cachedTokens !== undefined
@@ -579,6 +659,9 @@ export class AgentLoop {
                 : {}),
               ...(res.usage.reasoningTokens !== undefined
                 ? { reasoningTokens: res.usage.reasoningTokens }
+                : {}),
+              ...(usageMeta?.costUsd !== undefined && Number.isFinite(usageMeta.costUsd)
+                ? { costUsd: usageMeta.costUsd }
                 : {}),
               timestamp: Date.now(),
             });
@@ -615,8 +698,34 @@ export class AgentLoop {
               preSystemMessages: string[];
               aborted?: boolean;
             }> => {
-              let currentArgs = tc.args;
+              let currentArgs: Record<string, unknown> =
+                tc.args && typeof tc.args === "object" ? tc.args : {};
               const preSystemMessages: string[] = [];
+
+              // Guard against malformed/truncated JSON arguments set by providers.
+              // Skip pre:tool hooks, permission prompts, and execution so the model
+              // gets an actionable error message and can self-recover on the next turn.
+              if (
+                typeof currentArgs.__parseError === "string" &&
+                currentArgs.__parseError.length > 0
+              ) {
+                await this.journal.append({
+                  type: "tool:call",
+                  runId,
+                  turnIndex,
+                  toolName: tc.name,
+                  toolCallId: tc.id,
+                  args: currentArgs,
+                  timestamp: Date.now(),
+                });
+                return {
+                  tc,
+                  currentArgs,
+                  skipExec: true,
+                  output: `Error: invalid tool arguments for "${tc.name}": ${currentArgs.__parseError} (arguments may have been truncated; try splitting into smaller calls)`,
+                  preSystemMessages,
+                };
+              }
 
               // ── pre:tool hook (runs BEFORE journaling tool:call so modified args are logged) ──
               const hookResult = await runLifecycleHook(
@@ -744,7 +853,7 @@ export class AgentLoop {
               durationMs: number,
               runPostHook: boolean,
             ) => {
-              let output = rawOutput;
+              let output = truncateToolOutput(rawOutput, maxToolOutputChars);
 
               if (runPostHook) {
                 const postHook = await runLifecycleHook(
@@ -810,19 +919,26 @@ export class AgentLoop {
               for (const tc of toolCalls) {
                 if (isAborted()) {
                   breakOuter = true;
-                  messages.push({ role: "tool", content: "Error: cancelled", toolCallId: tc.id });
-                  continue;
+                  break;
                 }
                 const p = await prepareCall(tc);
                 if (p.aborted) {
                   breakOuter = true;
-                  messages.push({ role: "tool", content: "Error: cancelled", toolCallId: tc.id });
-                } else {
-                  prepared.push(p);
+                  break;
                 }
+                prepared.push(p);
               }
 
-              if (!breakOuter) {
+              if (breakOuter) {
+                // Ensure every toolCallId has a matching tool result in original order.
+                for (const tc of toolCalls) {
+                  messages.push({
+                    role: "tool",
+                    content: "Error: cancelled",
+                    toolCallId: tc.id,
+                  });
+                }
+              } else {
                 const execResults = await Promise.all(
                   prepared.map(async (p) => {
                     if (p.skipExec) {
@@ -861,7 +977,7 @@ export class AgentLoop {
                 );
 
                 for (const item of execResults) {
-                  if (item.aborted) {
+                  if (item.aborted || breakOuter || isAborted()) {
                     breakOuter = true;
                     messages.push({
                       role: "tool",
@@ -980,7 +1096,37 @@ export class AgentLoop {
             if (breakOuter) break;
           } else {
             // Final assistant response (no tool calls)
-            if (typeof res.content === "string" && res.content.trim()) {
+            const hasContent =
+              typeof res.content === "string" && res.content.trim().length > 0;
+
+            if (res.role === "assistant" && res.finishReason === "length") {
+              truncated = true;
+              if (!hasContent) {
+                const hasReasoning =
+                  typeof res.reasoningContent === "string" &&
+                  res.reasoningContent.trim().length > 0;
+                const message = hasReasoning
+                  ? "Model output hit max_tokens during reasoning (finish_reason=length) and produced no final response. Increase --max-tokens (or /max-tokens) and retry."
+                  : "Model output hit max_tokens (finish_reason=length) with empty content. Increase --max-tokens (or /max-tokens) and retry.";
+                await this.journal.append({
+                  type: "error",
+                  runId,
+                  message,
+                  errorType: "provider",
+                  errorCategory: "max_tokens_exceeded",
+                  timestamp: Date.now(),
+                });
+                await runLifecycleHook(
+                  "error",
+                  { error: message, turnIndex },
+                  turnIndex,
+                );
+                exitCode = EXIT_ERROR;
+                break;
+              }
+            }
+
+            if (hasContent) {
               await this.journal.append({
                 type: "assistant:text",
                 runId,
@@ -1051,6 +1197,7 @@ export class AgentLoop {
       ...(cancelled ? { cancelled } : {}),
       permissionDenied,
       ...(maxTurnsReached ? { maxTurnsReached } : {}),
+      ...(truncated ? { truncated } : {}),
       messages: [...messages],
     };
   }

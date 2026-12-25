@@ -59,7 +59,8 @@ export function expandPastes(
   blocks: ReadonlyMap<string, string>,
 ): string {
   if (blocks.size === 0) return line;
-  const keys = [...blocks.keys()].sort((a, b) => b.length - a.length);
+  const keys = [...blocks.keys()].filter((k) => k.length > 0).sort((a, b) => b.length - a.length);
+  if (keys.length === 0) return line;
   const pattern = new RegExp(keys.map(escapeRegExp).join("|"), "g");
   return line.replace(pattern, (match) => blocks.get(match) ?? match);
 }
@@ -79,6 +80,12 @@ export class PasteBuffer {
   start(): void {
     this.pasting = true;
     this.innerLines = [];
+  }
+
+  /** Discard any buffered lines and exit paste mode. */
+  reset(): void {
+    this.innerLines = [];
+    this.pasting = false;
   }
 
   /** Buffer an inner line (a "line" event fired during the paste). */

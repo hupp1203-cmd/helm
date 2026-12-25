@@ -248,4 +248,95 @@ describe("runtime", () => {
     expect(resDeny?.modifiedInput).toBeUndefined();
     expect(resDeny?.results).toHaveLength(2);
   });
+
+  it("respects 3rd-argument AbortSignal and stops dispatching remaining handlers", async () => {
+    const slow = join(tempDir, "slow.sh");
+    writeFileSync(slow, "#!/bin/sh\nsleep 10\n");
+    chmodSync(slow, 0o755);
+    const second = createHookScript("second.sh", '{"system_message":"should not run"}');
+
+    createHooksConfig({
+      hooks: {
+        "pre:tool": [
+          {
+            handlers: [
+              { type: "command", command: slow },
+              { type: "command", command: second },
+            ],
+          },
+        ],
+      },
+    });
+
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 100);
+
+    const runtime = new HookRuntime({ projectRoot: tempDir, homeDir: join(tempDir, "home"), bypassTrust: true });
+    const result = await runtime.execute("pre:tool", { toolName: "bash" }, controller.signal);
+
+    expect(result).not.toBeNull();
+    expect(result!.results).toHaveLength(1);
+    expect(result!.results[0]!.error).toBe("Hook aborted");
+    expect(result!.systemMessages).toEqual([]);
+  });
+
+  it("defaults cwd to projectRoot so relative hooks execute and verify trust properly", async () => {
+    createHookScript("rel-hook.sh", '{"decision":"allow","system_message":"rel-ok"}');
+    createHooksConfig({
+      hooks: {
+        "pre:tool": [
+          { handlers: [{ type: "command", command: "./rel-hook.sh" }] },
+        ],
+      },
+    });
+
+    const homeDir = join(tempDir, "home");
+    const runtime = new HookRuntime({ projectRoot: tempDir, homeDir, bypassTrust: false });
+    runtime.getTrust().trust("./rel-hook.sh");
+
+    const result = await runtime.execute("pre:tool", { toolName: "bash" });
+    expect(result).not.toBeNull();
+    expect(result!.hadUntrusted).toBe(false);
+    expect(result!.results).toHaveLength(1);
+    expect(result!.systemMessages).toEqual(["rel-ok"]);
+  });
+
+  it("forwards turnIndex in HookInput and deduplicates when projectRoot === homeDir", async () => {
+    const inspector = join(tempDir, "inspect.sh");
+    writeFileSync(
+      inspector,
+      `#!/bin/sh\nnode -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>{const i=JSON.parse(d);console.log(JSON.stringify({system_message:"turn:"+i.turn_index}))})'\n`,
+    );
+    chmodSync(inspector, 0o755);
+    createHooksConfig({
+      hooks: {
+        "pre:tool": [{ handlers: [{ type: "command", command: inspector }] }],
+      },
+    });
+
+    const runtime = new HookRuntime({ projectRoot: tempDir, homeDir: tempDir, bypassTrust: true });
+    const result = await runtime.execute("pre:tool", { toolName: "bash", turnIndex: 7 });
+    expect(result!.results).toHaveLength(1);
+    expect(result!.systemMessages).toEqual(["turn:7"]);
+  });
+
+  it("defensively clones disabledEvents set passed to constructor", async () => {
+    const script = createHookScript("allow.sh", '{"decision":"allow"}');
+    createHooksConfig({
+      hooks: {
+        "pre:tool": [{ handlers: [{ type: "command", command: script }] }],
+      },
+    });
+
+    const disabledEvents = new Set<"pre:tool">();
+    const runtime = new HookRuntime({
+      projectRoot: tempDir,
+      homeDir: join(tempDir, "home"),
+      disabledEvents,
+      bypassTrust: true,
+    });
+    disabledEvents.add("pre:tool");
+
+    expect(runtime.hasHooksFor("pre:tool", "bash")).toBe(true);
+  });
 });

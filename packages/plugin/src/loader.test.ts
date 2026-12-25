@@ -348,4 +348,276 @@ describe("PluginLoader", () => {
       cleanup(tmpDir);
     }
   });
+
+  it("isolates destroy() errors across plugins on destroyAll() and unload() without leaving stale state", async () => {
+    const tmpDir = makeTmpDir();
+    try {
+      const events: Record<string, unknown>[] = [];
+      const journal = {
+        async append(event: Record<string, unknown>) { events.push(event); },
+        open: async () => {},
+        close: async () => {},
+      };
+
+      const flagFile = resolve(tmpDir, "b-destroyed.txt");
+
+      const dirA = resolve(tmpDir, "plug-a");
+      mkdirSync(dirA, { recursive: true });
+      writeFileSync(
+        resolve(dirA, "plugin.json"),
+        JSON.stringify({
+          name: "plug-a",
+          version: "1.0.0",
+          tools: [{ name: "ping" }],
+          skills: [{ name: "shared-skill" }],
+          prompts: [{ name: "shared-prompt" }],
+        }),
+      );
+      writeFileSync(
+        resolve(dirA, "index.js"),
+        `export default {
+          tools: [{ name: "ping", async execute() { return "pong-a"; } }],
+          async destroy() { throw new Error("destroy exploded"); },
+        };`,
+      );
+
+      const dirB = resolve(tmpDir, "plug-b");
+      mkdirSync(dirB, { recursive: true });
+      writeFileSync(
+        resolve(dirB, "plugin.json"),
+        JSON.stringify({
+          name: "plug-b",
+          version: "1.0.0",
+          tools: [{ name: "run" }],
+        }),
+      );
+      writeFileSync(
+        resolve(dirB, "index.js"),
+        `import { writeFileSync } from "node:fs";
+        export default {
+          tools: [{ name: "run", async execute() { return "ran-b"; } }],
+          async destroy() { writeFileSync(${JSON.stringify(flagFile)}, "destroyed"); },
+        };`,
+      );
+
+      const loader = new PluginLoader({
+        pluginDirs: [tmpDir],
+        skipDefaultDirs: true,
+        journal: journal as any,
+      });
+      await loader.loadAll();
+      expect(loader.count).toBe(2);
+
+      const toolA = loader.getTools().find((t) => t.name === "plug-a__ping")!;
+      expect(await toolA.execute({})).toBe("pong-a");
+
+      // Unloading failing plug-a does NOT throw, logs error, removes all registries,
+      // and guards stale tool handles
+      expect(await loader.unload("plug-a")).toBe(true);
+      expect(await loader.unload("plug-a")).toBe(false);
+      expect(loader.count).toBe(1);
+      expect(loader.getSkills()).toEqual([]);
+      expect(loader.getPrompts()).toEqual([]);
+      expect(await toolA.execute({})).toContain("not loaded");
+      expect(events.some((e) => e.type === "plugin:error" && e.pluginName === "plug-a")).toBe(true);
+
+      // Re-load plug-a and verify destroyAll() still destroys plug-b even when plug-a throws
+      await loader.loadOne(dirA);
+      expect(loader.count).toBe(2);
+      await loader.destroyAll();
+      expect(loader.count).toBe(0);
+      expect(loader.getTools()).toEqual([]);
+      const { existsSync } = await import("node:fs");
+      expect(existsSync(flagFile)).toBe(true);
+    } finally {
+      cleanup(tmpDir);
+    }
+  });
+
+  it("detects cross-plugin skill/prompt collisions, rolls back failed plugin via destroy(), and frees names on unload", async () => {
+    const tmpDir = makeTmpDir();
+    try {
+      const rollbackMarker = resolve(tmpDir, "b-rolled-back.txt");
+
+      const dirA = resolve(tmpDir, "alpha");
+      mkdirSync(dirA, { recursive: true });
+      writeFileSync(
+        resolve(dirA, "plugin.json"),
+        JSON.stringify({
+          name: "alpha",
+          version: "1.0.0",
+          tools: [{ name: "work" }],
+          skills: [{ name: "deploy" }],
+          prompts: [{ name: "review" }],
+        }),
+      );
+
+      const dirB = resolve(tmpDir, "beta");
+      mkdirSync(dirB, { recursive: true });
+      writeFileSync(
+        resolve(dirB, "plugin.json"),
+        JSON.stringify({
+          name: "beta",
+          version: "1.0.0",
+          tools: [{ name: "extra" }],
+          skills: [{ name: "deploy" }],
+        }),
+      );
+      writeFileSync(
+        resolve(dirB, "index.js"),
+        `import { writeFileSync } from "node:fs";
+        export default {
+          tools: [{ name: "extra", async execute() { return "beta"; } }],
+          async init() {},
+          async destroy() { writeFileSync(${JSON.stringify(rollbackMarker)}, "rolled-back"); },
+        };`,
+      );
+
+      const dirC = resolve(tmpDir, "gamma");
+      mkdirSync(dirC, { recursive: true });
+      writeFileSync(
+        resolve(dirC, "plugin.json"),
+        JSON.stringify({
+          name: "gamma",
+          version: "1.0.0",
+          prompts: [{ name: "review" }],
+        }),
+      );
+
+      const loader = new PluginLoader({ pluginDirs: [tmpDir], skipDefaultDirs: true });
+      const results = await loader.loadAll();
+
+      expect(results.find((r) => r.pluginName === "alpha")?.status).toBe("loaded");
+      const resB = results.find((r) => r.pluginName === "beta");
+      expect(resB?.status).toBe("failed");
+      expect(resB?.error).toContain('skill "deploy" collides');
+      const resC = results.find((r) => r.pluginName === "gamma");
+      expect(resC?.status).toBe("failed");
+      expect(resC?.error).toContain('prompt "review" collides');
+
+      // Beta was rolled back (destroy() called) and left ZERO tools in loader
+      const { existsSync } = await import("node:fs");
+      expect(existsSync(rollbackMarker)).toBe(true);
+      expect(loader.getTools().map((t) => t.name)).toEqual(["alpha__work"]);
+      expect(loader.count).toBe(1);
+
+      // Once alpha is unloaded, beta can cleanly load and claim "deploy"
+      expect(await loader.unload("alpha")).toBe(true);
+      const retryB = await loader.loadOne(dirB);
+      expect(retryB.status).toBe("loaded");
+      expect(loader.getSkills()).toEqual([{ pluginName: "beta", name: "deploy" }]);
+      expect(loader.getTools().map((t) => t.name)).toEqual(["beta__extra"]);
+    } finally {
+      cleanup(tmpDir);
+    }
+  });
+
+  it("rejects duplicate dynamic tools and malformed module exports with atomic rollback", async () => {
+    const tmpDir = makeTmpDir();
+    try {
+      const rollbackMarker = resolve(tmpDir, "dup-rolled-back.txt");
+      const dupDir = resolve(tmpDir, "dup-mod-tools");
+      mkdirSync(dupDir, { recursive: true });
+      writeFileSync(
+        resolve(dupDir, "plugin.json"),
+        JSON.stringify({ name: "dup-mod-tools", version: "1.0.0" }),
+      );
+      writeFileSync(
+        resolve(dupDir, "index.js"),
+        `import { writeFileSync } from "node:fs";
+        export default {
+          tools: [
+            { name: "same", async execute() { return "1"; } },
+            { name: "same", async execute() { return "2"; } },
+          ],
+          async init() {},
+          async destroy() { writeFileSync(${JSON.stringify(rollbackMarker)}, "ok"); },
+        };`,
+      );
+
+      const badExportDir = resolve(tmpDir, "bad-export");
+      mkdirSync(badExportDir, { recursive: true });
+      writeFileSync(
+        resolve(badExportDir, "plugin.json"),
+        JSON.stringify({ name: "bad-export", version: "1.0.0" }),
+      );
+      writeFileSync(resolve(badExportDir, "index.js"), "export default 42;");
+
+      const loader = new PluginLoader({ pluginDirs: [tmpDir], skipDefaultDirs: true });
+      const results = await loader.loadAll();
+
+      const dupRes = results.find((r) => r.pluginName === "dup-mod-tools");
+      expect(dupRes?.status).toBe("failed");
+      expect(dupRes?.error).toContain('duplicate tool name "same"');
+      const { existsSync } = await import("node:fs");
+      expect(existsSync(rollbackMarker)).toBe(true);
+
+      const badRes = results.find((r) => r.pluginName === "bad-export");
+      expect(badRes?.status).toBe("failed");
+      expect(badRes?.error).toContain("must export an object");
+      expect(loader.count).toBe(0);
+    } finally {
+      cleanup(tmpDir);
+    }
+  });
+
+  it("coalesces concurrent loadOne() calls and rolls back if destroyAll() runs during async init()", async () => {
+    const tmpDir = makeTmpDir();
+    try {
+      const countFile = resolve(tmpDir, "init-count.txt");
+      const pluginDir = resolve(tmpDir, "slow-init");
+      mkdirSync(pluginDir, { recursive: true });
+      writeFileSync(
+        resolve(pluginDir, "plugin.json"),
+        JSON.stringify({ name: "slow-init", version: "1.0.0" }),
+      );
+      writeFileSync(
+        resolve(pluginDir, "index.js"),
+        `import { appendFileSync } from "node:fs";
+        export default {
+          async init() {
+            appendFileSync(${JSON.stringify(countFile)}, "i");
+            await new Promise((r) => setTimeout(r, 40));
+          },
+          async destroy() {
+            appendFileSync(${JSON.stringify(countFile)}, "d");
+          },
+        };`,
+      );
+
+      const loader = new PluginLoader({ pluginDirs: [tmpDir], skipDefaultDirs: true });
+      const [r1, r2] = await Promise.all([loader.loadOne(pluginDir), loader.loadOne(pluginDir)]);
+      expect(r1.status).toBe("loaded");
+      expect(r2.status).toBe("loaded");
+      expect(loader.count).toBe(1);
+
+      const { readFileSync } = await import("node:fs");
+      // Concurrent loadOne() coalesced — init() ran exactly once
+      expect(readFileSync(countFile, "utf-8")).toBe("i");
+
+      await loader.destroyAll();
+      expect(readFileSync(countFile, "utf-8")).toBe("id");
+
+      // Race: destroyAll() called while loadOne() is awaiting init()
+      const loadP = loader.loadOne(pluginDir);
+      await new Promise((r) => setTimeout(r, 10));
+      await loader.destroyAll();
+      const raceRes = await loadP;
+      expect(raceRes.status).toBe("failed");
+      expect(raceRes.error).toContain("destroyed during plugin initialization");
+      expect(loader.count).toBe(0);
+      // Rollback called destroy() on the late-initializing module
+      expect(readFileSync(countFile, "utf-8")).toBe("idid");
+    } finally {
+      cleanup(tmpDir);
+    }
+  });
+
+  it("StaticConfigSource ignores Object.prototype keys safely", () => {
+    const src = new StaticConfigSource({ apiKey: "val" });
+    expect(src.get("test", "toString")).toBeUndefined();
+    expect(src.get("test", "constructor")).toBeUndefined();
+    expect(src.get("constructor", "toString")).toBeUndefined();
+    expect(src.get("test", "apiKey")).toBe("val");
+  });
 });

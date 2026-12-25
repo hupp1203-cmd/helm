@@ -17,7 +17,7 @@ const TRANSITIONS: Record<TurnState, TurnState[]> = {
   queued:           ["sending", "cancelling", "failed", "completed", "idle"],
   sending:          ["running", "failed", "cancelling"],
   running:          ["waiting_approval", "cancelling", "failed", "completed"],
-  waiting_approval: ["running", "cancelling"],
+  waiting_approval: ["running", "cancelling", "failed"],
   cancelling:       ["idle"],
   failed:           ["idle"],
   completed:        ["idle"],
@@ -43,14 +43,14 @@ export class TurnStateMachine {
       throw new Error(`Invalid transition: ${this._state} → ${next}`);
     }
     this._state = next;
-    for (const l of this.listeners) l(this._state);
+    for (const l of [...this.listeners]) l(this._state);
   }
 
   enqueue(input: string): void {
     this._pendingInput = input;
     if (this._state === "idle") {
       this._state = "queued";
-      for (const l of this.listeners) l(this._state);
+      for (const l of [...this.listeners]) l(this._state);
     }
   }
 

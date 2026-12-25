@@ -23,8 +23,49 @@ describe("matchGlob", () => {
     expect(matchGlob("file12.ts", "file?.ts")).toBe(false);
   });
 
-  it("handles Windows-style paths", () => {
+  it("handles Windows-style paths and drive prefixes", () => {
     expect(matchGlob("src\\index.ts", "src/*.ts")).toBe(true);
+    expect(matchGlob("C:\\repo\\src\\index.ts", "src/*.ts")).toBe(true);
+  });
+
+  it("normalizes leading ./ and repeated slashes", () => {
+    expect(matchGlob("./src/index.ts", "src/*.ts")).toBe(true);
+    expect(matchGlob("src/index.ts", "./src/*.ts")).toBe(true);
+    expect(matchGlob("src//index.ts", "src/*.ts")).toBe(true);
+  });
+
+  it("handles character classes safely without crossing path separators", () => {
+    expect(matchGlob("file1.ts", "file[0-9].ts")).toBe(true);
+    expect(matchGlob("filea.ts", "file[0-9].ts")).toBe(false);
+    expect(matchGlob("ayb", "a[!x]b")).toBe(true);
+    expect(matchGlob("axb", "a[!x]b")).toBe(false);
+    // Negated class must NOT match '/'
+    expect(matchGlob("a/b", "a[!x]b")).toBe(false);
+    // Malformed / empty classes degrade safely to literal '['
+    expect(matchGlob("a[!]b", "a[!]b")).toBe(true);
+    expect(matchGlob("axb", "a[!]b")).toBe(false);
+    expect(matchGlob("a[unclosed", "a[unclosed")).toBe(true);
+  });
+
+  it("expands comma braces while preserving literal {single} segments", () => {
+    expect(matchGlob("src/App.tsx", "src/*.{ts,tsx}")).toBe(true);
+    expect(matchGlob("src/App.js", "src/*.{ts,tsx}")).toBe(false);
+    expect(matchGlob("routes/{id}/page.ts", "routes/{id}/*.ts")).toBe(true);
+    expect(matchGlob("routes/id/page.ts", "routes/{id}/*.ts")).toBe(false);
+    expect(matchGlob("a/c.ts", "{a,{b,c}}/{c,d}.ts")).toBe(true);
+  });
+
+  it("handles empty/oversized inputs and resists catastrophic backtracking (ReDoS)", () => {
+    expect(matchGlob("", "*.ts")).toBe(false);
+    expect(matchGlob("a.ts", "")).toBe(false);
+    expect(matchGlob("a.ts", "a".repeat(600))).toBe(false);
+
+    const start = Date.now();
+    const evilPattern = "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b";
+    const evilInput = "a".repeat(60) + "c";
+    expect(matchGlob(evilInput, evilPattern)).toBe(false);
+    expect(matchGlob("a/".repeat(30) + "y", "**/*/**/*/**/*/**/*/**/*/x")).toBe(false);
+    expect(Date.now() - start).toBeLessThan(200);
   });
 });
 

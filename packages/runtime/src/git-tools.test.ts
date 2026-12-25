@@ -65,4 +65,22 @@ describe("git-tools", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("handles unborn repository with no commits gracefully in git_status and git_log", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "helm-git-unborn-"));
+    try {
+      execFileSync("git", ["init", "-b", "main"], { cwd: dir });
+      const tr = new ToolRuntime();
+      registerGitTools(tr, dir);
+
+      const status = JSON.parse(await tr.execute("git_status", {}));
+      expect(status.branch).toBe("main");
+      expect(status.clean).toBe(true);
+
+      const log = JSON.parse(await tr.execute("git_log", {}));
+      expect(log.commits).toEqual([]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

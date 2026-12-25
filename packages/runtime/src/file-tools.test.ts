@@ -741,4 +741,31 @@ describe("registerFileTools", () => {
       cleanup(outsideDir);
     }
   });
+
+  it("grep sets truncated=false when total matches equal maxResults even with trailing non-matching lines", async () => {
+    const { dir } = setupWorkspace();
+    try {
+      fs.writeFileSync(
+        path.join(dir, "sample.txt"),
+        "match 1\nmatch 2\nno hit 3\nno hit 4\n",
+        "utf-8",
+      );
+      const tr = new ToolRuntime();
+      registerFileTools(tr, dir);
+
+      const exact = JSON.parse(
+        await tr.execute("grep", { pattern: "match", maxResults: 2 }),
+      );
+      expect(exact.count).toBe(2);
+      expect(exact.truncated).toBe(false);
+
+      const capped = JSON.parse(
+        await tr.execute("grep", { pattern: "match", maxResults: 1 }),
+      );
+      expect(capped.count).toBe(1);
+      expect(capped.truncated).toBe(true);
+    } finally {
+      cleanup(dir);
+    }
+  });
 });

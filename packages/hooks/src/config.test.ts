@@ -1,7 +1,7 @@
 // packages/hooks/src/config.test.ts
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { loadHookConfig } from "./config.js";
@@ -31,7 +31,7 @@ describe("config", () => {
       }),
     );
 
-    const config = loadHookConfig({ projectRoot: tempDir });
+    const config = loadHookConfig({ projectRoot: tempDir, homeDir: join(tempDir, "other-home") });
     expect(config.hooks["pre:tool"]).toHaveLength(1);
     expect(config.hooks["pre:tool"]![0]!.matcher).toBe("bash");
   });
@@ -74,6 +74,7 @@ describe("config", () => {
 
     const config = loadHookConfig({ projectRoot: tempDir, homeDir: join(tempDir, "global") });
     expect(config.hooks["pre:tool"]![0]!.handlers[0]!.command).toBe("/project");
+    expect(config.hooks["pre:tool"]).toHaveLength(2);
   });
 
   it("merges different events from global and project", () => {
@@ -96,6 +97,23 @@ describe("config", () => {
     expect(config.hooks["post:tool"]).toHaveLength(1);
   });
 
+  it("deduplicates rules when projectRoot and homeDir resolve to the same file", () => {
+    const hooksDir = join(tempDir, ".helm");
+    mkdirSync(hooksDir, { recursive: true });
+    writeFileSync(
+      join(hooksDir, "hooks.json"),
+      JSON.stringify({ hooks: { "pre:tool": [{ handlers: [{ type: "command", command: "/once" }] }] } }),
+    );
+
+    const sameDirConfig = loadHookConfig({ projectRoot: tempDir, homeDir: tempDir });
+    expect(sameDirConfig.hooks["pre:tool"]).toHaveLength(1);
+
+    const symlinkPath = join(tempDir, "home-link");
+    symlinkSync(tempDir, symlinkPath);
+    const symlinkConfig = loadHookConfig({ projectRoot: tempDir, homeDir: symlinkPath });
+    expect(symlinkConfig.hooks["pre:tool"]).toHaveLength(1);
+  });
+
   it("returns empty config when no files exist", () => {
     const config = loadHookConfig({
       projectRoot: join(tempDir, "nonexistent"),
@@ -109,11 +127,11 @@ describe("config", () => {
     mkdirSync(hooksDir, { recursive: true });
     writeFileSync(join(hooksDir, "hooks.json"), "not json!!!");
 
-    const config = loadHookConfig({ projectRoot: tempDir });
+    const config = loadHookConfig({ projectRoot: tempDir, homeDir: join(tempDir, "other-home") });
     expect(config.hooks["pre:tool"]).toBeUndefined();
   });
 
-  it("skips invalid handler entries", () => {
+  it("skips invalid handler entries and caps huge timeouts", () => {
     const hooksDir = join(tempDir, ".helm");
     mkdirSync(hooksDir, { recursive: true });
     writeFileSync(
@@ -121,15 +139,30 @@ describe("config", () => {
       JSON.stringify({
         hooks: {
           "pre:tool": [
-            { handlers: [{ type: "http", url: "http://x" }] },  // invalid type
-            { handlers: [{ type: "command", command: "./ok.sh" }] },
+            { handlers: [{ type: "http", url: "http://x" }] },
+            {
+              matcher: "",
+              handlers: [
+                { type: "command", command: "  ./ok.sh  ", timeout: 1e15 },
+                { type: "command", command: "./bad-timeout.sh", timeout: -5 },
+              ],
+            },
           ],
         },
       }),
     );
 
-    const config = loadHookConfig({ projectRoot: tempDir });
+    const config = loadHookConfig({ projectRoot: tempDir, homeDir: join(tempDir, "other-home") });
     expect(config.hooks["pre:tool"]).toHaveLength(1);
+    expect(config.hooks["pre:tool"]![0]!.matcher).toBeUndefined();
     expect(config.hooks["pre:tool"]![0]!.handlers[0]!.command).toBe("./ok.sh");
+    expect(config.hooks["pre:tool"]![0]!.handlers[0]!.timeout).toBe(2_147_483_647);
+    expect(config.hooks["pre:tool"]![0]!.handlers[1]!.timeout).toBeUndefined();
+  });
+
+  it("ignores hooks.json if it is a directory", () => {
+    mkdirSync(join(tempDir, ".helm", "hooks.json"), { recursive: true });
+    const config = loadHookConfig({ projectRoot: tempDir, homeDir: join(tempDir, "other-home") });
+    expect(config.hooks["pre:tool"]).toBeUndefined();
   });
 });

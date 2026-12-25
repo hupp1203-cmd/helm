@@ -35,15 +35,16 @@ export const VALID_THEME_PRESETS: readonly ThemePreset[] = [
 ];
 
 export function detectColorLevel(): ColorLevel {
-  if (process.env.NO_COLOR !== undefined) return "no-color";
+  if (process.env.NO_COLOR !== undefined && process.env.NO_COLOR !== "") return "no-color";
   if (process.env.FORCE_COLOR === "0") return "no-color";
   if (process.env.FORCE_COLOR === "1") return "ansi16";
   if (process.env.FORCE_COLOR === "2") return "ansi256";
   if (process.env.FORCE_COLOR === "3") return "truecolor";
   if (!process.stdout.isTTY) return "no-color";
+  const term = process.env.TERM ?? "";
+  if (term === "dumb") return "no-color";
   const ct = process.env.COLORTERM;
   if (ct === "truecolor" || ct === "24bit") return "truecolor";
-  const term = process.env.TERM ?? "";
   if (term.includes("256color")) return "ansi256";
   if (term) return "ansi16";
   return "no-color";

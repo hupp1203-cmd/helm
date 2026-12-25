@@ -58,12 +58,13 @@ describe("StreamingBus", () => {
   });
 
   describe("stats", () => {
-    it("counts text_delta events and tokens", () => {
+    it("counts text_delta events, chars, and tokens", () => {
       const bus = new StreamingBus();
       bus.emit({ type: "text_delta", text: "hello" });
       bus.emit({ type: "text_delta", text: " world" });
 
-      expect(bus.stats.textTokens).toBe(11); // "hello" + " world"
+      expect(bus.stats.textChars).toBe(11); // "hello" + " world"
+      expect(bus.stats.textTokens).toBe(11); // backward-compatible alias
       expect(bus.stats.textDeltaCount).toBe(2);
     });
 
@@ -75,12 +76,13 @@ describe("StreamingBus", () => {
       expect(bus.stats.toolCallDeltaCount).toBe(1);
     });
 
-    it("counts thinking_delta events and tokens", () => {
+    it("counts thinking_delta events, chars, and tokens", () => {
       const bus = new StreamingBus();
       bus.emit({ type: "thinking_delta", text: "let me think" });
       bus.emit({ type: "thinking_delta", text: " about this" });
 
-      expect(bus.stats.thinkingTokens).toBe(23); // "let me think" (12) + " about this" (11)
+      expect(bus.stats.thinkingChars).toBe(23); // "let me think" (12) + " about this" (11)
+      expect(bus.stats.thinkingTokens).toBe(23); // backward-compatible alias
       expect(bus.stats.thinkingDeltaCount).toBe(2);
     });
 
@@ -89,8 +91,10 @@ describe("StreamingBus", () => {
       bus.emit({ type: "turn_start", turnIndex: 0 });
       bus.emit({ type: "turn_end", turnIndex: 0 });
 
+      expect(bus.stats.textChars).toBe(0);
       expect(bus.stats.textTokens).toBe(0);
       expect(bus.stats.toolCallDeltas).toBe(0);
+      expect(bus.stats.thinkingChars).toBe(0);
       expect(bus.stats.thinkingTokens).toBe(0);
     });
 
@@ -103,8 +107,10 @@ describe("StreamingBus", () => {
       bus.resetStats();
 
       const expected: StreamingStats = {
+        textChars: 0,
         textTokens: 0,
         toolCallDeltas: 0,
+        thinkingChars: 0,
         thinkingTokens: 0,
         textDeltaCount: 0,
         toolCallDeltaCount: 0,
@@ -119,6 +125,7 @@ describe("StreamingBus", () => {
         bus.emit({ type: "text_delta", text: "a" });
       }
 
+      expect(bus.stats.textChars).toBe(100);
       expect(bus.stats.textTokens).toBe(100);
       expect(bus.stats.textDeltaCount).toBe(100);
     });

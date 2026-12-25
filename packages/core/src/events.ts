@@ -1,8 +1,15 @@
 export type RunEvent =
   | { type: "run:start"; runId: string; timestamp: number; parentRunId?: string | null }
-  | { type: "run:end"; runId: string; timestamp: number; exitCode: number }
+  | { type: "run:end"; runId: string; timestamp: number; exitCode: number; truncated?: boolean }
   | { type: "turn:start"; runId: string; turnIndex: number; timestamp: number }
-  | { type: "turn:end"; runId: string; turnIndex: number; timestamp: number }
+  | {
+      type: "turn:end";
+      runId: string;
+      turnIndex: number;
+      finishReason?: string;
+      truncated?: boolean;
+      timestamp: number;
+    }
   | {
       type: "assistant:text";
       runId: string;

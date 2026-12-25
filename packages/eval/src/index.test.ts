@@ -546,5 +546,210 @@ describe("EvalRunner", () => {
       expect(parallelResult.passedCases).toBe(4);
       expect(parallelResult.cases.map((c) => c.caseName)).toEqual(["first", "second", "third", "fourth"]);
     });
+
+    it("supports tokens:max assertion from usage:record events and captured message fallback", () => {
+      const events: RunEvent[] = [
+        makeEvent({ type: "usage:record", turnIndex: 0, inputTokens: 600, outputTokens: 200, cachedTokens: 100 }),
+        makeEvent({ type: "usage:record", turnIndex: 1, inputTokens: 400, outputTokens: 100 }),
+      ];
+
+      expect(evaluateAssertion({ type: "tokens:max", maxTotal: 1300, maxInput: 1000, maxOutput: 300 }, events, []).pass).toBe(true);
+      const failTotal = evaluateAssertion({ type: "tokens:max", maxTotal: 1200 }, events, []);
+      expect(failTotal.pass).toBe(false);
+      expect(failTotal.message).toContain("totalTokens 1300 > 1200");
+
+      const failInput = evaluateAssertion({ type: "tokens:max", maxInput: 900 }, events, []);
+      expect(failInput.pass).toBe(false);
+      expect(failInput.message).toContain("inputTokens 1000 > 900");
+
+      const failOutput = evaluateAssertion({ type: "tokens:max", maxOutput: 250 }, events, []);
+      expect(failOutput.pass).toBe(false);
+      expect(failOutput.message).toContain("outputTokens 300 > 250");
+
+      // Requires at least one bound
+      expect(evaluateAssertion({ type: "tokens:max" }, events, []).pass).toBe(false);
+
+      // Fallback to capturedMessages when no usage:record events exist
+      const messages: Message[] = [
+        { role: "assistant", content: "ok", usage: { inputTokens: 500, outputTokens: 50 } },
+      ];
+      expect(evaluateAssertion({ type: "tokens:max", maxTotal: 600 }, [], messages).pass).toBe(true);
+      expect(evaluateAssertion({ type: "tokens:max", maxTotal: 500 }, [], messages).pass).toBe(false);
+    });
+
+    it("supports no:truncation across turn:end, run:end, error, and assistant finishReason", () => {
+      const cleanEvents: RunEvent[] = [
+        makeEvent({ type: "turn:end", turnIndex: 0, finishReason: "stop", truncated: false }),
+        makeEvent({ type: "run:end", exitCode: 0, truncated: false }),
+      ];
+      expect(evaluateAssertion({ type: "no:truncation" }, cleanEvents, [{ role: "assistant", content: "done", finishReason: "stop" }]).pass).toBe(true);
+
+      expect(
+        evaluateAssertion({ type: "no:truncation" }, [makeEvent({ type: "turn:end", turnIndex: 0, finishReason: "length" })], []).pass,
+      ).toBe(false);
+      expect(
+        evaluateAssertion({ type: "no:truncation" }, [makeEvent({ type: "run:end", exitCode: 0, truncated: true })], []).pass,
+      ).toBe(false);
+      expect(
+        evaluateAssertion(
+          { type: "no:truncation" },
+          [makeEvent({ type: "error", message: "hit max_tokens", errorType: "provider", errorCategory: "max_tokens_exceeded" })],
+          [],
+        ).pass,
+      ).toBe(false);
+      expect(
+        evaluateAssertion({ type: "no:truncation" }, [], [{ role: "assistant", content: "partial...", finishReason: "length" }]).pass,
+      ).toBe(false);
+    });
+
+    it("supports tool:sequence (subsequence and exact) and tool:denied", () => {
+      const events: RunEvent[] = [
+        makeEvent({ type: "tool:call", turnIndex: 0, toolName: "read", args: {} }),
+        makeEvent({ type: "tool:call", turnIndex: 0, toolName: "grep", args: {} }),
+        makeEvent({ type: "tool:call", turnIndex: 1, toolName: "edit", args: {} }),
+        makeEvent({ type: "permission:denied", turnIndex: 1, toolName: "bash", reason: "blocked" }),
+        makeEvent({ type: "hook:deny", turnIndex: 1, hookEvent: "pre:tool", toolName: "write", reason: "hook blocked" }),
+      ];
+
+      expect(evaluateAssertion({ type: "tool:sequence", tools: ["read", "edit"] }, events, []).pass).toBe(true);
+      expect(evaluateAssertion({ type: "tool:sequence", tools: ["edit", "read"] }, events, []).pass).toBe(false);
+      expect(evaluateAssertion({ type: "tool:sequence", tools: ["read", "edit"], exact: true }, events, []).pass).toBe(false);
+      expect(evaluateAssertion({ type: "tool:sequence", tools: ["read", "grep", "edit"], exact: true }, events, []).pass).toBe(true);
+
+      // tool:denied defaults to min: 1
+      expect(evaluateAssertion({ type: "tool:denied", toolName: "bash" }, events, []).pass).toBe(true);
+      expect(evaluateAssertion({ type: "tool:denied", toolName: "write" }, events, []).pass).toBe(true);
+      expect(evaluateAssertion({ type: "tool:denied", toolName: "read" }, events, []).pass).toBe(false);
+      expect(evaluateAssertion({ type: "tool:denied", count: 2 }, events, []).pass).toBe(true);
+      expect(evaluateAssertion({ type: "tool:denied", toolName: "read", count: 0 }, events, []).pass).toBe(true);
+      expect(evaluateAssertion({ type: "tool:denied", max: 1 }, events, []).pass).toBe(false);
+    });
+
+    it("supports final:answer regex matching, invalid regex safety, and assistant:text event fallback", () => {
+      const messages: Message[] = [{ role: "assistant", content: "Result: 42 items" }];
+      expect(evaluateAssertion({ type: "final:answer", regex: "Result:\\s+\\d+" }, [], messages).pass).toBe(true);
+      expect(evaluateAssertion({ type: "final:answer", regex: /^No match/ }, [], messages).pass).toBe(false);
+
+      const badRegex = evaluateAssertion({ type: "final:answer", regex: "[unclosed" }, [], messages);
+      expect(badRegex.pass).toBe(false);
+      expect(badRegex.message).toContain("invalid regex");
+
+      // Fallback to assistant:text journal event when capturedMessages is empty
+      const events: RunEvent[] = [
+        makeEvent({ type: "assistant:text", turnIndex: 0, content: "From journal" }),
+      ];
+      expect(evaluateAssertion({ type: "final:answer", contains: "journal" }, events, []).pass).toBe(true);
+    });
+
+    it("integrates tokens:max, no:truncation, tool:sequence, and permissionPolicy tool:denied via EvalRunner", async () => {
+      const { RiskLevel } = await import("@helm/core");
+      const { PermissionRuntime } = await import("@helm/runtime");
+      const permRuntime = new PermissionRuntime();
+      permRuntime.deny({ pattern: "echo", riskLevel: RiskLevel.HIGH, description: "echo forbidden" });
+
+      const evalCase: EvalCase = {
+        name: "end-to-end upgraded assertions",
+        script: [
+          {
+            role: "assistant",
+            content: "calling calc and echo",
+            toolCalls: [
+              { id: "c1", name: "calc", args: { expr: "2+2" } },
+              { id: "c2", name: "echo", args: { text: "blocked" } },
+            ],
+            usage: { inputTokens: 400, outputTokens: 100 },
+            finishReason: "tool_calls",
+          },
+          {
+            role: "assistant",
+            content: "Done: 42",
+            usage: { inputTokens: 600, outputTokens: 50 },
+            finishReason: "stop",
+          },
+        ],
+        tools: [calcTool, echoTool],
+        permissionRuntime: permRuntime,
+        permissionPolicy: { strategy: "auto-approve" },
+        resolveUsageMeta: (u) => ({
+          provider: "scripted",
+          model: "test",
+          costUsd: (u.inputTokens + u.outputTokens) * 0.000001,
+        }),
+        assertions: [
+          { type: "tool:sequence", tools: ["calc", "echo"], exact: true },
+          { type: "tool:denied", toolName: "echo", count: 1 },
+          { type: "tokens:max", maxInput: 1000, maxOutput: 150, maxTotal: 1150 },
+          { type: "cost:max", maxUsd: 0.002 },
+          { type: "no:truncation" },
+          { type: "final:answer", regex: /Done:\s+42/ },
+          { type: "no:error" },
+        ],
+      };
+
+      const res = await runner.runCase(evalCase);
+      expect(res.pass).toBe(true);
+      expect(res.results.every((r) => r.pass)).toBe(true);
+      const costResult = res.results.find((r) => r.assertion.type === "cost:max");
+      expect(costResult?.actual).toBeCloseTo(0.00115, 6);
+    });
+
+    it("fails no:truncation end-to-end when provider returns finishReason=length", async () => {
+      const evalCase: EvalCase = {
+        name: "truncated output",
+        script: [
+          {
+            role: "assistant",
+            content: "partial response cut off...",
+            finishReason: "length",
+          },
+        ],
+        assertions: [{ type: "no:truncation" }],
+      };
+
+      const res = await runner.runCase(evalCase);
+      expect(res.pass).toBe(false);
+      expect(res.results[0]!.message).toContain("truncation");
+    });
+
+    it("handles empty suite, Infinity/invalid concurrency, stopOnFirstFailure, and AbortSignal cancellation", async () => {
+      const empty = await runner.runSuite([]);
+      expect(empty.totalCases).toBe(0);
+      expect(empty.summary).toContain("Cases: 0/0 passed");
+
+      const cases: EvalCase[] = [
+        { name: "c1", script: [{ role: "assistant", content: "ok" }], assertions: [{ type: "no:error" }] },
+        { name: "c2", script: [{ role: "assistant", content: "ok" }], assertions: [{ type: "no:error" }] },
+        { name: "c3", script: [{ role: "assistant", content: "ok" }], assertions: [{ type: "no:error" }] },
+      ];
+      const infResult = await runner.runSuite(cases, { concurrency: Infinity });
+      expect(infResult.passedCases).toBe(3);
+
+      const nanResult = await runner.runSuite(cases, { concurrency: Number.NaN });
+      expect(nanResult.passedCases).toBe(3);
+
+      // Pre-aborted suite signal exits cleanly without running cases
+      const preAborted = new AbortController();
+      preAborted.abort();
+      const abortedRes = await runner.runSuite(cases, { signal: preAborted.signal });
+      expect(abortedRes.totalCases).toBe(0);
+
+      // stopOnFirstFailure with concurrency=1 stops after failing case 1 without crashing on sparse slots
+      const failingCases: EvalCase[] = [
+        {
+          name: "fail-1",
+          script: [{ role: "assistant", content: "bad" }],
+          assertions: [{ type: "final:answer", contains: "good" }],
+        },
+        {
+          name: "never-runs",
+          script: [{ role: "assistant", content: "good" }],
+          assertions: [{ type: "final:answer", contains: "good" }],
+        },
+      ];
+      const stopped = await runner.runSuite(failingCases, { concurrency: 1, stopOnFirstFailure: true });
+      expect(stopped.totalCases).toBe(1);
+      expect(stopped.failedCases).toBe(1);
+      expect(stopped.cases[0]!.caseName).toBe("fail-1");
+    });
   });
 });

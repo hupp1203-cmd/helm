@@ -12,7 +12,7 @@ export interface OpenAICompatibleProviderOptions {
   model?: string;
   /** Base URL for the OpenAI-compatible endpoint. Default: DeepSeek. */
   baseURL?: string;
-  /** Max tokens for the completion. Default: 4096. */
+  /** Max tokens for the completion. Default: 16384. */
   maxTokens?: number;
   /** Sampling temperature. Default: 0.7. */
   temperature?: number;
@@ -38,8 +38,50 @@ export interface OpenAICompatibleProviderOptions {
 
 const DEFAULT_MODEL = "deepseek-v4-flash";
 const DEFAULT_BASE_URL = "https://api.deepseek.com";
-const DEFAULT_MAX_TOKENS = 4096;
+const DEFAULT_MAX_TOKENS = 16384;
 const DEFAULT_TEMPERATURE = 0.7;
+
+// ── Model ID normalization ─────────────────────────────────────────────────
+
+export interface NormalizedModelId {
+  /** Model identifier sent in OpenAI-compatible API requests (annotation stripped). */
+  apiModel: string;
+  /** Original trimmed model identifier as provided by the user/config. */
+  rawModel: string;
+  /** Parsed context window hint in tokens when a suffix like `[1m]` or `[200k]` is present. */
+  contextWindowHint?: number;
+}
+
+const CONTEXT_WINDOW_SUFFIX_RE = /^(.+?)\s*\[(\d+(?:\.\d+)?)\s*([km])\]$/i;
+
+/**
+ * Strip Claude-style trailing context-window annotations (e.g. `[1m]`, `[200k]`,
+ * `[128k]`, `[512k]`, `[2m]`) when sending model names to OpenAI-compatible APIs,
+ * while surfacing the parsed `contextWindowHint` in tokens.
+ */
+export function normalizeModelId(model: string): NormalizedModelId {
+  const rawModel = model.trim();
+  const match = rawModel.match(CONTEXT_WINDOW_SUFFIX_RE);
+  if (!match) {
+    return { apiModel: rawModel, rawModel };
+  }
+
+  const base = match[1]!.trim();
+  const qty = Number.parseFloat(match[2]!);
+  const unit = match[3]!.toLowerCase();
+  const multiplier = unit === "m" ? 1_000_000 : 1_000;
+  const hint = Math.round(qty * multiplier);
+
+  if (!base || !Number.isFinite(hint) || hint <= 0) {
+    return { apiModel: rawModel, rawModel };
+  }
+
+  return {
+    apiModel: base,
+    rawModel,
+    contextWindowHint: hint,
+  };
+}
 
 // ── Streaming accumulator ──────────────────────────────────────────────────
 
@@ -96,7 +138,7 @@ function assembleToolCalls(
       }
     }
     calls.push({
-      id: tc.id,
+      id: tc.id || `call_${tc.index}`,
       name: tc.name,
       args,
     });
@@ -216,9 +258,12 @@ function classifyOpenAIError(err: unknown): HelmError {
     );
   }
 
+  let status: number | undefined;
   if (typeof err === "object" && err !== null) {
     const apiErr = err as Record<string, unknown>;
-    const status = apiErr.status as number | undefined;
+    if (typeof apiErr.status === "number" && Number.isFinite(apiErr.status)) {
+      status = apiErr.status;
+    }
 
     if (status === 401 || status === 403) {
       return providerError(
@@ -244,7 +289,7 @@ function classifyOpenAIError(err: unknown): HelmError {
         err,
       );
     }
-    if (status && status >= 500) {
+    if (status !== undefined && status >= 500) {
       return providerError(
         "server_error",
         `Server error (${status}): ${getErrorMessage(err)}`,
@@ -264,7 +309,7 @@ function classifyOpenAIError(err: unknown): HelmError {
       return providerError(
         "network",
         `Network error: ${getErrorMessage(err)}`,
-        undefined,
+        status,
         err,
       );
     }
@@ -278,7 +323,7 @@ function classifyOpenAIError(err: unknown): HelmError {
       return providerError(
         "timeout",
         `Request timeout: ${getErrorMessage(err)}`,
-        undefined,
+        status,
         err,
       );
     }
@@ -286,8 +331,10 @@ function classifyOpenAIError(err: unknown): HelmError {
 
   return providerError(
     "unknown",
-    `Unexpected error: ${getErrorMessage(err)}`,
-    undefined,
+    status !== undefined
+      ? `Unexpected error (${status}): ${getErrorMessage(err)}`
+      : `Unexpected error: ${getErrorMessage(err)}`,
+    status,
     err,
   );
 }
@@ -343,6 +390,8 @@ function extractUsage(chunk: unknown): TokenUsageSummary | undefined {
 export class OpenAICompatibleProvider implements Provider {
   private client: OpenAI;
   private model: string;
+  private rawModel: string;
+  private contextWindowHint?: number;
   private maxTokens: number;
   private temperature: number;
   private includeUsage: boolean;
@@ -360,26 +409,69 @@ export class OpenAICompatibleProvider implements Provider {
       ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
       ...(options.defaultHeaders ? { defaultHeaders: options.defaultHeaders } : {}),
     });
-    this.model = options.model ?? DEFAULT_MODEL;
-    this.maxTokens = options.maxTokens ?? DEFAULT_MAX_TOKENS;
+    const normalized = normalizeModelId(options.model ?? DEFAULT_MODEL);
+    this.model = normalized.apiModel || DEFAULT_MODEL;
+    this.rawModel = normalized.rawModel || DEFAULT_MODEL;
+    this.contextWindowHint = normalized.contextWindowHint;
+    if (options.maxTokens !== undefined) {
+      if (
+        !Number.isFinite(options.maxTokens) ||
+        !Number.isInteger(options.maxTokens) ||
+        options.maxTokens <= 0
+      ) {
+        throw new Error("maxTokens must be a positive finite integer");
+      }
+      this.maxTokens = options.maxTokens;
+    } else {
+      this.maxTokens = DEFAULT_MAX_TOKENS;
+    }
     this.temperature = options.temperature ?? DEFAULT_TEMPERATURE;
     this.includeUsage = options.includeUsage ?? true;
     this.onText = options.onText;
     this._streamingBus = options.streamingBus;
   }
 
-  /** Get active model identifier. */
+  /** Get active normalized API model identifier (context-window annotations stripped). */
   getModel(): string {
     return this.model;
   }
 
-  /** Switch active model identifier for subsequent requests. */
+  /** Get the original raw model string configured (including any `[1m]` / `[200k]` suffix). */
+  getRawModel(): string {
+    return this.rawModel;
+  }
+
+  /** Get parsed context-window hint in tokens if the model ID included a suffix like `[1m]`. */
+  getContextWindowHint(): number | undefined {
+    return this.contextWindowHint;
+  }
+
+  /** Switch active model identifier for subsequent requests (re-normalizes suffix annotations). */
   setModel(model: string): void {
     const trimmed = model.trim();
     if (!trimmed) {
       throw new Error("Model name must be non-empty");
     }
-    this.model = trimmed;
+    const normalized = normalizeModelId(trimmed);
+    if (!normalized.apiModel) {
+      throw new Error("Model name must be non-empty");
+    }
+    this.model = normalized.apiModel;
+    this.rawModel = normalized.rawModel;
+    this.contextWindowHint = normalized.contextWindowHint;
+  }
+
+  /** Get active max_tokens limit for completions. */
+  getMaxTokens(): number {
+    return this.maxTokens;
+  }
+
+  /** Update max_tokens limit for subsequent requests. */
+  setMaxTokens(maxTokens: number): void {
+    if (!Number.isFinite(maxTokens) || !Number.isInteger(maxTokens) || maxTokens <= 0) {
+      throw new Error("maxTokens must be a positive finite integer");
+    }
+    this.maxTokens = maxTokens;
   }
 
   /** Set or replace the StreamingBus (used by REPL after construction). */
@@ -479,15 +571,21 @@ export class OpenAICompatibleProvider implements Provider {
 
             this._streamingBus?.emit({
               type: "tool_call_delta",
-              id: existing.id,
+              id: existing.id || `call_${existing.index}`,
               name: existing.name,
               argumentsDelta: tcDelta.function?.arguments ?? "",
             });
           }
         }
 
-        const reasoningContent = (delta as Record<string, unknown>).reasoning_content;
-        if (typeof reasoningContent === "string" && reasoningContent) {
+        const deltaRecord = delta as Record<string, unknown>;
+        const reasoningContent =
+          typeof deltaRecord.reasoning_content === "string" && deltaRecord.reasoning_content
+            ? deltaRecord.reasoning_content
+            : typeof deltaRecord.reasoning === "string" && deltaRecord.reasoning
+              ? deltaRecord.reasoning
+              : undefined;
+        if (reasoningContent) {
           acc.reasoningContent += reasoningContent;
           this._streamingBus?.emit({ type: "thinking_delta", text: reasoningContent });
         }
@@ -507,6 +605,7 @@ export class OpenAICompatibleProvider implements Provider {
         ...(toolCalls ? { toolCalls } : {}),
         ...(acc.reasoningContent ? { reasoningContent: acc.reasoningContent } : {}),
         ...(acc.usage ? { usage: acc.usage } : {}),
+        ...(acc.finishReason ? { finishReason: acc.finishReason } : {}),
       };
     } catch (err) {
       if (isAbortLikeError(err, signal)) {

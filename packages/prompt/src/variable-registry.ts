@@ -2,6 +2,12 @@
 
 import { VariableSource, type VariableEntry } from "./types.js";
 
+const DANGEROUS_VARIABLE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function isValidVariableName(name: string): boolean {
+  return name.length > 0 && !DANGEROUS_VARIABLE_KEYS.has(name);
+}
+
 /**
  * Variable registry with priority-based resolution.
  *
@@ -16,8 +22,12 @@ export class VariableRegistry {
   /**
    * Set a variable value with its source.
    * Only overrides if the new source has equal or higher priority.
+   * Ignores empty and prototype-pollution keys (`__proto__`, `constructor`, `prototype`).
    */
   set(name: string, value: string, source: VariableSource): void {
+    if (!isValidVariableName(name)) {
+      return;
+    }
     const existing = this.variables.get(name);
     if (!existing || source >= existing.source) {
       this.variables.set(name, { value, source });
@@ -32,6 +42,11 @@ export class VariableRegistry {
   /** Check if a variable is set. */
   has(name: string): boolean {
     return this.variables.has(name);
+  }
+
+  /** Remove a variable by name. Returns true if the variable existed. */
+  delete(name: string): boolean {
+    return this.variables.delete(name);
   }
 
   /** Get all variables as a plain null-prototype record (for template rendering). */
@@ -53,6 +68,15 @@ export class VariableRegistry {
     for (const [key, entry] of other.variables) {
       this.set(key, entry.value, entry.source);
     }
+  }
+
+  /** Create an independent shallow-cloned copy of this registry. */
+  clone(): VariableRegistry {
+    const copy = new VariableRegistry();
+    for (const [key, entry] of this.variables) {
+      copy.variables.set(key, { value: entry.value, source: entry.source });
+    }
+    return copy;
   }
 
   /** Get all variable names. */
@@ -78,13 +102,18 @@ export function registerBuiltinVariables(
     toolCount?: number;
   },
 ): void {
+  const safeToolCount =
+    options.toolCount !== undefined && Number.isFinite(options.toolCount)
+      ? options.toolCount
+      : 0;
+
   const defaults: Record<string, string> = {
     agent_name: options.agentName ?? "Helm",
     provider_name: options.providerName ?? "unknown",
     model_name: options.modelName ?? "unknown",
-    tool_count: String(options.toolCount ?? 0),
+    tool_count: String(safeToolCount),
     platform: process.platform,
-    shell: process.env.SHELL ?? "/bin/sh",
+    shell: process.env.SHELL || "/bin/sh",
   };
 
   for (const [name, value] of Object.entries(defaults)) {
@@ -97,12 +126,13 @@ export function registerBuiltinVariables(
 
 /**
  * Parse a CLI variable string like "key=value" into [key, value].
- * Returns null if format is invalid.
+ * Returns null if format is invalid or key is empty/forbidden.
  */
 export function parseCliVariable(arg: string): [string, string] | null {
   const eqIdx = arg.indexOf("=");
   if (eqIdx <= 0) return null;
-  const key = arg.slice(0, eqIdx);
+  const key = arg.slice(0, eqIdx).trim();
+  if (!isValidVariableName(key)) return null;
   const value = arg.slice(eqIdx + 1);
   return [key, value];
 }
@@ -118,13 +148,13 @@ export function loadVariablesFromFile(
   readFileSync: (path: string, encoding: string) => string,
 ): void {
   try {
-    const content = readFileSync(filePath, "utf-8");
+    const content = readFileSync(filePath, "utf-8").replace(/^\uFEFF/, "");
     const parsed: unknown = JSON.parse(content);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return;
     }
     for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof value === "string") {
+      if (typeof value === "string" && isValidVariableName(key)) {
         registry.set(key, value, source);
       }
     }

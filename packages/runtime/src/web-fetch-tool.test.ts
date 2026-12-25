@@ -54,4 +54,14 @@ describe("web-fetch-tool", () => {
     expect(okRes.truncated).toBe(true);
     expect(okRes.text).toHaveLength(20);
   });
+
+  it("blocks trailing-dot FQDN SSRF bypasses and multicast/reserved IPs", () => {
+    expect(isBlockedUrl("http://localhost./")).not.toBeNull();
+    expect(isBlockedUrl("http://sub.localhost./admin")).not.toBeNull();
+    expect(isBlockedUrl("http://printer.local./")).not.toBeNull();
+    expect(isBlockedUrl("http://metadata.google.internal./")).not.toBeNull();
+    expect(isBlockedUrl("http://224.0.0.1/")).not.toBeNull();
+    expect(isBlockedUrl("http://255.255.255.255/")).not.toBeNull();
+    expect(isBlockedUrl("http://[ff02::1]/")).not.toBeNull();
+  });
 });

@@ -317,4 +317,52 @@ describe("createSubagentTool", () => {
 
     await rm(dir, { recursive: true, force: true });
   });
+
+  it("propagates agentLoopOptions.signal and forwards resolveUsageMeta and truncation status", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "helm-sub-sig-"));
+    const journalPath = join(dir, "journal.jsonl");
+    const toolRuntime = makeToolRuntime();
+
+    // 1. Pre-aborted agentLoopOptions.signal cancels child run
+    const ac = new AbortController();
+    ac.abort();
+    const cancelledSr = new SubagentRuntime({
+      provider: new ScriptedProvider([{ role: "assistant", content: "should not run" }]),
+      journalPath,
+      toolRuntime,
+      agentLoopOptions: { signal: ac.signal },
+    });
+    const cancelledRes = await cancelledSr.spawn("cancelled task", "parent", 0);
+    expect(cancelledRes.exitCode).toBe(130);
+    expect(cancelledRes.summary).toContain("cancelled");
+
+    // 2. Forwards resolveUsageMeta and reports truncation in summary
+    const truncProvider = new ScriptedProvider([
+      {
+        role: "assistant",
+        content: "Partial subagent output...",
+        finishReason: "length",
+        usage: { inputTokens: 100, outputTokens: 50 },
+      },
+    ]);
+    const truncSr = new SubagentRuntime({
+      provider: truncProvider,
+      journalPath,
+      toolRuntime,
+      agentLoopOptions: {
+        resolveUsageMeta: () => ({ provider: "test", model: "m1", costUsd: 0.001 }),
+      },
+    });
+    const truncRes = await truncSr.spawn("truncated task", "parent", 0);
+    expect(truncRes.exitCode).toBe(0);
+    expect(truncRes.summary).toContain("Output was truncated");
+    const usageEv = truncRes.events.find((e) => e.type === "usage:record");
+    expect(usageEv).toMatchObject({ provider: "test", model: "m1", costUsd: 0.001 });
+
+    // 3. Whitespace-only task is rejected by spawn_subagent tool
+    const tool = createSubagentTool(truncSr, "parent", 0);
+    expect(await tool.execute({ task: "   " })).toContain("Error: task is required");
+
+    await rm(dir, { recursive: true, force: true });
+  });
 });

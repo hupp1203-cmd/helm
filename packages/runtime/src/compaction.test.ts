@@ -229,4 +229,62 @@ describe("Compaction with system prompt", () => {
       expect(msg.content).not.toBe("You are a helpful assistant.");
     }
   });
+
+  it("never leaves an orphan tool message at the start of kept recentTurns", async () => {
+    const comp = new Compaction({
+      strategy: "truncate",
+      tokenCounter: new CharTokenCounter(),
+      keepRecentTurns: 2,
+    });
+    const messages: Message[] = [
+      userMsg("Initial prompt"),
+      asstMsg("Turn 1", [{ id: "tc1", name: "echo", args: { text: "a" } }]),
+      toolMsg("tc1", "echo: a"),
+      userMsg("Follow up"),
+      toolMsg("orphan-tc", "orphan tool output"),
+      asstMsg("Final turn", [{ id: "tc2", name: "echo", args: { text: "b" } }]),
+      toolMsg("tc2", "echo: b"),
+    ];
+    const result = await comp.compact(messages, makeTools());
+    expect(result.didCompact).toBe(true);
+    // The message immediately after the truncation summary must NOT be an orphan tool message
+    expect(result.messages[2]?.role).toBe("assistant");
+    expect(result.messages[3]?.role).toBe("tool");
+  });
+
+  it("restores provider tools in finally and handles whitespace-only summaries", async () => {
+    const toolSnapshots: number[] = [];
+    const sharedProvider = {
+      setTools(defs: Array<{ name: string; description: string; parameters: Record<string, unknown> }>) {
+        toolSnapshots.push(defs.length);
+      },
+      async send(msgs: Message[]): Promise<Message> {
+        // Verify oversized tool call args were capped in the summary prompt
+        expect(msgs[0]!.content.length).toBeLessThan(2000);
+        return { role: "assistant", content: "   \n  " };
+      },
+    };
+
+    const comp = new Compaction({
+      strategy: "summarize",
+      provider: sharedProvider,
+      tokenCounter: new CharTokenCounter(),
+      keepRecentTurns: 1,
+    });
+    const messages: Message[] = [
+      userMsg("Start"),
+      asstMsg("Huge write", [{ id: "tc1", name: "write", args: { content: "z".repeat(4000) } }]),
+      toolMsg("tc1", "ok"),
+      asstMsg("Turn 2", [{ id: "tc2", name: "echo", args: { text: "b" } }]),
+      toolMsg("tc2", "echo: b"),
+      asstMsg("Turn 3", [{ id: "tc3", name: "echo", args: { text: "c" } }]),
+      toolMsg("tc3", "echo: c"),
+    ];
+
+    const result = await comp.compact(messages, makeTools());
+    expect(result.didCompact).toBe(true);
+    expect(result.summaryText).toBe("[Compaction: unable to generate summary]");
+    // Cleared to 0 before send(), restored to 2 in finally
+    expect(toolSnapshots).toEqual([0, 2]);
+  });
 });

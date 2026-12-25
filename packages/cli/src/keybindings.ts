@@ -23,15 +23,16 @@ export interface KeyBinding {
 
 export type Keybindings = Map<KeyAction, KeyBinding[]>;
 
-const DEFAULTS: Array<[KeyAction, KeyBinding]> = [
-  ["submit",      { name: "return" }],
-  ["interrupt",   { ctrl: true, name: "c" }],
-  ["exit",        { ctrl: true, name: "d" }],
-  ["newline",     { ctrl: true, name: "j" }],
-  ["tabComplete", { name: "tab" }],
-  ["historyPrev", { name: "up" }],
-  ["historyNext", { name: "down" }],
-  ["escape",      { name: "escape" }],
+const DEFAULTS: Array<[KeyAction, KeyBinding[]]> = [
+  ["submit",      [{ name: "return" }]],
+  ["interrupt",   [{ ctrl: true, name: "c" }]],
+  ["exit",        [{ ctrl: true, name: "d" }]],
+  ["newline",     [{ ctrl: true, name: "j" }]],
+  ["openEditor",  []],
+  ["tabComplete", [{ name: "tab" }]],
+  ["historyPrev", [{ name: "up" }]],
+  ["historyNext", [{ name: "down" }]],
+  ["escape",      [{ name: "escape" }]],
 ];
 
 function isValidKeyBinding(v: unknown): v is KeyBinding {
@@ -44,13 +45,13 @@ function isValidKeyBinding(v: unknown): v is KeyBinding {
   return true;
 }
 
-export function loadKeybindings(): Keybindings {
+export function loadKeybindings(configPath?: string): Keybindings {
   const map: Keybindings = new Map();
-  for (const [action, binding] of DEFAULTS) {
-    map.set(action, [binding]);
+  for (const [action, bindings] of DEFAULTS) {
+    map.set(action, [...bindings]);
   }
 
-  const userFile = resolve(homedir(), ".helm", "keybindings.json");
+  const userFile = configPath ?? resolve(homedir(), ".helm", "keybindings.json");
   if (existsSync(userFile)) {
     try {
       const parsed: unknown = JSON.parse(readFileSync(userFile, "utf-8"));
@@ -82,8 +83,9 @@ export function matchesBinding(
 ): boolean {
   for (const b of bindings) {
     if (b.name !== key.name) continue;
-    if (b.ctrl !== undefined && b.ctrl !== (key.ctrl ?? false)) continue;
-    if (b.shift !== undefined && b.shift !== (key.shift ?? false)) continue;
+    if ((b.ctrl ?? false) !== (key.ctrl ?? false)) continue;
+    if ((b.shift ?? false) !== (key.shift ?? false)) continue;
+    if (b.sequence !== undefined && b.sequence !== key.sequence) continue;
     return true;
   }
   return false;

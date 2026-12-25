@@ -83,11 +83,16 @@ export class SubagentRuntime {
     this.spawnCounts.set(baseKey, count);
     const childRunId = count === 1 ? baseKey : `${baseKey}-${count}`;
 
-    // Combine runtime signal and per-call signal when both exist
+    // Combine runtime signal, agentLoopOptions signal, and per-call signal
+    const signals = [
+      this.opts.signal,
+      this.opts.agentLoopOptions?.signal,
+      signal,
+    ].filter((s): s is AbortSignal => s !== undefined);
     const combinedSignal =
-      this.opts.signal && signal
-        ? AbortSignal.any([this.opts.signal, signal])
-        : (signal ?? this.opts.signal);
+      signals.length > 1
+        ? AbortSignal.any(signals)
+        : signals[0];
 
     const childJournal = new JsonlJournal(this.opts.journalPath);
     const capturedEvents: Record<string, unknown>[] = [];
@@ -146,14 +151,9 @@ export class SubagentRuntime {
         childToolRuntime,
         childJournal,
         {
+          ...this.opts.agentLoopOptions,
           maxTurns: this.opts.agentLoopOptions?.maxTurns ?? 5,
           signal: combinedSignal,
-          maxDurationMs: this.opts.agentLoopOptions?.maxDurationMs,
-          retryPolicy: this.opts.agentLoopOptions?.retryPolicy,
-          tokenBudget: this.opts.agentLoopOptions?.tokenBudget,
-          contextBuilder: this.opts.agentLoopOptions?.contextBuilder,
-          compaction: this.opts.agentLoopOptions?.compaction,
-          hookRuntime: this.opts.agentLoopOptions?.hookRuntime,
           parentRunId,
         },
       );
@@ -209,6 +209,7 @@ export class SubagentRuntime {
       const summary = [
         `Subagent ${childRunId} completed: ${statusLabel}`,
         result.permissionDenied ? "  - Permission was denied" : "",
+        result.truncated ? "  - Output was truncated (max_tokens)" : "",
         `  - Tools available: ${childToolRuntime.getToolNames().join(", ") || "none"}`,
         finalAssistant ? `  - Result: ${finalAssistant.content.trim()}` : "",
       ]
@@ -271,11 +272,11 @@ export function createSubagentTool(
       required: ["task"],
     },
     async execute(args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
-      const task = String(args.task ?? "");
+      const task = String(args.task ?? "").trim();
       if (!task) return "Error: task is required";
 
       const tools = Array.isArray(args.tools)
-        ? (args.tools as string[])
+        ? (args.tools as unknown[]).filter((t): t is string => typeof t === "string")
         : undefined;
 
       const result = await subagentRuntime.spawn(

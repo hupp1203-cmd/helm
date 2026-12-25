@@ -180,4 +180,107 @@ describe("UsageTracker", () => {
     // 1M * $1 + 1M * $10 = $11 (NOT 2M * $10 = $20)
     expect(tracker.getSessionCost().total_cost).toBeCloseTo(11.0, 6);
   });
+
+  it("returns incremental per-turn CostBreakdown from recordTokens()", () => {
+    const tracker = new UsageTracker("deepseek", "deepseek-chat", {
+      priceTable: TEST_PRICES,
+      storageDir: tempDir,
+    });
+
+    const turn1 = tracker.recordTokens({
+      input_tokens: 1_000_000,
+      cached_tokens: 0,
+      output_tokens: 0,
+      reasoning_tokens: 0,
+    });
+    expect(turn1.total_cost).toBeCloseTo(0.14, 6);
+    expect(turn1.input_cost).toBeCloseTo(0.14, 6);
+
+    const turn2 = tracker.recordTokens({
+      input_tokens: 500_000,
+      cached_tokens: 500_000,
+      output_tokens: 1_000_000,
+      reasoning_tokens: 0,
+    });
+    // cached: 0.5M * 0.07 = 0.035; output: 1M * 0.28 = 0.28 => 0.315 (incremental, NOT 0.455!)
+    expect(turn2.cached_cost).toBeCloseTo(0.035, 6);
+    expect(turn2.output_cost).toBeCloseTo(0.28, 6);
+    expect(turn2.total_cost).toBeCloseTo(0.315, 6);
+
+    // Cumulative session cost equals sum of incremental turn costs
+    expect(tracker.getSessionCost().total_cost).toBeCloseTo(0.14 + 0.315, 6);
+  });
+
+  it("returns zero-cost breakdown and does not increment turns when disabled", () => {
+    const tracker = new UsageTracker("deepseek", "deepseek-chat", {
+      priceTable: TEST_PRICES,
+      storageDir: tempDir,
+      enabled: false,
+    });
+
+    const delta = tracker.recordTokens({
+      input_tokens: 1_000_000,
+      cached_tokens: 500_000,
+      output_tokens: 500_000,
+      reasoning_tokens: 100_000,
+    });
+    expect(delta).toEqual({
+      input_cost: 0,
+      cached_cost: 0,
+      output_cost: 0,
+      reasoning_cost: 0,
+      total_cost: 0,
+    });
+    expect(tracker.getTurnCount()).toBe(0);
+    expect(tracker.getCacheHitRate()).toBe(0);
+  });
+
+  it("tracks turn count and cache hit rate accurately", () => {
+    const tracker = new UsageTracker("deepseek", "deepseek-chat", {
+      priceTable: TEST_PRICES,
+      storageDir: tempDir,
+    });
+
+    expect(tracker.getTurnCount()).toBe(0);
+    expect(tracker.getCacheHitRate()).toBe(0);
+
+    tracker.recordTokens({ input_tokens: 1000, cached_tokens: 0, output_tokens: 100, reasoning_tokens: 0 });
+    expect(tracker.getTurnCount()).toBe(1);
+    expect(tracker.getCacheHitRate()).toBe(0);
+
+    tracker.recordTokens({ input_tokens: 3000, cached_tokens: 2000, output_tokens: 200, reasoning_tokens: 0 });
+    expect(tracker.getTurnCount()).toBe(2);
+    // 2000 / 4000 = 0.5
+    expect(tracker.getCacheHitRate()).toBeCloseTo(0.5, 6);
+
+    // Clamps to 1.0 if cached_tokens ever exceeds input_tokens
+    tracker.recordTokens({ input_tokens: 0, cached_tokens: 5000, output_tokens: 0, reasoning_tokens: 0 });
+    expect(tracker.getTurnCount()).toBe(3);
+    expect(tracker.getCacheHitRate()).toBe(1);
+  });
+
+  it("shows cache hit percentage in formatSessionStatus() only when input and cached > 0", () => {
+    const trackerNoCache = new UsageTracker("deepseek", "deepseek-chat", {
+      priceTable: TEST_PRICES,
+      storageDir: tempDir,
+    });
+    trackerNoCache.recordTokens({ input_tokens: 1000, cached_tokens: 0, output_tokens: 100, reasoning_tokens: 0 });
+    const statusNoCache = trackerNoCache.formatSessionStatus();
+    expect(statusNoCache).toContain("(cached: 0)");
+    expect(statusNoCache).not.toContain("%");
+
+    const trackerWithCache = new UsageTracker("cloudbase", "hy4-flash[1m]", {
+      storageDir: tempDir,
+    });
+    trackerWithCache.recordTokens({ input_tokens: 10_000, cached_tokens: 7_500, output_tokens: 2_000, reasoning_tokens: 500 });
+    const statusWithCache = trackerWithCache.formatSessionStatus();
+    expect(statusWithCache).toContain("hy4-flash[1m]");
+    expect(statusWithCache).toContain("(cached: 7500, 75.0%)");
+    // Box borders should stay aligned even on wider rows
+    const lines = statusWithCache.split("\n");
+    const firstLen = lines[0]!.length;
+    for (const line of lines) {
+      expect(line.length).toBe(firstLen);
+    }
+  });
 });

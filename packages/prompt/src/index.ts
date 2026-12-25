@@ -1,7 +1,18 @@
 // packages/prompt/src/index.ts
 
-export { renderTemplate, extractVariables, hashContent } from "./template-engine.js";
-export { PromptLoader, type PromptLoaderOptions } from "./prompt-loader.js";
+export {
+  renderTemplate,
+  extractVariables,
+  hashContent,
+  isTemplateTruthy,
+  type TemplateVariableValue,
+  type RenderTemplateOptions,
+} from "./template-engine.js";
+export {
+  PromptLoader,
+  type PromptLoaderOptions,
+  type ParsedOutputStyle,
+} from "./prompt-loader.js";
 export {
   VariableRegistry,
   registerBuiltinVariables,

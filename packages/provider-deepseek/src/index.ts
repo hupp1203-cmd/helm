@@ -1,6 +1,8 @@
 export {
   OpenAICompatibleProvider,
+  normalizeModelId,
   type OpenAICompatibleProviderOptions,
+  type NormalizedModelId,
 } from "./openai-compatible-provider.js";
 export { OpenAITokenCounter } from "./token-counter.js";
 export {

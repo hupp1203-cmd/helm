@@ -51,7 +51,7 @@ export class TaskStore {
     }
     this.items = next;
     const snapshot = this.list();
-    for (const fn of this.listeners) {
+    for (const fn of [...this.listeners]) {
       try {
         fn(snapshot);
       } catch {

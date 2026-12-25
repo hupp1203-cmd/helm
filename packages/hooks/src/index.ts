@@ -2,8 +2,8 @@
 
 export { HookRuntime, type HookRuntimeOptions } from "./runtime.js";
 export { loadHookConfig } from "./config.js";
-export { matchesTool, getMatchingRules } from "./matcher.js";
-export { executeHandler } from "./executor.js";
+export { matchesTool, getMatchingRules, isSafeRegex } from "./matcher.js";
+export { executeHandler, buildHookEnv } from "./executor.js";
 export { TrustRegistry, hashCommand } from "./trust.js";
 export type {
   HookEvent,

@@ -49,4 +49,26 @@ describe("loadTelemetryConfig", () => {
     const cfg = loadTelemetryConfig({ HELM_TELEMETRY_DIR: "/custom/path" });
     expect(cfg.fileExportDir).toBe("/custom/path");
   });
+
+  it("falls back to default dir when HELM_TELEMETRY_DIR is empty or whitespace", () => {
+    const cfg = loadTelemetryConfig({ HOME: "/home/tester/", HELM_TELEMETRY_DIR: "   " });
+    expect(cfg.fileExportDir).toBe("/home/tester/.helm/telemetry");
+  });
+
+  it("normalizes whitespace and case for exporter and boolean env vars", () => {
+    const cfg = loadTelemetryConfig({
+      HELM_TELEMETRY_ENABLED: " TRUE ",
+      HELM_METRICS_EXPORTER: " CONSOLE ",
+      HELM_LOGS_EXPORTER: "invalid-exporter",
+      HELM_TRACES_EXPORTER: " File ",
+      HELM_LOG_USER_PROMPTS: "true",
+      HELM_TELEMETRY_VERBOSE: "0",
+    });
+    expect(cfg.enabled).toBe(true);
+    expect(cfg.metricsExporter).toBe("console");
+    expect(cfg.logsExporter).toBe("file");
+    expect(cfg.tracesExporter).toBe("file");
+    expect(cfg.logUserPrompts).toBe(true);
+    expect(cfg.verbose).toBe(false);
+  });
 });

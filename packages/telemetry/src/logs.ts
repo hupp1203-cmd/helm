@@ -3,6 +3,14 @@
 import type { LogEntry, LogLevel } from "./types.js";
 
 const MAX_BUFFER_SIZE = 10_000;
+const COMPACT_THRESHOLD = 1_024;
+
+function cloneLogEntry(entry: LogEntry): LogEntry {
+  return {
+    ...entry,
+    ...(entry.attributes ? { attributes: { ...entry.attributes } } : {}),
+  };
+}
 
 /**
  * In-memory logs collector.
@@ -12,6 +20,7 @@ const MAX_BUFFER_SIZE = 10_000;
  */
 export class LogsCollector {
   private entries: LogEntry[] = [];
+  private head = 0;
   private verbose: boolean;
 
   constructor(verbose = false) {
@@ -40,32 +49,43 @@ export class LogsCollector {
   }
 
   private append(level: LogLevel, event: string, message?: string, attributes?: Record<string, unknown>): void {
-    if (this.entries.length >= MAX_BUFFER_SIZE) {
-      this.entries.shift();
+    const count = this.entries.length - this.head;
+    if (count >= MAX_BUFFER_SIZE) {
+      this.head++;
+      if (this.head >= COMPACT_THRESHOLD) {
+        this.entries = this.entries.slice(this.head);
+        this.head = 0;
+      }
     }
     this.entries.push({
       level,
       event,
-      message,
-      attributes,
+      ...(message !== undefined ? { message } : {}),
+      ...(attributes !== undefined ? { attributes: { ...attributes } } : {}),
       timestamp: new Date().toISOString(),
     });
   }
 
   /** Get and flush all pending entries. */
   flush(): LogEntry[] {
-    const entries = this.entries;
+    const entries = this.head === 0 ? this.entries : this.entries.slice(this.head);
     this.entries = [];
+    this.head = 0;
     return entries;
   }
 
-  /** Peek at pending entries. */
+  /** Peek at pending entries (cloned to prevent external mutation). */
   peek(): LogEntry[] {
-    return [...this.entries];
+    const result: LogEntry[] = [];
+    for (let i = this.head; i < this.entries.length; i++) {
+      result.push(cloneLogEntry(this.entries[i]!));
+    }
+    return result;
   }
 
   /** Clear all entries. */
   clear(): void {
     this.entries = [];
+    this.head = 0;
   }
 }

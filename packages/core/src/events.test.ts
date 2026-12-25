@@ -197,4 +197,32 @@ describe("eventToString", () => {
     expect(parsed.serverName).toBe("filesystem");
     expect(parsed.runId).toBe("run-1");
   });
+
+  it("should serialize turn:end with optional finishReason and truncated", () => {
+    const event: RunEvent = {
+      type: "turn:end",
+      runId: "run-1",
+      turnIndex: 2,
+      finishReason: "length",
+      truncated: true,
+      timestamp: 1717200002000,
+    };
+    const parsed = JSON.parse(eventToString(event));
+    expect(parsed.type).toBe("turn:end");
+    expect(parsed.finishReason).toBe("length");
+    expect(parsed.truncated).toBe(true);
+  });
+
+  it("should serialize run:end with optional truncated", () => {
+    const event: RunEvent = {
+      type: "run:end",
+      runId: "run-1",
+      exitCode: 0,
+      truncated: true,
+      timestamp: 1717200003000,
+    };
+    const parsed = JSON.parse(eventToString(event));
+    expect(parsed.type).toBe("run:end");
+    expect(parsed.truncated).toBe(true);
+  });
 });

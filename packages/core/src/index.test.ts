@@ -30,6 +30,12 @@ describe("@helm/core", () => {
   it("should export Message as a type (compile-time check)", () => {
     const msg: Message = { role: "user", content: "hello" };
     expect(msg.role).toBe("user");
+    const assistantMsg: Message = {
+      role: "assistant",
+      content: "done",
+      finishReason: "stop",
+    };
+    expect(assistantMsg.finishReason).toBe("stop");
   });
 
   it("should export ToolCall as a type (compile-time check)", () => {

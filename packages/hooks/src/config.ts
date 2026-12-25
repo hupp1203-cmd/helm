@@ -1,6 +1,6 @@
 // packages/hooks/src/config.ts
 
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, statSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import type { HookConfig, HookEvent, HookRule } from "./types.js";
@@ -9,6 +9,18 @@ const ALL_EVENTS: HookEvent[] = [
   "session:start", "session:end", "user:prompt",
   "pre:tool", "post:tool", "turn:start", "turn:end", "error",
 ];
+const ALL_EVENTS_SET = new Set<string>(ALL_EVENTS);
+const MAX_CONFIG_FILE_BYTES = 1024 * 1024;
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+function canonicalizePath(filePath: string): string {
+  const resolved = resolve(filePath);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
 
 /**
  * Load hook configuration from layered sources.
@@ -19,7 +31,8 @@ const ALL_EVENTS: HookEvent[] = [
  *
  * Rules from both layers are merged (project rules run first, followed by
  * global rules) so a project config cannot silently disable user-level
- * safety/audit hooks.
+ * safety/audit hooks. When project and global paths resolve to the same file,
+ * rules are only loaded once.
  */
 export function loadHookConfig(options: {
   projectRoot?: string;
@@ -28,8 +41,12 @@ export function loadHookConfig(options: {
   const projectRoot = options.projectRoot ?? process.cwd();
   const homeDir = options.homeDir ?? homedir();
 
-  const globalConfig = loadSingleConfig(resolve(homeDir, ".helm", "hooks.json"));
-  const projectConfig = loadSingleConfig(resolve(projectRoot, ".helm", "hooks.json"));
+  const globalPath = resolve(homeDir, ".helm", "hooks.json");
+  const projectPath = resolve(projectRoot, ".helm", "hooks.json");
+
+  const projectConfig = loadSingleConfig(projectPath);
+  const sameFile = canonicalizePath(globalPath) === canonicalizePath(projectPath);
+  const globalConfig = sameFile ? { hooks: {} } : loadSingleConfig(globalPath);
 
   const merged: HookConfig = { hooks: {} };
 
@@ -50,6 +67,10 @@ function loadSingleConfig(filePath: string): HookConfig {
     return { hooks: {} };
   }
   try {
+    const stat = statSync(filePath);
+    if (!stat.isFile() || stat.size > MAX_CONFIG_FILE_BYTES) {
+      return { hooks: {} };
+    }
     const content = readFileSync(filePath, "utf-8");
     const parsed = JSON.parse(content) as unknown;
     return validateHookConfig(parsed);
@@ -66,7 +87,7 @@ function validateHookConfig(raw: unknown): HookConfig {
   const config: HookConfig = { hooks: {} };
 
   for (const [event, rules] of Object.entries(obj.hooks as Record<string, unknown>)) {
-    if (!ALL_EVENTS.includes(event as HookEvent)) continue;
+    if (!ALL_EVENTS_SET.has(event)) continue;
     if (!Array.isArray(rules)) continue;
 
     const validatedRules: HookRule[] = [];
@@ -81,7 +102,7 @@ function validateHookConfig(raw: unknown): HookConfig {
         .map((h) => {
           const validTimeout =
             typeof h.timeout === "number" && Number.isFinite(h.timeout) && h.timeout > 0
-              ? h.timeout
+              ? Math.min(h.timeout, MAX_TIMEOUT_MS)
               : undefined;
           return {
             type: "command" as const,
@@ -94,7 +115,7 @@ function validateHookConfig(raw: unknown): HookConfig {
       if (handlers.length === 0) continue;
 
       validatedRules.push({
-        matcher: typeof r.matcher === "string" ? r.matcher : undefined,
+        matcher: typeof r.matcher === "string" && r.matcher.length > 0 ? r.matcher : undefined,
         handlers,
       });
     }

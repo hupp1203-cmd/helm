@@ -136,7 +136,11 @@ export class ToolRuntime {
       return await tool.execute(args, signal);
     } catch (err) {
       // Re-throw abort/cancellation errors so AgentLoop routes them to cancellation
-      if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+      if (
+        signal?.aborted ||
+        (err instanceof Error &&
+          (err.name === "AbortError" || (err as NodeJS.ErrnoException).code === "ABORT_ERR"))
+      ) {
         throw err;
       }
       return `Error: ${err instanceof Error ? err.message : String(err)}`;
